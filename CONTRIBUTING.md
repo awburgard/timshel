@@ -1,6 +1,6 @@
 # Contributing to Timshel
 
-Start with the [playable examples](https://awburgard.github.io/timshel/#examples) and [architecture tour](docs/architecture.md). For a first change, pick a visible behavior, such as the flight of the stone or the way the koi change speed. Describe what you observed and what you expect to happen. For security issues use [private reporting](SECURITY.md#report-a-problem-privately).
+Start with the [playable examples](https://timshel.build/#examples) and [architecture tour](docs/architecture.md). For a first change, pick a visible behavior, such as the flight of the stone or the way the koi change speed. Describe what you observed and what you expect to happen. For security issues use [private reporting](SECURITY.md#report-a-problem-privately).
 
 ## Make a change
 
@@ -18,9 +18,10 @@ timshel-web/tools/import --check
 timshel-web/dev test
 timshel-web/dev build
 tools/check-site timshel-web/dist
+tools/test-publishing timshel-web/dist
 ```
 
-Set `BLOOD_NO_VERDICT_CACHE=1` to bypass cached Blood test verdicts. For changes to the page, run `timshel-web/dev serve` and check the [browser checklist](timshel-web/README.md#motion-and-fallback-checks). Try a narrow screen, keyboard navigation, reduced motion and a saved garden. For offline changes repeat with `timshel-web/dev offline`, opening `timshel-web/Timshel.html` with networking disabled.
+Set `BLOOD_NO_VERDICT_CACHE=1` to bypass cached Blood test verdicts. The publishing tests use a temporary copy of the site and never contact a host. For changes to the page, run `timshel-web/dev serve` and check the [browser checklist](timshel-web/README.md#motion-and-fallback-checks). Try a narrow screen, keyboard navigation, reduced motion and a saved garden. For offline changes repeat with `timshel-web/dev offline`, opening `timshel-web/Timshel.html` with networking disabled.
 
 Driver changes should include an offline test and a comparison against LLVM or recorded Mesa state where applicable. Read [driver safety](SECURITY.md#desktop-and-driver-safety) before considering a hardware run. You can contribute without owning the target GPU.
 

@@ -7,26 +7,26 @@ I built Timshel for fun to see how much of a 3D game engine I could write in [Bl
 >
 > Try the browser demos first. They use a software renderer. The optional Linux driver can freeze your desktop or reset the GPU. Save your work and read the [safety notes](SECURITY.md) before trying it.
 
-[Play the demos](https://awburgard.github.io/timshel/#examples) · [Offline download](https://github.com/awburgard/timshel/releases/latest) · [How it works](docs/architecture.md) · [Build locally](#build-locally) · [Contribute](CONTRIBUTING.md)
+[Play at timshel.build](https://timshel.build/#examples) · [Offline download](https://github.com/awburgard/timshel/releases/latest) · [How it works](docs/architecture.md) · [Build locally](#build-locally) · [Contribute](CONTRIBUTING.md)
 
-[![Three koi in black ink and vermilion swim among lilies in the editable garden](timshel-web/assets/films/pond-web.webp)](https://awburgard.github.io/timshel/#play-pond)
+[![Three koi in black ink and vermilion swim among lilies in the editable garden](timshel-web/assets/films/pond-web.webp)](https://timshel.build/#play-pond)
 
 ## Try it
 
 | Open a live demo | What to try | Where to look in the code |
 | --- | --- | --- |
-| [Koi Pond](https://awburgard.github.io/timshel/#play-pond) | Tap to change the swimming stroke. Press E to edit. | [Blending the animation](blood-engine/pond/school.blood) |
-| [Garden editor](https://awburgard.github.io/timshel/#play-garden) | Plant a lily, move it, undo and save `pond.json`. | [Projecting a pointer onto the water](blood-engine/engine/changes.blood) |
-| [Guard the Avocado](https://awburgard.github.io/timshel/#play-guard) | Clear every red crate in ten throws. Keep your own boxes off the avocado. | [Aiming, collisions and scoring](blood-engine/guard/rules.blood) |
-| [Avalanche](https://awburgard.github.io/timshel/#play-avalanche) | Drop 300 crates, turn on sound and throw 40 more. | [Building the pile](blood-engine/demo/world.blood) and [choosing impacts](timshel-web/demo/impacts.blood) |
+| [Koi Pond](https://timshel.build/#play-pond) | Tap to change the swimming stroke. Press E to edit. | [Blending the animation](blood-engine/pond/school.blood) |
+| [Garden editor](https://timshel.build/#play-garden) | Plant a lily, move it, undo and save `pond.json`. | [Projecting a pointer onto the water](blood-engine/engine/changes.blood) |
+| [Guard the Avocado](https://timshel.build/#play-guard) | Clear every red crate in ten throws. Keep your own boxes off the avocado. | [Aiming, collisions and scoring](blood-engine/guard/rules.blood) |
+| [Avalanche](https://timshel.build/#play-avalanche) | Drop 300 crates, turn on sound and throw 40 more. | [Building the pile](blood-engine/demo/world.blood) and [choosing impacts](timshel-web/demo/impacts.blood) |
 
 To play offline, download **Timshel.html** from the [latest release](https://github.com/awburgard/timshel/releases/latest) and open it in a browser. It includes the games, models, sounds and films in one file.
 
-The [interactive field guide](https://awburgard.github.io/timshel/#demo) starts with a smaller experiment. Skip a stone across the river, step one frame at a time and see how the final splash changes the koi’s stroke. Each example includes a short recording from the desktop engine and a function taken directly from its source.
+The [interactive field guide](https://timshel.build/#demo) starts with a smaller experiment. Skip a stone across the river, step one frame at a time and see how the final splash changes the koi’s stroke. Each example includes a short recording from the desktop engine and a function taken directly from its source.
 
 ## What runs where
 
-- **Browser** — Blood compiles to WebAssembly. A worker draws the games in software at 960 × 540. Two JavaScript files connect the page, pixels, input, local files and Web Audio to the browser. The site is static. It has no login, upload endpoint or analytics.
+- **Browser** — Blood compiles to WebAssembly. A worker draws the games in software at 960 × 540. Two JavaScript files connect the page, pixels, input, local files and Web Audio to the browser. Cloudflare Pages serves static files. The games have no login, upload endpoint or analytics.
 - **Linux with Vulkan** — the default desktop path draws the same examples with higher detail, dynamic shadows, particles, positional audio and full camera controls.
 - **Linux with Timshel’s AMD driver** — a WGSL compiler emits GPU machine code. A userspace driver submits commands through the kernel and a Wayland client presents the result. This experimental path produced the films. It targets AMD GFX 11.5 and can reset a GPU. Read the [safety notes](SECURITY.md) before opting in.
 

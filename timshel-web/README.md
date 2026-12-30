@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Do not use Timshel in production.** This is a hobby experiment built with an early version of Blood. The browser demos use a software renderer and require no driver installation. Open only trusted garden files and save a copy before closing the demo. [Read the safety notes](../SECURITY.md).
 
-[Play on GitHub Pages](https://awburgard.github.io/timshel/#examples) · [Desktop engine](../blood-engine/README.md) · [Project overview](../README.md)
+[Play at timshel.build](https://timshel.build/#examples) · [Desktop engine](../blood-engine/README.md) · [Project overview](../README.md)
 
 Run `./dev` from this directory and open http://127.0.0.1:4173. The local Blood server binds to IPv4 loopback. Set PORT to change the port. Run `./dev build` in another terminal after edits, then refresh. Restart the server after editing its source.
 
@@ -44,7 +44,7 @@ Use [Blood 0.0.26 on `PATH` and a compatible Clang](../docs/build.md). Provide L
 - `./dev art` also creates editable VectorCraft documents under `proofs/`. This optional step uses VectorCraft CLI 0.27.0 on PATH or the path supplied via VC. The normal build uses the Blood toolchain, a compatible Clang, a linker and the shell launcher.
 - `./dev serve` builds and runs `preview/main.blood`. This is a local preview server for trusted project files. It closes connections after each request.
 
-For hosting, extract `site.zip` with `index.html` at the site root. Preserve relative paths and `notices.txt`. Serve WebAssembly as `application/wasm`, JavaScript as `text/javascript`, binary glTF as `model/gltf-binary` and MP4 as `video/mp4`. Enable byte ranges for streaming. If a server sends the complete movie on a range request, the player reuses that response for seeking.
+[Cloudflare Pages](../docs/publishing.md#update-cloudflare-pages) hosts the live demos. For other hosts, extract `site.zip` with `index.html` at the site root. Preserve relative paths and `notices.txt`. Serve WebAssembly as `application/wasm`, JavaScript as `text/javascript`, binary glTF as `model/gltf-binary` and MP4 as `video/mp4`. Enable byte ranges for streaming. If a server sends the complete movie on a range request, the player reuses that response for seeking.
 
 The single-file edition embeds all four recordings. It decodes each film on demand. Where supported, the player feeds the MP4 fragments to a MediaSource and falls back to a local Blob if playback stalls. Film titles also work as direct links on the hosted page and downloads in the offline copy.
 

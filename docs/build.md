@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Do not use Timshel in production.** This is a hobby experiment built with an early version of Blood. Use a separate checkout, trusted inputs and an ordinary user account. Back up saved work. Read the [driver precautions](../SECURITY.md#desktop-and-driver-safety) before running any custom GPU commands.
 
-The example commands assume a Linux shell at the root of the checkout. The two Blood workspaces build separately. You can play the [published demos](https://awburgard.github.io/timshel/#examples) without installing a compiler.
+The example commands assume a Linux shell at the root of the checkout. The two Blood workspaces build separately. You can play the [published demos](https://timshel.build/#examples) without installing a compiler.
 
 ## Tools
 

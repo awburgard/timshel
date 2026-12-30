@@ -1,8 +1,8 @@
 # How Timshel works
 
-[Play Guard the Avocado](https://awburgard.github.io/timshel/#play-guard). Aim at a red crate and click. That one throw exercises input, a camera, rigid-body physics, the game rules, drawing and sound. Following it through the project is a useful way to find the boundaries between the engine, game and host.
+[Play Guard the Avocado](https://timshel.build/#play-guard). Aim at a red crate and click. That one throw exercises input, a camera, rigid-body physics, the game rules, drawing and sound. Following it through the project is a useful way to find the boundaries between the engine, game and host.
 
-[![Three towers flank the avocado on its pedestal](../timshel-web/assets/films/guard-web.webp)](https://awburgard.github.io/timshel/#play-guard)
+[![Three towers flank the avocado on its pedestal](../timshel-web/assets/films/guard-web.webp)](https://timshel.build/#play-guard)
 
 ## From a click to a collision
 
@@ -37,7 +37,7 @@ The compiler handles the subset used by the engine. Atomics, barriers and workgr
 
 ## Koi, water and editing
 
-[![A lily can be placed, moved and saved while the pond is paused](../timshel-web/assets/films/pond-editor-web.webp)](https://awburgard.github.io/timshel/#play-garden)
+[![A lily can be placed, moved and saved while the pond is paused](../timshel-web/assets/films/pond-editor-web.webp)](https://timshel.build/#play-garden)
 
 - [breed.blood](../blood-engine/pond/breed.blood) generates a binary glTF model with a ten-joint skeleton and two clips. [school.blood](../blood-engine/pond/school.blood) chooses each fish’s clock, path and blend between Swim and Dart.
 - [Animation](../blood-engine/engine/animation.blood) samples local transforms. [Skinning](../blood-engine/engine/skin.blood) applies joint matrices and weights to the mesh. The desktop color and shadow passes share posed geometry.

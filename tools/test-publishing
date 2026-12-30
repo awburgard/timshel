@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Exercise the host-specific packaging checks on a temporary copy of a built site."""
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+def verify(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def test(source, work):
+    checker = Path(__file__).with_name("check-site")
+    subprocess.run([sys.executable, checker, source], check=True)
+    site = work / "site"
+    shutil.copytree(source, site, symlinks=True)
+    (site / ".nojekyll").touch()
+    upload = work / "upload.zip"
+
+    def check(*flags, reject=None):
+        result = subprocess.run([sys.executable, checker, site, *flags], capture_output=True, text=True)
+        if reject is None:
+            verify(result.returncode == 0, result.stderr)
+        else:
+            verify(result.returncode != 0 and reject in result.stderr, f"Expected {reject!r}, got {result.stderr!r}")
+
+    cf = ("--cloudflare-zip", upload)
+    github = ("--pages-host", "example.org")
+    check(*github, reject="Expected CNAME")
+    (site / "CNAME").write_text("example.org\n")
+    check(*github)
+    check(*cf, reject="Unexpected file")
+    check(*github, *cf, reject="not allowed with argument")
+    (site / "CNAME").write_text("example.org\nother.example\n")
+    check(*github, reject="Unexpected Pages CNAME")
+    (site / "CNAME").unlink()
+
+    for name in (".env", "_worker.js", "assets/_headers", "_redirects", "Timshel.html"):
+        (site / name).write_text("unexpected\n")
+        check(*cf, reject="Unexpected file")
+        (site / name).unlink()
+    (site / "notices.txt").unlink()
+    (site / "notices.txt").symlink_to((source / "notices.txt").resolve())
+    check(*cf, reject="Symlink")
+    (site / "notices.txt").unlink()
+    shutil.copyfile(source / "notices.txt", site / "notices.txt")
+    html = (source / "index.html").read_bytes()
+    (site / "index.html").write_bytes(html.replace(b"worker-src 'self'", b"worker-src *"))
+    check(*cf, reject="Check CSP")
+    (site / "index.html").write_bytes(html)
+    check("--cloudflare-zip", site / "out.zip", reject="outside the site")
+    verify(not upload.exists(), "A rejected input produced an archive")
+
+    check(*cf)
+    check(*cf, reject="Choose a new ZIP path")
+    with ZipFile(upload) as archive:
+        expected = {p.relative_to(source).as_posix() for p in source.rglob("*")
+                    if p.is_file() and p.name != ".nojekyll"}
+        verify(archive.namelist() == sorted(expected | {"404.html", "_headers"}), "Wrong ZIP contents")
+        for name in expected:
+            verify(archive.read(name) == (source / name).read_bytes(), f"Changed {name}")
+        headers = archive.read("_headers")
+        policy = re.search(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)[1]
+        verify(b"Content-Security-Policy: " + policy + b"; frame-ancestors 'none'\n" in headers, "Wrong CSP")
+        verify(b"X-Content-Type-Options: nosniff" in headers, "Missing MIME protection")
+        verify(b'href="/#examples"' in archive.read("404.html"), "No way back to demos")
+    print("Portable, GitHub Pages and Cloudflare Pages packaging checks passed.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: tools/test-publishing SITE_DIRECTORY")
+    with TemporaryDirectory() as temp:
+        test(Path(sys.argv[1]), Path(temp))

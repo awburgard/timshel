@@ -7,7 +7,7 @@
 
 A small 3D engine and three examples written in [Blood](https://blood-lang.org/). On supported Linux systems, the experimental native path compiles WGSL into AMD machine code, submits work to the Linux kernel and shares finished pictures with Wayland. The portable path renders the same scenes with Vulkan.
 
-[![Three woodcut koi among lily pads, ripples and vermilion water lilies](../timshel-web/assets/films/pond-web.webp)](https://awburgard.github.io/timshel/#play-pond)
+[![Three woodcut koi among lily pads, ripples and vermilion water lilies](../timshel-web/assets/films/pond-web.webp)](https://timshel.build/#play-pond)
 
 ## Try it
 

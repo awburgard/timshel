@@ -2,7 +2,7 @@
 
 **Do not use Timshel in production.** This guide covers sharing the experiment as a static demo. Keep the [safety notes](../SECURITY.md) visible in the release description and the experimental warning in both editions. The preview server is for local development only.
 
-The public source is on [main](https://github.com/awburgard/timshel). [GitHub Pages](https://awburgard.github.io/timshel/) serves a separate `gh-pages` branch. Its root contains only the 27 reviewed website files and an empty `.nojekyll`. It has no server code, deployment credentials or connection to a local preview process.
+Cloudflare Pages serves [timshel.build](https://timshel.build/). GitHub hosts the [source](https://github.com/awburgard/timshel), [release downloads](https://github.com/awburgard/timshel/releases) and a [static mirror](https://awburgard.github.io/timshel/) for existing links. Both hosts receive a separate copy of the same reviewed website files. Pushing to `main` does not deploy either copy.
 
 ## Build a release
 
@@ -33,7 +33,47 @@ gitleaks dir --config .gitleaks.toml --redact --max-archive-depth=2 output/timsh
 
 The project’s [Gitleaks 8.30.1 configuration](../.gitleaks.toml) keeps default rules and limits false positives to specific generated graphics declarations and a deterministic replay fixture. Verify the origin of any new finding. A clean scan does not certify the absence of sensitive data.
 
-## Update GitHub Pages
+## Update Cloudflare Pages
+
+Use the current tools from `main` with a verified `site.zip`. Run this from the repository root. The upload is a separate artifact. Keep the portable release files unchanged.
+
+```sh
+stage=$(mktemp -d)
+(cd output/timshel-web && sha256sum -c SHA256SUMS)
+unzip -q output/timshel-web/site.zip -d "$stage/site"
+tools/test-publishing "$stage/site"
+tools/check-site "$stage/site" output/timshel-web/Timshel.html --cloudflare-zip "$stage/timshel-build.zip"
+unzip -l "$stage/timshel-build.zip"
+gitleaks dir --config .gitleaks.toml --redact --max-archive-depth=2 "$stage/timshel-build.zip"
+```
+
+The checker copies the 27 approved files, adds a [404 page](../tools/cloudflare/404.html) and writes `_headers` using the verified script hash from the site. It reads back the ZIP and compares each entry. The extra page makes a missing module return HTTP 404 instead of the homepage. The [header rules](https://developers.cloudflare.com/pages/configuration/headers/) prevent framing, limit access to browser features and request that search engines skip the Pages preview addresses.
+
+1. In **Workers & Pages**, open the existing **timshel-build** Pages project and select **Create deployment**. Choose **Preview** to test a change or **Production** to publish it.
+2. Upload only `timshel-build.zip`. Confirm the project and the file count before selecting **Save and deploy**. Keep the checkout, offline HTML, local settings, source ZIP and toolchain off the host.
+3. Check the [published examples](https://timshel.build/#examples) and the [safety note](https://timshel.build/#experiment). Open each game directly, edit and reopen a garden, and seek through the four films. Check that an unknown path returns 404 and links back to the demos. Inspect the browser console for policy errors and the Network panel for injected scripts or unexpected requests. In particular, a plain HTTP client can miss a script injected only for browsers.
+4. If the new build fails, use **Deployments** to [roll back to a previous successful deployment](https://developers.cloudflare.com/pages/configuration/rollbacks/). The GitHub mirror is managed independently.
+
+[Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) requires a new upload for each release. There is no GitHub integration, build service or deployment key in this project. Switching to Cloudflare’s Git integration would require a new Pages project.
+
+### Domain and privacy settings
+
+- Add the primary domain from the Pages project’s **Custom domains** tab. Let [Pages create its DNS record](https://developers.cloudflare.com/pages/configuration/custom-domains/) and check for **Active** and **SSL enabled**. A normal content update needs no DNS changes. Remove a retired hostname’s DNS record before releasing the binding.
+- Only `www.timshel.build` uses a [redirect rule](https://developers.cloudflare.com/rules/url-forwarding/single-redirects/). The proxied record is a [redirect-only placeholder](https://developers.cloudflare.com/fundamentals/manage-domains/manage-subdomains/). The rule matches `http.host eq "www.timshel.build"`, uses the dynamic target `concat("https://timshel.build", http.request.uri.path)`, returns 301 and preserves the query string. Avoid wildcard DNS. Never forward requests to a local preview.
+- In the domain dashboard, turn off **Speed → Real user monitoring** and **Network → Network Error Logging**. Leave Pages Web Analytics off. Check both the custom domain and the preview with a browser. Preserve the site’s content security policy. See [Security and privacy](../SECURITY.md#the-public-website).
+
+Check the actual certificate, redirect destination, media response and module type. The first request should return a single 301 to `https://timshel.build/assets/site.css?v=20`. Also try [a www link with a fragment](https://www.timshel.build/#play-guard) in a browser. The game should open on the primary domain.
+
+```sh
+curl -sSI 'https://www.timshel.build/assets/site.css?v=20'
+curl -fsSI https://timshel.build/
+curl -fsSI https://timshel.build/assets/live.wasm
+curl -fsS -D - -o /dev/null -r 0-0 https://timshel.build/assets/films/guard-web.mp4
+```
+
+The player accepts either a partial response (206) or a full movie (200). In the latter case it reuses the complete download for seeking.
+
+## Update the GitHub Pages mirror
 
 For an existing deployment, use a separate worktree and inspect it before pushing. The commands below assume an existing `gh-pages` branch. Use a fresh temporary directory. The copy is additive so an obsolete path must be reviewed and removed explicitly from the Pages worktree.
 
@@ -51,11 +91,11 @@ mkdir "$stage/review"
 git -C "$stage/pages" archive "$tree" | tar -xf - -C "$stage/review"
 ```
 
-Check the staged export against the release. If the site has a custom domain, supply the exact hostname from **Settings → Pages** using `--pages-host`. That check requires a one-line `CNAME` and an empty `.nojekyll` in the deployment. Without a custom domain, omit the option. The generic site archive must always pass without it.
+Check the staged export against the release. This mirror uses its original `github.io` URL. Keep the Cloudflare domain out of **Settings → Pages** and the branch. Both the generic site and the mirror should pass without a `CNAME` file.
 
 ```sh
 tools/check-site "$stage/review"
-diff -qr --exclude=CNAME "$stage/site" "$stage/review"
+diff -qr "$stage/site" "$stage/review"
 git -C "$stage/pages" diff --cached --stat
 git -C "$stage/pages" diff --cached --check
 ```
@@ -70,9 +110,9 @@ git worktree remove "$stage/pages"
 
 Keep **Settings → Pages** set to deploy from `gh-pages` at `/ (root)` with HTTPS enforced. For a new fork, first create an independent branch containing only the extracted files. Adjust hard-coded project and documentation links and [the release check](../tools/check-site) for the fork. Never point Pages at the workspace root or forward the local server.
 
-Keep any custom domain in the publishing branch alone. Claim the hostname in Pages before pointing DNS at it. Avoid wildcard records. Check the certificate and both the apex and `www` redirects. When retiring a site, remove the DNS records before releasing the domain in Pages. See [GitHub’s domain setup guide](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site).
+For a fork using its own [GitHub Pages custom domain](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site), keep the one-line `CNAME` in the publishing branch alone. Pass the exact hostname to `tools/check-site --pages-host` when checking that branch and exclude `CNAME` from the comparison with the generic ZIP. Claim the hostname before pointing DNS at it. Remove its DNS records before releasing it.
 
-After deployment, open all four demo URLs from the [README](../README.md), seek through each film and save and reopen a garden. Test the published project subpath and a direct refresh. Verify the browser requests assets from the same origin and reports no policy errors. If an update fails, revert the offending Pages commit and push the revert. Keep the original branch history intact.
+After deployment, open the [mirror’s examples](https://awburgard.github.io/timshel/#examples), launch all four games, seek through each film and save and reopen a garden. Test the published project subpath and a direct refresh. Verify the browser requests assets from the same origin and reports no policy errors. If an update fails, revert the offending Pages commit and push the revert. Keep the original branch history intact.
 
 ## Other hosts
 
