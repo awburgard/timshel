@@ -23,6 +23,7 @@ nav a{display:flex;align-items:center;min-height:44px}
 .hero>.intro{margin:auto;padding:clamp(36px,6svh,96px) 0 12px}
 h1 img{width:min(76vw,115svh,1300px);margin:auto}
 .hero p{font-size:clamp(23px,2.35vw,41px);margin:clamp(28px,5svh,72px) auto .95em;padding:0 22px;text-wrap:balance}
+.hero small{display:block;margin-top:.65em;color:#56544d;font:clamp(15px,1.16vw,20px)/1.45 system-ui,sans-serif}
 .hero a{display:inline-block;color:var(--red);font-size:clamp(20px,1.65vw,30px);padding:6px 10px;text-underline-offset:.2em}
 .hero a span[aria-hidden]{display:inline-block;transform:rotate(90deg);margin-left:.15em}
 /* Keep the entire sky. A shorter box with bottom-aligned cover clips the sun. */
@@ -52,12 +53,17 @@ button:enabled:hover,#play:hover{background:var(--red);border-color:var(--red);c
 .chapters{display:grid;grid-template-columns:repeat(4,1fr);gap:4%;margin-top:4em}
 h3{font-size:1.7rem;margin:1em 0 .5em}
 #guide details{border-top:1px solid var(--line);padding-top:1em}
+#experiment{max-width:39ch;margin-top:2.2rem;scroll-margin-top:2rem;font-size:.95rem}
+#experiment::before{content:"";display:block;width:4.2rem;height:5px;background:var(--red);clip-path:polygon(0 45%,35% 0,100% 25%,92% 60%,20% 100%,1% 80%)}
+#experiment h3{font-size:1.5rem;color:var(--red);margin:.85em 0 .6em;text-wrap:balance}
+#experiment p+p,#guide>div>p+p{margin-top:1em}
 footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wrap}
 .sources{display:flex;flex-wrap:wrap;gap:.6em 1.5em}
 @media(max-width:485px){.sources{flex-direction:column;text-align:right}}
 @media(max-width:950px){
  .chapters{grid-template-columns:1fr 1fr;gap:45px}
  #guide,#demo{grid-template-columns:100%;gap:32px}
+ #experiment{max-width:60ch}
  .valley{min-height:30svh;object-position:61% bottom}
  h1 img{width:93vw}
 }
@@ -82,7 +88,7 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
 
 /* The original SVGs set layout and remain the fallback for every frame. */
-@media(min-aspect-ratio: 19/10){
+@media(min-aspect-ratio:19/10),(max-height:540px) and (min-aspect-ratio:3/2){
  header{height:clamp(60px,11svh,118px)}
  .hero{min-height:calc(100svh - clamp(60px,11svh,118px))}
  .hero>.intro{padding:2svh 0 0}
@@ -141,7 +147,7 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 [hidden]{display:none!important}
 /* The first fold ends on the river. The foreground continues below it. */
 .hero{--ridge:26.25vw;--scene:min(65svh,max(48vw, min(77vw,38svh)));--nav:clamp(86px,13svh,140px)}
-@media(min-aspect-ratio:19/10){.hero{--nav:clamp(60px,11svh,118px)}}
+@media(min-aspect-ratio:19/10),(max-height:540px) and (min-aspect-ratio:3/2){.hero{--nav:clamp(60px,11svh,118px)}}
 @media(max-width:950px){.hero{--ridge:max(26.25vw,30svh)}}
 @media(max-width:600px){.hero{--ridge:max(26.25vw,min(32svh,62vw))}}
 .hero>.intro{min-height:calc(100svh - var(--nav) - var(--ridge) - 6px);display:flex;flex-direction:column;justify-content:center;align-items:center}
@@ -277,6 +283,10 @@ nav a[href="#examples"]{color:var(--red)}
 @media(max-width:380px){
  #koi .actions a{margin-left:0;width:100%}
  header nav{font-size:1rem}
+}
+@media(max-height:540px) and (min-aspect-ratio:3/2){
+ .hero p{max-width:100%;font-size:clamp(18px,3.2vw,20px)}
+ .hero small{margin-top:.4em}
 }
 
 /* Film titles play in the page. The black buttons open the games. */

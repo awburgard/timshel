@@ -5,11 +5,11 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'sha256-5hOd5Kq5M9QxJv6dvxYpBblc3xYqviBBaqWyckoaYBY=' 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Timshel — A 3D game engine written in Blood</title>
-  <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, a 3D game engine written in Blood, from character animation to the AMD graphics driver.">
+  <title>Timshel — An experimental 3D game engine written in Blood</title>
+  <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">
   <link rel="icon" href="assets/Editor.svg">
   <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="assets/site.css?v=18">
+  <link rel="stylesheet" href="assets/site.css?v=19">
   <script>
     if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
       document.documentElement.classList.add("inking");
@@ -49,7 +49,9 @@
   <section class="hero" aria-label="Introduction">
     <div class="intro">
       <h1><img data-vector src="assets/Wordmark.svg" width="1510" height="266" alt="Timshel"><canvas aria-hidden="true"></canvas></h1>
-      <p>A 3D game engine written in Blood, down to the GPU driver.</p>
+      <p>A 3D game engine written in Blood, down to the GPU driver.
+        <small>This is an experiment. Do not use in production.</small>
+      </p>
       <a href="#bridge"><span class="invitation">See the bridge</span> <span aria-hidden="true">→</span></a>
     </div>
     <div class="journey">
@@ -220,7 +222,7 @@ pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt;
   <section id="examples" class="wrap" aria-labelledby="made">
     <div class="program-head">
       <h2 id="made">Made with Timshel</h2>
-      <p class="note"><span id="play-note" hidden>Choose <strong>Play</strong> or <strong>Edit</strong> to try a demo in your browser. </span>Select a title to watch the desktop recording.</p>
+      <p class="note"><span id="play-note" hidden>Choose <strong>Play</strong> or <strong>Edit</strong> to try a demo in your browser. </span>Select a title to watch the desktop recording. <a href="#experiment">Read before building</a>.</p>
     </div>
     <div class="cinema">
       <ol class="program" aria-label="Films and examples">
@@ -429,13 +431,22 @@ pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt;
     </div>
   </section>
   <section class="wrap" id="guide">
-    <h2>Field guide</h2>
+    <div>
+      <h2>Field guide</h2>
+      <aside id="experiment" aria-labelledby="caution">
+        <h3 id="caution">Do not use Timshel in production.</h3>
+        <p>I built Timshel for fun to see how much of a game engine I could write in Blood. Now there’s a custom graphics driver behind a game about protecting an avocado.</p>
+        <p>Blood is still in early development. Timshel can crash, and the next version might break your code or stop reading your saved gardens. Keep backups.</p>
+        <p>Try the browser demos first. They use a software renderer. The optional AMD driver on Linux can freeze your desktop and cost you unsaved work. Read the <a href="https://github.com/awburgard/timshel/blob/main/SECURITY.md">safety notes ↗</a> before trying it.</p>
+      </aside>
+    </div>
     <div>
       <p>Start with the <a href="#examples">playable demos</a>. Copy the address while a demo is open to share it. The engine, games and website are <a href="https://github.com/awburgard/timshel">open source on GitHub ↗</a> under the MIT license.</p>
       <p>To play on Linux, follow the <a href="https://github.com/awburgard/timshel#build-locally">build guide</a> and run these commands from <code>timshel/blood-engine</code> with Blood 0.0.26. Desktop games use Vulkan by default.</p>
       <details open><summary>Take your garden to the desktop</summary>
         <p>Open the <a href="#play-garden" data-play="garden">garden editor</a>. Place a pad, drag it into position with Move, then add a lily. Choose Done to watch the fish swim past.</p>
-        <p>Save downloads <code>pond.json</code> to your device. Open reads it back locally. Your edits stay on your device. To share a garden you planted, send that file along with the editor link. To see your garden in the desktop engine, point it at the file you saved.</p>
+        <p>Save downloads <code>pond.json</code> to your device. Open reads it back locally. Save before closing the demo. To share a garden, send the file along with the editor link.</p>
+        <p>Only open files you trust. On Linux, pressing P replaces the selected file. Keep a backup and open a working copy.</p>
         <pre><code>./dev pond --portable --garden ~/Downloads/pond.json</code></pre>
         <p>To start with the original garden, run the shorter command.</p>
         <pre><code>./dev pond --portable</code></pre>
@@ -465,10 +476,12 @@ pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt;
       <details><summary>Measure rendering without a window</summary>
         <pre><code>./dev bench</code></pre>
         <p>Render 600 frames of Avalanche with Vulkan and save the final image to <code>build/bench.png</code>.</p>
+        <p><strong>Save your work first.</strong> The comparison below also uses the experimental AMD driver, which can reset the GPU.</p>
         <p>On supported AMD hardware, <code>./dev bench-scenes</code> renders the same scenes with both drivers and checks the pictures. The times cover drawing and waiting for the GPU. Physics, animation and displaying the window happen outside that measurement.</p>
       </details>
       <details><summary>Use Timshel’s AMD driver</summary>
-        <p>The experimental driver needs Linux, an AMD GFX 11.5 GPU at <code>/dev/dri/renderD128</code> and a Wayland compositor that accepts linear XRGB8888 buffers. Save your work before testing. A GPU reset can interrupt the desktop.</p>
+        <p><strong>Save your work in every application first.</strong> The experimental driver can hang or reset the GPU and end your desktop session. Never run these commands as root or bypass device permissions.</p>
+        <p>These games need Linux, an AMD GFX 11.5 GPU at <code>/dev/dri/renderD128</code> and a Wayland compositor that accepts linear XRGB8888 buffers. Even matching hardware can fail.</p>
         <pre><code>./dev pond --native
 ./dev guard --native
 ./dev run --native</code></pre>
