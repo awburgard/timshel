@@ -50,9 +50,11 @@ The [studio](../timshel-web/studio/) generates vector artwork in Blood. The [sit
 
 | Module | Work it does |
 | --- | --- |
-| [press.wasm](../timshel-web/press/) | Animates the bridge and river, handles the koi and demo controls and starts workers |
+| [press.wasm](../timshel-web/press/) | Animates the bridge, current and two fish in the shallows, handles the demo controls and starts workers |
 | [swimmer.wasm](../timshel-web/swimmer/) | Draws the interactive fish study and its skeleton |
 | [live.wasm](../timshel-web/arcade/) | Runs the games and editor, including their physics, software drawing and sound |
+
+The [riverbanks](../timshel-web/studio/shallows.blood) are a transparent print over the moving water. A tap sends its position within the pool to [the simulation](../timshel-web/shallows/current.blood). The fish tighten their paths around the latest ripple, then drift back. [Each spine](../timshel-web/shallows/pose.blood) keeps its length through turns. The [drawing code](../timshel-web/press/shallows.blood) places the fins and markings along it. The separate fish study below uses the desktop 3D model.
 
 [The browser adapter](../timshel-web/assets/browser.js) provides DOM, Canvas, media, file and Web Audio operations. A worker returns a transferable pixel buffer to the main thread. Closing a game terminates its worker. The four MP4s are desktop recordings and load when a visitor chooses a film. With scripting disabled the illustration, stills, source excerpts, film links and field guide remain available.
 

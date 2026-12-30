@@ -2,7 +2,7 @@ namespace press
 
 struct Fleck { lane: f64, offset: f64, length: f64, weight: f64, rate: f64, phase: f64 }
 struct Water {
-    canvas: i32, ctx: i32, rocks: i32
+    canvas: i32, ctx: i32, scale: f64
     width: f64, height: f64, unit: f64, sx: f64, sy: f64
     upstream: f64, channel: f64, tail: f64
     course: Vec<(f64,f64)>, rows: Vec<f64>, marks: Vec<Fleck>
@@ -18,50 +18,7 @@ fn cut(ctx: i32, x: f64, y: f64, length: f64, w: f64, slope: f64) needs { Web } 
         x+length,y+slope,x+length*0.41,y+w*0.51+slope*0.41])
 }
 
-fn shoal(ctx: i32, mut seed: u32, x: f64, y: f64, size: f64, grass: bool) needs { Web } {
-    op(ctx,"save")
-    draw(ctx,"translate",[x,y])
-    draw(ctx,"scale",[size,size])
-    op(ctx,"beginPath")
-    for _ in 0..29 {
-        cut(ctx,random(mut seed)*92.0-59.0,random(mut seed)*15.0-2.0,5.0+random(mut seed)*42.0,random(mut seed)*1.6+0.6,random(mut seed)-0.5)
-    }
-    op(ctx,"fill")
-    if grass {
-        op(ctx,"beginPath")
-        for _ in 0..48 {
-            let a = random(mut seed)*40.0-25.0
-            let v = random(mut seed)
-            let h = 12.0+v*v*37.0
-            draw(ctx,"moveTo",[a,0.0])
-            draw(ctx,"quadraticCurveTo",[a,-h*0.6,a*1.4-12.0+random(mut seed)*26.0,-h])
-            Web.line(ctx,a+1.0+random(mut seed)*2.0,0.0)
-        }
-        op(ctx,"fill")
-    }
-    let slab = Web.path(0,"M-38 0L-31 -12L-8 -19L19 -16L36 -3L16 2L-12 3Z")
-    let rim = Web.path(0,"M-32 -9L-9 -18L18 -15L-12 -12Z")
-    let slabs: Vec<(f64,f64,f64)> = [(-8.0,0.0,36.0),(25.0,3.0,17.0),(-35.0,4.0,12.0),(46.0,6.0,6.0)]
-    for (a,b,r) in slabs {
-        op(ctx,"save")
-        draw(ctx,"translate",[a,b])
-        draw(ctx,"scale",[r/36.0,r/36.0])
-        apply(ctx,"fill",slab)
-        apply(ctx,"clip",slab)
-        set(ctx,".fillStyle",PAPER)
-        apply(ctx,"fill",rim)
-        op(ctx,"beginPath")
-        for i in 0..16 { cut(ctx,i.to_f64()*2.0-30.0,-10.0+random(mut seed)*4.0,-3.0-random(mut seed)*8.0,1.45,random(mut seed)*11.0) }
-        op(ctx,"fill")
-        op(ctx,"restore")
-    }
-    Web.release(slab)
-    Web.release(rim)
-    op(ctx,"restore")
-}
-
-// The current follows the cuts in the Valley plate. Past the last rocks,
-// let the ink run out before the first line of the koi illustration.
+// Follow the cuts in the Valley plate, then widen between the two banks.
 fn water(c: Crossing) -> Water needs { Web } {
     let canvas = el("#current")
     let width = get(c.land,"clientWidth")
@@ -69,7 +26,8 @@ fn water(c: Crossing) -> Water needs { Web } {
     let zoom = get(el(".painting"),"clientHeight")/420.0
     let channel = foot-514.0*zoom
     let upstream = 254.0*zoom
-    let tail = std.num.max(1.0,get(el("#koi"),"css.paddingTop")*0.78)
+    let scale = get(el(".shallows"),"rect.width")/1600.0
+    let tail = std.num.max(1.0,get(el(".shallows"),"rect.height")*0.625)
     let height = channel+tail
     let dpr = std.num.min(2600.0/width,std.num.clamp(get(1,"devicePixelRatio"),1.4,2.0))
     set(canvas,"style.top","${260.0*zoom}px")
@@ -99,8 +57,8 @@ fn water(c: Crossing) -> Water needs { Web } {
         }
         let t = clamp(y/std.num.max(1.0,channel))
         let u = ease((y-channel)/tail)
-        let center = width*(0.48+0.035*(5.0*t+2.0).sin()-0.032*u)
-        let span = width*(0.33+0.05*(t*6.3).sin()+0.09*u)
+        let center = width*(0.48+0.035*(5.0*t+2.0).sin()-0.022*u)
+        let span = width*(0.33+0.05*(t*6.3).sin()+0.21*u)
         let blend = ease(y/std.num.max(1.0,channel*0.28))
         course.push((center*blend+(crop+817.0*zoom)*(1.0-blend),span*blend+374.0*zoom*(1.0-blend)))
     }
@@ -123,20 +81,14 @@ fn water(c: Crossing) -> Water needs { Web } {
         let rate = (0.020+random(mut seed)*0.016)*(1.0-0.68*lane.abs())
         marks.push(Fleck { lane, offset, length: len*len, weight, rate, phase: random(mut seed)*6.28 })
     }
-    let rocks = Web.surface(0,width*dpr,(126.0*unit*dpr).ceil())
-    draw(rocks,"setTransform",[dpr,0.0,0.0,dpr,0.0,(75.0*unit-channel)*dpr])
-    set(rocks,".fillStyle",INK)
-    shoal(rocks,mut seed,width*0.355,channel+unit*5.0,unit*0.96,true)
-    shoal(rocks,mut seed,width*0.40,channel+unit*19.0,unit*0.37,false)
-    shoal(rocks,mut seed,width*0.62,channel-unit*13.0,unit*0.85,false)
-    shoal(rocks,mut seed,width*0.566,channel+unit*2.0,unit*0.33,false)
-    Water { canvas,ctx,rocks,width,height,unit,sx,sy,upstream,channel,tail,course: move course,rows: move rows,marks: move marks }
+    Water { canvas,ctx,scale,width,height,unit,sx,sy,upstream,channel,tail,course: move course,rows: move rows,marks: move marks }
 }
 
-fn flow(w: Water, mirror: i32, seconds: f64) needs { Web } {
+fn flow(w: Water, mirror: i32, seconds: f64, pool: shallows.Pool) needs { Web } {
     let ctx = w.ctx
     draw(ctx,"clearRect",[0.0,-w.upstream,w.width,w.height+w.upstream])
     reflect(ctx,mirror,w.width,w.channel,w.sx,w.sy,seconds)
+    shoal(ctx,w,pool)
     for foam in [false,true] {
         op(ctx,"beginPath")
         for f in w.marks {
@@ -166,5 +118,4 @@ fn flow(w: Water, mirror: i32, seconds: f64) needs { Web } {
         set(ctx,".fillStyle",if foam { PAPER } else { INK })
         op(ctx,"fill")
     }
-    Web.call(ctx,"drawImage",w.rocks,[0.0,w.channel-75.0*w.unit,w.width,126.0*w.unit])
 }

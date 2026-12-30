@@ -1,0 +1,99 @@
+/// Motion in the little pool below the bridge. Units are those of the
+/// Shallows print. Project depth only when placing the fish on the page.
+namespace shallows
+
+const PI: f64 = 3.141592653589793
+pub const DEPTH: f64 = 0.68
+pub const MIDDLE: f64 = 125.0
+
+@derive(Copy) pub struct Koi {
+    pub x: f64, pub y: f64, pub yaw: f64, pub beat: f64
+    pub bend: f64 = 0.0
+}
+
+@derive(Copy) pub struct Ripple {
+    pub x: f64 = 0.0, pub y: f64 = 0.0, pub age: f64 = 10.0
+}
+
+pub struct Pool {
+    pub pair: [Koi;2]
+    pub rings: [Ripple;3] = [Ripple {},Ripple {},Ripple {}]
+    next: u64 = 0, angle: f64
+    center_x: f64 = 0.0, center_y: f64 = 0.0, pull: f64 = 0.0
+}
+
+fn orbit(a: f64) -> Koi {
+    Koi { x: 140.0*a.cos(), y: 80.0*a.sin(),
+        yaw: std.f64.atan2(80.0*a.cos(),-140.0*a.sin()), beat: a*1.7 }
+}
+
+fn companion(a: f64) -> f64 { a+PI-0.33+0.24*(a*1.74).sin() }
+
+pub fn pool() -> Pool {
+    let angle = 1.04f64
+    Pool { angle,pair: [orbit(angle),orbit(companion(angle))] }
+}
+
+// Keep just the most recent three disturbances, even if a key repeats.
+pub fn Pool.tap(mut p: Pool, u: f64, v: f64) {
+    p.rings[p.next] = Ripple { x: (std.num.clamp(u,0.0,1.0)-0.5)*576.0,
+        y: std.num.clamp(v,0.0,1.0)*250.0, age: 0.0 }
+    p.next = (p.next+1)%3
+}
+
+// Move the centre of the orbit toward the most recent ring and tighten
+// it as the pair investigate. Steer toward the actual direction of travel.
+pub fn Pool.step(mut p: Pool, dt: f64) {
+    if dt<=0.0 { return }
+    for i in 0..3 { p.rings[i].age += dt }
+    let r = p.rings[(p.next+2)%3]
+    let hold = std.num.clamp((4.4-r.age)/2.4,0.0,1.0)
+    let change = 1.0-(-dt*1.86).exp()
+    let x = std.num.clamp(r.x,-148.0,148.0)
+    let y = std.num.clamp((r.y-MIDDLE)/DEPTH,-80.0,80.0)
+    p.pull += (hold-p.pull)*change
+    p.center_x += (x*0.69*hold-p.center_x)*change
+    p.center_y += (y*0.58*hold-p.center_y)*change
+    p.angle += dt*(0.39+0.49*p.pull)
+    for i in 0..2 {
+        let a = if i==0 { p.angle } else { companion(p.angle) }
+        let f = p.pair[i]
+        let u = p.center_x+140.0*(1.0-0.62*p.pull)*a.cos()
+        let v = p.center_y+80.0*(1.0-0.55*p.pull)*a.sin()
+        let dx = u-f.x
+        let dy = v-f.y
+        let facing = std.f64.atan2(dy,dx)-f.yaw
+        let turn = std.num.clamp(std.f64.atan2(facing.sin(),facing.cos())*5.2,-3.8,3.8)
+        let travel = (dx*dx+dy*dy).sqrt()
+        p.pair[i] = Koi { x: u,y: v,yaw: f.yaw+turn*dt,
+            bend: f.bend+(1.0-(-dt*6.8).exp())*(turn*0.18-f.bend),
+            beat: f.beat+2.64*dt+std.num.min(5.5*dt,travel*0.048) }
+    }
+}
+
+test "taps send a ring from the chosen point and attract the pair without teleporting" {
+    let p = pool()
+    let first = p.pair[0]
+    p.tap(0.75,0.5)
+    assert p.rings[0].x==144.0 && p.rings[0].y==MIDDLE
+    p.step(0.0)
+    assert p.pair[0].x==first.x && p.rings[0].age==0.0
+    p.step(0.016)
+    assert (p.pair[0].x-first.x).abs()<8.0
+    for _ in 0..90 { p.step(0.02) }
+    assert p.pair[0].x>30.0 && p.pair[1].x>30.0
+    for _ in 0..400 { p.step(0.02) }
+    assert p.center_x.abs()<0.1 && p.pull<0.001
+}
+
+test "repeated corner taps keep the two paths clear of the banks" {
+    let p = pool()
+    for i in 0..2400 {
+        if i%37==0 { p.tap((i%2).to_f64(),(i%3).to_f64()) }
+        p.step(0.04)
+        let a = p.pair[0]
+        let b = p.pair[1]
+        assert (a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)>58.0*58.0
+        for f in p.pair { assert f.x.abs()<157.0 && f.y.abs()<84.0 }
+    }
+}

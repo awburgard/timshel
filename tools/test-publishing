@@ -50,10 +50,10 @@ def test(source, work):
     check(*cf, reject="Symlink")
     (site / "notices.txt").unlink()
     shutil.copyfile(source / "notices.txt", site / "notices.txt")
-    stroke = site / "assets/underline.svg"
-    stroke.unlink()
-    check(*cf, reject="Missing files")
-    shutil.copyfile(source / "assets/underline.svg", stroke)
+    for art in ("assets/underline.svg", "assets/shallows.svg"):
+        (site / art).unlink()
+        check(*cf, reject="Missing files")
+        shutil.copyfile(source / art, site / art)
     css = (source / "assets/site.css").read_bytes()
     (site / "assets/site.css").write_bytes(css.replace(b"underline.svg", b"https://example.org/underline.svg"))
     check(*cf, reject="stylesheet asset URLs")
@@ -73,6 +73,8 @@ def test(source, work):
     for original, changed, error in (
         (b'class="skip" href="#examples"', b'class="skip" href="#guide"', "Skip link must lead to the demos"),
         (b'id="demo"', b'id="other"', "Missing legacy demo bookmark"),
+        (b'id="ripple" hidden', b'id="ripple"', "Ripple control must start hidden"),
+        (b'src="assets/shallows.svg"', b'src="assets/valley.svg"', "Missing river artwork"),
         (b'rel="canonical" href="https://timshel.build/', b'rel="canonical" href="https://example.org/',
          "Invalid canonical URL"),
         (b'https://timshel.build/assets/timshel-social.png', b'https://example.org/other.png',

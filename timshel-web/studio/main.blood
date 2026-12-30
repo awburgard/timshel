@@ -15,10 +15,10 @@ struct Sheet {
 }
 
 fn sheet(name: str, w: i32, h: i32) -> Sheet {
-    let stretch = name == "Crossing" || name == "Underline"
+    let stretch = name == "Crossing" || name == "Underline" || name == "Shallows"
     let extra = if stretch { " preserveAspectRatio=\"none\"" } else { " aria-hidden=\"true\"" }
     Sheet {
-        name: name.clone(), batch: name == "Crossing"
+        name: name.clone(), batch: name == "Crossing" || name == "Shallows"
         svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\"$extra>\n"
         commands: "[{\"command\":\"file.new\",\"params\":{\"width\":$w,\"height\":$h}}"
     }
@@ -61,7 +61,7 @@ fn Sheet.poly(mut out: Sheet, points: Vec<(f64,f64)>, color: str) {
         if out.raster.visible { out.raster.fill(points,color) }
         return
     }
-    let d = path(points,if out.name == "Valley" { 10.0 } else { 100.0 })
+    let d = path(points,if out.name == "Valley" || out.name == "Shallows" { 10.0 } else { 100.0 })
     if out.batch {
         if out.last != color || out.pending.len() >= 5000 { out.flush() }
         out.last = color.clone()
@@ -97,6 +97,7 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, image
     let (block,mark) = seal()
     save(move block)?
     save(crossing(mark))?
+    save(shallows())?
     save(navigation())?
     save(clock())?
     save(physics())?

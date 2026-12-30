@@ -2,6 +2,7 @@ namespace press
 
 struct Page {
     bridge: Crossing, river: Water, print: Print, crystal: Crystal, koi: Koi
+    pool: shallows.Pool
     arcade: Arcade = Arcade {}
     retried: bool = false
     visible: bool = false, paused: bool = false
@@ -15,6 +16,13 @@ fn control(button: i32, label: str, path: str) needs { Web } {
     set(find(button,"path"),"d",path)
 }
 
+fn shallows_control(paused: bool) needs { Web } {
+    let still = paused || reduced()
+    set(el("#ripple"),"?hidden",if still { "1" } else { "0" })
+    set(el("#koi-lead"),".textContent",if still { "Each stroke travels from head to tail." }
+        else { "Tap the water above to draw the koi closer." })
+}
+
 @export("web_start")
 pub fn start(now: f64) -> u64 needs { Web } {
     let span = crossing()
@@ -22,11 +30,14 @@ pub fn start(now: f64) -> u64 needs { Web } {
     let river = water(span)
     bind(1,"scroll",1)
     bind(1,"resize",3)
-    for node in [span.track,span.land,el(".painting")] { bind(node,"resize-box",3) }
+    for node in [span.track,span.land,el(".painting"),el(".shallows")] { bind(node,"resize-box",3) }
     bind(river.canvas,"visible:0",4)
     bind(0,"visibilitychange",5)
     bind(2,"change",6)
     bind(el("#water-toggle"),"click",7)
+    bind(el("#ripple"),"position",9)
+    bind(el("#ripple"),"focus",10)
+    shallows_control(false)
     set(el("#water-toggle"),"?hidden","0")
     set(el(".invitation"),".textContent",if reduced() { "See the bridge" } else { "Scroll to build" })
     bind(el("#reprint"),"click",20)
@@ -41,7 +52,7 @@ pub fn start(now: f64) -> u64 needs { Web } {
     if el("html.inking") != 0 { replay(mut printing) } else { finish(mut printing) }
     instruments()
     if printing.active { stamp(el("header svg")) }
-    let page = Page { bridge: move span, river: move river, print: move printing, crystal: Crystal {}, koi: watch_koi() }
+    let page = Page { bridge: move span, river: move river, pool: shallows.pool(), print: move printing, crystal: Crystal {}, koi: watch_koi() }
     std.hot.box_new(move page)
 }
 
@@ -84,6 +95,17 @@ fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) need
     if code == 6 || code == 5 && get(0,"hidden") > 0.0 { finish(mut p.print) }
     if code == 3 && p.print.active { fit_print(mut p.print) }
     if code == 1 { Web.frame(2); return }
+    // Native focus scrolls to the sticky figure's starting position. The
+    // water can still be offscreen until the bridge has finished building.
+    if code == 10 { Web.frame(11); return }
+    if code == 11 {
+        let button = el("#ripple")
+        if Web.matches(button,":focus-visible") &&
+            (get(button,"rect.top")<0.0 || get(button,"rect.bottom")+18.0>get(1,"innerHeight")) {
+            set(el("#shallows"),"reveal","start")
+        }
+        return
+    }
     if code == 4 { p.visible = value > 0.0 }
     if code == 6 {
         if reduced() { set(el("body"),"cancel","") }
@@ -94,10 +116,9 @@ fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) need
         if p.paused { control(id,"Resume river motion","M7 4L20 12L7 20Z") }
         else { control(id,"Pause river motion","M6 5H10V19H6ZM14 5H18V19H14Z") }
     }
-    if code == 3 || code == 6 {
-        Web.release(p.river.rocks)
-        p.river = water(p.bridge)
-    }
+    if code == 6 || code == 7 { shallows_control(p.paused) }
+    if code == 9 && !p.paused && !reduced() { p.pool.tap(value,dy) }
+    if code == 3 || code == 6 { p.river = water(p.bridge) }
     let redraw = code != 8
     if code == 2 || code == 3 || code == 6 {
         let changed = bridge(mut p.bridge,now)
@@ -107,13 +128,15 @@ fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) need
     if code != 2 && code != 8 { p.previous = now }
     if !p.paused && !reduced() {
         if now-p.previous >= 32.0 {
-            p.seconds += std.num.min(0.07,(now-p.previous)/1000.0)
+            let dt = std.num.min(0.07,(now-p.previous)/1000.0)
+            p.seconds += dt
+            p.pool.step(dt)
             p.previous = now
             redraw = true
         }
         Web.frame(8)
     }
-    if redraw { flow(p.river,p.bridge.mirror,p.seconds) }
+    if redraw { flow(p.river,p.bridge.mirror,p.seconds,p.pool) }
 }
 
 // Playing a game also selects its notes and poster, without fetching the

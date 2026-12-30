@@ -1,0 +1,119 @@
+namespace press
+
+// Printed from above. A landmark is a distance down the spine and an
+// offset normal to it. Fins, markings and highlights all bend together.
+fn patch(ctx: i32, spine: [shallows.Joint], points: Vec<(f64,f64)>, color: str) needs { Web } {
+    let xy = Vec.new<f64>()
+    for (s,n) in points {
+        let (x,y) = shallows.point(spine,s,n)
+        xy.push(x)
+        xy.push(y)
+    }
+    set(ctx,".fillStyle",color)
+    op(ctx,"beginPath")
+    Web.cut(ctx,xy)
+    op(ctx,"fill")
+}
+
+fn carp(ctx: i32, f: shallows.Koi, young: bool) needs { Web } {
+    let s = shallows.spine(f)
+    op(ctx,"save")
+    draw(ctx,"translate",[f.x,f.y])
+    draw(ctx,"rotate",[f.yaw])
+    let size = if young { 0.81 } else { 1.04 }
+    draw(ctx,"scale",[size,size])
+    for side in [-1.0f64,1.0] {
+        let v = side*(0.9+0.10*(f.beat+side*0.7).sin())
+        patch(ctx,s,[(22.0,9.0*side),(26.0,18.5*v),(36.0,25.0*v),(41.0,24.0*v),(48.0,12.0*side)],INK)
+        for i in 0..5 {
+            let d = i.to_f64()
+            patch(ctx,s,[(25.0,11.0*side),(29.0+d*3.4,(18.0+5.0*(d*0.69).sin())*v),(33.0+d,14.0*side)],PAPER)
+        }
+        patch(ctx,s,[(58.0,7.0*side),(69.0,13.0*side),(74.0,12.7*side),(71.0,5.0*side)],INK)
+        patch(ctx,s,[(58.0,7.0*side),(71.0,12.0*side),(69.0,10.0*side)],PAPER)
+        patch(ctx,s,[(80.0,0.0),(89.0,4.1*side),(107.0,13.6*side),(119.0,15.3*side),
+            (116.0,9.0*side),(103.0,0.0)],INK)
+        patch(ctx,s,[(90.0,3.0*side),(108.0,12.2*side),(117.0,14.0*side),(106.0,6.5*side)],PAPER)
+        patch(ctx,s,[(90.0,3.0*side),(112.0,9.9*side),(107.0,8.8*side)],INK)
+        patch(ctx,s,[(88.0,0.8*side),(108.0,5.3*side),(104.0,3.2*side)],PAPER)
+    }
+    patch(ctx,s,[(0.0,-3.7),(3.0,-7.4),(13.0,-11.3),(29.0,-14.0),(47.0,-12.4),(68.0,-8.7),
+        (88.0,-4.6),(95.0,0.0),(88.0,4.6),(68.0,8.7),(47.0,12.4),(29.0,14.0),(13.0,11.3),
+        (3.0,7.4),(0.0,3.7)],INK)
+    patch(ctx,s,[(1.8,-3.4),(5.0,-6.3),(17.0,-10.0),(29.0,-12.4),(48.0,-10.9),(68.0,-7.2),
+        (87.0,-3.6),(92.0,0.0),(87.0,3.6),(68.0,7.2),(48.0,10.9),(29.0,12.4),(16.0,9.9),
+        (5.0,6.3),(1.8,3.4)],PAPER)
+    if young {
+        patch(ctx,s,[(15.0,-9.4),(25.0,-12.0),(39.0,-11.8),(40.0,-7.0),(47.0,-4.0),(46.0,2.0),
+            (38.0,1.0),(35.0,8.0),(28.0,10.0),(24.0,4.0),(18.0,2.0),(19.0,-3.0)],INK)
+        patch(ctx,s,[(34.0,13.0),(40.0,6.0),(48.0,8.0),(52.0,4.0),(55.0,10.4)],RED)
+        patch(ctx,s,[(65.0,-7.8),(70.0,0.0),(63.0,4.5),(63.0,8.0),(79.0,5.9),(85.0,0.0),(76.0,-5.9)],INK)
+    } else {
+        patch(ctx,s,[(16.0,-9.8),(30.0,-13.1),(27.0,-5.0),(18.0,-2.0)],INK)
+        patch(ctx,s,[(22.0,5.0),(25.0,0.0),(33.0,-6.0),(36.0,-12.5),(47.0,-11.4),(50.0,-5.0),
+            (57.0,-4.0),(52.0,1.0),(54.0,9.6),(45.0,8.0),(37.0,12.5),(25.0,12.0)],RED)
+        patch(ctx,s,[(40.0,12.4),(42.0,7.0),(52.0,5.0),(60.0,9.8)],INK)
+        patch(ctx,s,[(55.0,-10.6),(63.0,-5.0),(62.0,0.0),(68.0,0.0),(72.0,-7.2)],INK)
+        patch(ctx,s,[(63.0,7.0),(69.0,0.0),(76.0,-1.0),(78.0,-5.6),(88.0,-4.2),(85.0,4.0),(78.0,2.0),(75.0,5.7)],RED)
+    }
+    patch(ctx,s,[(2.0,-1.0),(7.0,-5.3),(13.0,-5.8),(17.0,-1.0),(14.0,4.8),(6.0,5.7)],RED)
+    patch(ctx,s,[(32.0,0.0),(46.0,-2.6),(68.0,-0.3),(57.0,2.0)],INK)
+    patch(ctx,s,[(33.0,0.0),(47.0,-1.9),(61.0,-0.25)],PAPER)
+    for a in [-1.0f64,1.0] {
+        patch(ctx,s,[(7.0,9.3*a),(8.0,6.7*a),(12.0,7.2*a),(13.0,10.4*a)],INK)
+        patch(ctx,s,[(4.0,5.4*a),(0.0,10.0*a),(6.0,5.2*a)],INK)
+        patch(ctx,s,[(14.0,10.1*a),(19.0,6.2*a),(18.0,1.0*a),(20.0,6.6*a)],INK)
+        for i in 0..10 {
+            let x = 26.0+5.0*i.to_f64()
+            let y = 12.3-0.10*i.to_f64()*i.to_f64()*0.6
+            patch(ctx,s,[(x,y*a),(x+2.0,(y-0.8)*a),(x+4.6,(y-4.5)*a)],INK)
+        }
+    }
+    op(ctx,"restore")
+}
+
+// Broken arcs leave streaks of paper between the cuts of each ring.
+fn circle(ctx: i32, x: f64, y: f64, r: f64, weight: f64, depth: f64) needs { Web } {
+    op(ctx,"beginPath")
+    for part in 0..6 {
+        let a = part.to_f64()
+        let offset = a*1.047+0.11*(a*4.6).sin()+0.25
+        let span = 0.71+0.17*(a*1.9).cos()
+        let points = Vec.new<f64>()
+        for j in 0..17 {
+            let u = if j<=8 { j.to_f64()/8.0 } else { (16-j).to_f64()/8.0 }
+            let angle = offset+span*u
+            // Taps at the very foot of the print should trail off like the
+            // current, even when the ring extends past the edge of the canvas.
+            let taper = ease((250.0-y-r*depth*angle.sin())/28.0)
+            let d = r+if j<=8 { weight*(u*3.14159).sin()*taper } else { 0.0 }
+            points.push(x+d*angle.cos())
+            points.push(y+d*depth*angle.sin())
+        }
+        Web.cut(ctx,points)
+    }
+    op(ctx,"fill")
+}
+
+fn shoal(ctx: i32, w: Water, p: shallows.Pool) needs { Web } {
+    op(ctx,"save")
+    draw(ctx,"translate",[w.width*0.5,w.channel])
+    draw(ctx,"scale",[w.scale,w.tail/250.0])
+    op(ctx,"save")
+    draw(ctx,"translate",[0.0,shallows.MIDDLE])
+    draw(ctx,"scale",[1.0,shallows.DEPTH])
+    carp(ctx,p.pair[1],true)
+    carp(ctx,p.pair[0],false)
+    op(ctx,"restore")
+    set(ctx,".fillStyle",INK)
+    for ring in p.rings {
+        if ring.age>=1.8 { continue }
+        for i in 0..3 {
+            let t = (ring.age-i.to_f64()*0.18)/1.44
+            if t < 0.0 || t >= 1.0 { continue }
+            let width = (1.0-t)*3.1
+            circle(ctx,ring.x,ring.y,6.0+147.0*t*(1.35-0.35*t),width,0.38)
+        }
+    }
+    op(ctx,"restore")
+}

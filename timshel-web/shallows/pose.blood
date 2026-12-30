@@ -1,0 +1,46 @@
+namespace shallows
+
+@derive(Copy) pub struct Joint { x: f64, y: f64, nx: f64, ny: f64 }
+
+// Points on both sides of the body share the same spine. Advancing each
+// link by four units preserves its length through a turn or a tail flick.
+pub fn spine(f: Koi) -> Vec<Joint> {
+    let pose = Vec.new<Joint>()
+    let x = 36.0
+    let y = 0.0
+    for j in 0..31 {
+        let t = j.to_f64()/30.0
+        let angle = (0.054+0.72*t*t)*(f.beat-5.7*t).sin()+f.bend*(t-0.15)
+        let c = angle.cos()
+        let s = angle.sin()
+        pose.push(Joint { x,y,nx: s,ny: c })
+        x -= c*4.0
+        y += s*4.0
+    }
+    pose
+}
+
+pub fn point(pose: [Joint], along: f64, across: f64) -> (f64,f64) {
+    let k = along*0.25
+    let j = std.num.min(29u64,k.to_u64())
+    let u = k-j.to_f64()
+    let a = pose[j]
+    let b = pose[j+1]
+    (a.x+(b.x-a.x)*u+across*(a.nx+(b.nx-a.nx)*u),
+     a.y+(b.y-a.y)*u+across*(a.ny+(b.ny-a.ny)*u))
+}
+
+test "the skin bends with the spine without changing the length of the fish" {
+    let p = pool()
+    for _ in 0..120 {
+        p.step(0.04)
+        let joints = spine(p.pair[0])
+        let length = 0.0
+        for i in 1..31 {
+            let (a,b) = point(joints,(i-1).to_f64()*4.0,0.0)
+            let (x,y) = point(joints,i.to_f64()*4.0,0.0)
+            length += ((a-x)*(a-x)+(b-y)*(b-y)).sqrt()
+        }
+        assert (length-120.0).abs()<0.00001
+    }
+}

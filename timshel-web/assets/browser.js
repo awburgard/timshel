@@ -129,6 +129,7 @@ function linkDialog(dialog,closed){
       }
       return;
     }
+    if(!location.hash)return;
     const row=document.getElementById(location.hash.slice(1));
     const button=row?.querySelector(':scope > .play-here');
     if(!button||button.hidden)return;
@@ -168,7 +169,7 @@ function linkDialog(dialog,closed){
       // A fragment jump to the top of a tall section can leave keyboard
       // focus below the screen. Respect jumps to a different section.
       const link=document.activeElement;
-      const section=document.getElementById(location.hash.slice(1));
+      const section=location.hash && document.getElementById(location.hash.slice(1));
       if(link?.matches('a[data-play]')&&(!location.hash||section?.contains(link))){
         link.scrollIntoView({block:'nearest',behavior:'instant'});
       }
@@ -295,6 +296,7 @@ const env={
     else if(key==='cancel')obj.getAnimations({subtree:true}).forEach(a=>a.cancel());
     else if(key==='modal')obj.openAt(v);
     else if(key==='focus')obj.focus({preventScroll:true});
+    else if(key==='reveal')obj.scrollIntoView({block:v,behavior:'instant'});
     else if(key==='pause'){movieRequest?.abort();obj.pause()}
     else if(v==='')obj.removeAttribute(key);
     else obj.setAttribute(key,v);
@@ -328,6 +330,14 @@ const env={
         if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||e.button!==0)return;
         if(target.hasAttribute('data-play')||target.id==='cover'||!target.getAttribute('href').startsWith('#'))e.preventDefault();
         send(code,id);
+      };
+      return;
+    }
+    if(event==='position'){
+      target.onclick=e=>{
+        const r=target.getBoundingClientRect();
+        if(!e.detail)send(code,id,0.5,0.5);
+        else if(r.width&&r.height)send(code,id,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height);
       };
       return;
     }
@@ -458,7 +468,7 @@ const env={
 };
 
 try{
-  const module=asset('press.wasm?v=2').then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes,{env}));
+  const module=asset('press.wasm?v=3').then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes,{env}));
   const vectors=Array.from(document.querySelectorAll('[data-vector]'),async img=>{
     const xml=await (await asset(img.src)).text();
     const root=new DOMParser().parseFromString(xml,'image/svg+xml').documentElement;

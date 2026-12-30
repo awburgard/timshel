@@ -103,7 +103,7 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
       <meta name="description" content="Swim with the koi, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">${delivery.sharing()}
       <link rel="icon" href="assets/Editor.svg">
       <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
-      <link rel="stylesheet" href="assets/site.css?v=24">
+      <link rel="stylesheet" href="assets/site.css?v=25">
       <script>
         if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
           document.documentElement.classList.add("inking");
@@ -120,7 +120,7 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
         };
         document.addEventListener("click", pendingDemo);
       </script>
-      <script type="module" src="assets/browser.js?v=20"></script>
+      <script type="module" src="assets/browser.js?v=21"></script>
     </head>
     <body id="top">
     <a class="skip" href="#examples">Skip to the demos</a>
@@ -157,14 +157,19 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
                 <path d="M4 10a8.2 8.2 0 1 1 1 6 M4 4v6h6"/>
               </svg>
             </button>
+            <div class="shallows">
+              <img src="assets/shallows.svg" width="1600" height="400" alt="">
+              <button type="button" id="ripple" hidden aria-label="Make a ripple to draw the koi closer"><span>Make a ripple</span></button>
+            </div>
           </figure>
           <span id="bridge" aria-hidden="true"></span>
+          <span id="shallows" aria-hidden="true"></span>
         </div>
       </section>
       <section id="koi" class="wrap">
         <div class="beneath">
           <h2>Beneath the surface</h2>
-          <p>Each stroke travels from head to tail.</p>
+          <p id="koi-lead">Each stroke travels from head to tail.</p>
           <p class="note">This fish comes from <a href="#play-pond" data-play="pond">Koi Pond</a>. Timshel bends ten joints along its spine and draws each pose in ink, right in your browser.</p>
           <details><summary>Read the animation code</summary>
             <p>Swim takes two seconds per cycle. Dart takes less than one. The slider blends the two poses before the engine moves the vertices.</p>
@@ -333,7 +338,8 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
           </details>
           <details><summary>How this page works</summary>
             <p>Blood draws the valley, cuts the bridge stones and writes the HTML. In your browser, Blood compiled to WebAssembly moves the water and draws the bridge’s reflection. A small JavaScript adapter connects it to the page.</p>
-            <p>The koi uses the desktop model, animation and skinning code. The garden editor shares the engine’s placement, dragging and undo tools. Guard and Avalanche share the desktop games’ physics, meshes and printed materials.</p>
+            <p>In the <a href="#shallows">shallows</a>, two small koi follow the ripples you make. Each fish is a set of ink shapes that bend along a spine. The larger koi below them uses the desktop engine’s 3D model, animation and skinning code.</p>
+            <p>The garden editor shares the engine’s placement, dragging and undo tools. Guard and Avalanche share the desktop games’ physics, meshes and printed materials.</p>
             <p>The playable scenes use a fixed-height camera and a Blood software renderer in a browser worker. The four films show the native renderer on Linux. Unmute Guard or Avalanche to hear the desktop sound engine. <a href="notices.txt">Software ${link_end("credits")}</a></p>
           </details>
         </div>
@@ -359,7 +365,7 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
             std.sys.Fs.write("dist/$name",std.sys.Fs.read(name)?)?
         }
     }
-    for (print,file) in [("Valley","valley"),("Crossing","crossing"),("Underline","underline")] {
+    for (print,file) in [("Valley","valley"),("Crossing","crossing"),("Shallows","shallows"),("Underline","underline")] {
         std.sys.Fs.write("dist/assets/${file}.svg",std.sys.Fs.read("proofs/${print}.svg")?)?
     }
     std.sys.Fs.write("dist/assets/timshel-social.png",std.sys.Fs.read("proofs/Timshel.png")?)?
