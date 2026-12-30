@@ -27,8 +27,8 @@ tools/package
 Review every new filename. Scan the source, Git history and extracted site for credentials, private paths, network addresses and personal metadata. Review commit authors and committers separately. A public forge exposes the repository owner and may associate account activity with releases and pushes.
 
 ```sh
-gitleaks git --redact --log-opts="--all" .
-gitleaks dir --redact --max-archive-depth=2 output/timshel-web
+gitleaks git --config .gitleaks.toml --redact --log-opts="--all" .
+gitleaks dir --config .gitleaks.toml --redact --max-archive-depth=2 output/timshel-web
 ```
 
 The project’s [Gitleaks 8.30.1 configuration](../.gitleaks.toml) keeps default rules and limits false positives to specific generated graphics declarations and a deterministic replay fixture. Verify the origin of any new finding. A clean scan does not certify the absence of sensitive data.
