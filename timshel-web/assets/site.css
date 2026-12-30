@@ -61,7 +61,7 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 .sources a{display:flex;align-items:center;gap:.38em;min-height:44px}
 .sources svg{width:1.65em;flex:none}
 /* Give every line of a wrapped link its own full impression. Keep the
-   icons outside the stroke and centre the footer lettering beside them. */
+   icons and seals outside the stroke and centre the lettering beside them. */
 p a,.link-label{
   font:italic 1em/1 Alder,sans-serif;letter-spacing:.008em;
   background:url(underline.svg) left bottom / 100% .23em no-repeat;
@@ -71,7 +71,7 @@ p a{color:var(--red);font-size:1.075em}
 .link-label{padding-block:.35em}
 p a:is(:hover,:focus-visible),#koi .actions a:is(:hover,:focus-visible){color:var(--ink);text-decoration:none}
 p a:focus-visible{outline:2px solid var(--red);outline-offset:0}
-.sources a:is(:hover,:focus-visible){color:var(--red);text-decoration:none}
+.sources a:is(:hover,:focus-visible),a.brand:is(:hover,:focus-visible){color:var(--red);text-decoration:none}
 p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background-size:100% .28em}
 .link-end{white-space:nowrap}
 .link-end svg{display:inline-block;width:.78em;margin-left:.26em;vertical-align:baseline}
@@ -98,6 +98,7 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 @media(max-width:600px){
  :root{font-size:16px}
  .brand{font-size:1.35rem}
+ a.brand{min-width:44px;min-height:44px}
  header .brand{font-size:0}
  header .brand .seal{width:40px}
  nav{gap:5vw;font-size:1.06rem}

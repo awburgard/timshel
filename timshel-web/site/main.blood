@@ -67,6 +67,9 @@ priv fn link_end(word: str) -> str {
 
 priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let seal = std.sys.Fs.read_text("proofs/Seal.svg")?
+    let home = """
+    <a class="brand" href="#top"><span class="seal">$seal</span><span class="link-label">Timshel</span></a>
+    """
     let branch = std.sys.Fs.read_text("proofs/Branch.svg")?
     let drop = std.sys.Fs.read_text("proofs/Drop.svg")?
     let pose = excerpt(std.sys.Fs.read_text("engine/print.blood")?,"pub fn Study.render")
@@ -103,7 +106,7 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
       <meta name="description" content="Swim with the koi, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">${delivery.sharing()}
       <link rel="icon" href="assets/Editor.svg">
       <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
-      <link rel="stylesheet" href="assets/site.css?v=25">
+      <link rel="stylesheet" href="assets/site.css?v=26">
       <script>
         if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
           document.documentElement.classList.add("inking");
@@ -125,7 +128,7 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
     <body id="top">
     <a class="skip" href="#examples">Skip to the demos</a>
     <header>
-      <a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
+      $home
       <nav aria-label="Main"><a href="#examples">Play demos</a><a href="#engine">Engine</a><a href="#guide">Field guide</a></nav>
     </header>
     <main>
@@ -345,7 +348,7 @@ priv fn page() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malforme
         </div>
       </section>
     </main>
-    <footer class="wrap" id="sources"><a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
+    <footer class="wrap" id="sources">$home
       <div class="sources"><a href="https://github.com/awburgard/timshel">$branch<span class="link-label">GitHub</span></a>
         <a href="https://blood-lang.org/">$drop<span class="link-label">Blood language</span></a></div></footer>
     </body>
