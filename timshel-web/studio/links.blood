@@ -1,5 +1,15 @@
 namespace studio
 
+// A broad cut with a second fine edge. Stretch the impression to the
+// length of each line of lettering, keeping the nib the same height.
+fn underline() -> Sheet {
+    let out = sheet("Underline",180,8)
+    let stroke = "M1 4 47 1.5Q74 -1 147 .7L180 2 159 2.6 177 3 152 3.8 96 3 22 6 33 4.5 0 6Z"
+    stroke.push(" M19 8Q83 3 121 4.6L162 5.6 110 5.9 113 5.7 65 6.3Z")
+    out.emit(stroke,"#ac2815","stroke")
+    out
+}
+
 // Cut these directly at lettering scale. Broad counters and tapered edges
 // keep the paper visible even at the smallest footer size.
 fn git_branch() -> Sheet {

@@ -58,13 +58,15 @@ To replace the films, first generate the woodcut masters with the desktop comman
 
 ### Rebuild the lettering
 
-The web and desktop builds use the checked-in Alder and Blackthorn fonts. To recreate the original outlines, use Python 3.12 with the packages in [design/requirements.txt](design/requirements.txt) in a separate environment. Run `python design/typefaces.py` to write both TTF and WOFF2 files under `proofs/fonts/`. Compare the generated WOFF2s with `assets/` before replacing anything. [The desktop import tool](../blood-engine/tools/import-brand) reads the WOFF2 files and generated artwork.
+The web and desktop builds share Alder and Blackthorn. Web links use a third face, Alder Italic, with diamond dots, curved feet and a 12° slant. [The Blood drawing code](studio/links.blood) makes the red underline. CSS stretches a fresh copy under each line when a link wraps. Print and forced colors use a standard underline.
+
+To recreate the original outlines, use Python 3.12 with the packages in [design/requirements.txt](design/requirements.txt) in a separate environment. Run `python design/typefaces.py` to write both TTF and WOFF2 files under `proofs/fonts/`. Compare the generated WOFF2s with `assets/` before replacing anything. [The desktop import tool](../blood-engine/tools/import-brand) reads the two upright faces and generated artwork.
 
 ## Source
 
 - `studio/` draws the valley, ledge, crossing, seal and four instruments in Blood. It writes SVG for the web and command files for ArtCraft from the same shapes. The generator uses seeded grain, contour subdivision, half-plane clipping, insets, winding and scan lines. The seal and keystone share one set of contours. The new cuts differ slightly in grain and hatching from the original hand-edited edition kept in `design/`. Treat `proofs/` as generated output. Save any manual edits elsewhere.
 - [The footer artwork](studio/links.blood) uses the same ink, paper and vermilion as the seal. A Git branch marks the repository and a drop over two ripples marks the Blood language. The inline field guide arrows live in `site/main.blood`. All three shapes travel with the page and leave the link names to the visible text.
-- `site/main.blood` builds the HTML, embeds the instrument SVGs and the source of the throw, and assembles the distribution. The two fonts, wordmark, favicon and CSS are source assets in `assets/`.
+- `site/main.blood` builds the HTML, embeds the instrument SVGs and the source of the throw, and assembles the distribution. The fonts, wordmark, favicon and CSS are source assets in `assets/`.
 - `press/app.blood` owns page state and dispatches events. `press/host.blood` declares the browser interface. The compiler exports a startup function and an event handler from `press.wasm`. Blood owns playback state between calls via std.hot. The browser owns opaque DOM, Canvas and Path2D handles.
 - `press/koi.blood` connects the stone's last splash to the model in `swimmer/`. The animation and skinning code also runs in the desktop engine. `plate/` draws the still used before the worker starts.
 - `press/games.blood` owns the dialog controls. `arcade/` and `live/` run the games in a worker. The browser shares the desktop game rules in `guard/`, physics in `demo/`, fish movement in `pond/` and scene editing in `engine/`. The paths in the import script's `shared` array are refreshed from the native engine.

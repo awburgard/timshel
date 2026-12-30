@@ -9,10 +9,12 @@ from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+CSS_ASSETS = {"TimshelAlder.woff2", "TimshelAlderItalic.woff2", "TimshelBlackthorn.woff2", "underline.svg"}
 EXPECTED = {
     "index.html", "press.wasm", "notices.txt",
+    *("assets/" + name for name in CSS_ASSETS),
     *("assets/" + name for name in (
-        "TimshelAlder.woff2", "TimshelBlackthorn.woff2", "Editor.svg", "Wordmark.svg",
+        "Editor.svg", "Wordmark.svg",
         "ledge.svg", "valley.svg", "crossing.svg", "site.css", "browser.js", "worker.js",
         "koi.png", "koi.glb", "garden.glb", "props.glb", "swimmer.wasm", "live.wasm",
     )),
@@ -61,6 +63,10 @@ def check_tree(root, pages_host=None):
         if name.endswith(".wasm"):
             require(item.read_bytes()[:8] == b"\0asm\1\0\0\0", "Invalid WASM header")
     require(files == EXPECTED, f"Missing files: {sorted(EXPECTED - files)}")
+    # The standalone builder embeds these exact relative URLs before hashing the CSS.
+    css = (root / "assets/site.css").read_text(encoding="utf-8")
+    require("@import" not in css.lower() and set(re.findall(r"url\(([^)]*)\)", css, re.I)) == CSS_ASSETS,
+            "Check stylesheet asset URLs")
     if pages_host is not None:
         require((root / "CNAME").is_file() and (root / ".nojekyll").is_file(),
                 "Expected CNAME and .nojekyll in the Pages deployment")
@@ -245,7 +251,7 @@ def verify_offline(root, standalone):
     module = re.search(rb'<script type="module">(.*?)</script>', bare, re.S)[1]
     style = re.search(rb"<style>(.*?)</style>", bare, re.S)[1]
     require(module == (root / "assets/browser.js").read_bytes(), "Offline module differs from site")
-    require(style.replace(b"assets/Timshel", b"Timshel") == (root / "assets/site.css").read_bytes(),
+    require(style == (root / "assets/site.css").read_bytes().replace(b"url(", b"url(assets/"),
             "Offline styles differ from site")
     print(f"Verified {len(seen)} embedded assets, offline scripts, stylesheet and security policy.")
 

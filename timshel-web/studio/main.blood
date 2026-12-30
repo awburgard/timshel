@@ -14,7 +14,8 @@ struct Sheet {
 }
 
 fn sheet(name: str, w: i32, h: i32) -> Sheet {
-    let extra = if name == "Crossing" { " preserveAspectRatio=\"none\"" } else { " aria-hidden=\"true\"" }
+    let stretch = name == "Crossing" || name == "Underline"
+    let extra = if stretch { " preserveAspectRatio=\"none\"" } else { " aria-hidden=\"true\"" }
     Sheet {
         name: name.clone(), batch: name == "Crossing"
         svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\"$extra>\n"
@@ -92,8 +93,16 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     save(geometry())?
     save(git_branch())?
     save(ink_drop())?
+    save(underline())?
     save(ledge())?
     save(valley())?
+}
+
+test "the underline can stretch with a link while its icons keep their proportions" {
+    let mark = underline()
+    assert mark.svg.contains("preserveAspectRatio=\"none\"") && mark.svg.contains("<path ")
+    assert !git_branch().svg.contains("preserveAspectRatio=\"none\"")
+    assert !ink_drop().svg.contains("preserveAspectRatio=\"none\"")
 }
 
 test "the same seal is registered on the arch and on the page" {

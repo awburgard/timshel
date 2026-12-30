@@ -1,4 +1,4 @@
-"""Build the two original typefaces from vector outlines and seeded cuts.
+"""Build Alder, Alder Italic and Blackthorn from vector outlines and seeded cuts.
 
 Run from timshel-web with Python 3.12 and design/requirements.txt. Compare
 the WOFF2 files in proofs/fonts with assets before updating the web edition.
@@ -6,12 +6,12 @@ the WOFF2 files in proofs/fonts with assets before updating the web edition.
 
 import random
 import string
-from math import hypot
+from math import hypot, radians, tan
 from pathlib import Path
 
 import shapely as sh
 from shapely import box as b, union_all as u
-from shapely.affinity import rotate, scale, translate
+from shapely.affinity import rotate, scale, skew, translate
 from fontTools import agl
 from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 from fontTools.fontBuilder import FontBuilder
@@ -421,7 +421,59 @@ def gap(c, name):
     return 5 if name == "Blackthorn" else 6
 
 
+ITALIC_ANGLE = 12
+
+
+def alder_italic(regular):
+    """Cut a companion for short links at paragraph sizes."""
+    random.seed(172)
+    letters = regular.copy()
+
+    def cut(points):
+        return wear(outline(points), 0)
+
+    # Diamond dots, rising entry strokes and turned feet.
+    dot = cut("-1 8 10 -3 21 8 9 19")
+    letters["i"] = dot | cut(
+        "-5 35 11 29 17 30 17 84 C17 96 23 93 29 86 32 90 C20 106 1 106 1 87 1 40 -5 40"
+    )
+    letters["j"] = (regular["j"] - b(-1, -6, 45, 20)) | translate(dot, 17, 0)
+    letters["l"] = cut("-5 3 16 -2 16 83 C16 95 22 94 30 86 32 91 C20 106 0 106 0 86 0 10 -5 9")
+    letters["t"] = cut(
+        "11 18 26 9 25 31 51 30 49 40 25 40 25 80 C25 93 32 97 48 85 49 92 "
+        "C31 107 9 105 9 82 9 40 0 41 0 33 10 31"
+    )
+    letters["r"] = cut(
+        "-5 34 13 29 14 43 C23 27 35 24 45 34 39 48 30 43 C23 41 15 52 15 65 15 100 -1 100 0 39 -5 39"
+    )
+    letters["y"] = cut(
+        "1 30 18 30 38 81 55 30 68 30 39 101 C28 130 14 135 -1 128 3 116 C14 121 23 120 29 101"
+    )
+    letters["k"] = cut(
+        "-5 3 15 -2 15 67 49 30 65 30 36 58 53 85 C57 92 61 95 68 91 69 96 "
+        "C56 105 45 102 39 91 25 68 15 77 15 100 0 100 0 10 -5 9"
+    )
+    letters["v"] = cut("0 30 18 30 37 85 C46 70 57 48 51 31 64 28 C76 47 55 79 37 101 28 101")
+    for c in "aduhnm":
+        x = round(regular[c].bounds[2])
+        foot = cut("0 78 15 79 15 84 C15 94 20 94 25 87 28 91 C19 104 1 105 0 88")
+        letters[c] = (letters[c] - b(x - 15, 83, x + 5, 108)) | translate(foot, x - 15, 0)
+    for c in "bhd":
+        head = cut("-5 3 15 -2 15 13 0 10 -5 9")
+        letters[c] |= translate(head, 53 if c == "d" else 0, 0)
+
+    # Keep the middle of the lowercase steady and allow ink to spread
+    # slightly to hold the fine crossbars at small sizes.
+    return {
+        c: skew(g.buffer(0.95, join_style="mitre", mitre_limit=1.2),
+                xs=-ITALIC_ANGLE, origin=(0, 65))
+        for c, g in letters.items()
+    }
+
+
+families["AlderItalic"] = alder_italic(families["Alder"])
 for name, f in families.items():
+    italic = name == "AlderItalic"
     fb = FontBuilder(1000, isTTF=True)
     cmap = {ord(c): gid(c) for c in f}
     cmap[32] = cmap[160] = "space"
@@ -447,18 +499,26 @@ for name, f in families.items():
                 pen.closePath()
         key = gid(c) if c else ".notdef"
         glyphs[key] = pen.glyph()
-        metrics[key] = (round(g.bounds[2] * 7) + 2 * lsb, lsb)
+        if italic and c:
+            # Measure the advance on the upright stem. The sloping strokes
+            # can overhang it, so take the bearing from the actual outline.
+            extra = 10 if c in "ilr" else 7 if c in "aduhnm" else 0
+            width = round((families["Alder"][c].bounds[2] + extra) * 7) + 2 * lsb
+            metrics[key] = (width, glyphs[key].coordinates.calcIntBounds()[0])
+        else:
+            metrics[key] = (round(g.bounds[2] * 7) + 2 * lsb, lsb)
     fb.setupGlyf(glyphs)
     fb.setupHorizontalMetrics(metrics)
     fb.setupHorizontalHeader(ascent=850, descent=-260)
-    fam = "Timshel " + name
+    fam = "Timshel Alder" if italic else "Timshel " + name
+    full = fam + " Italic" if italic else fam
     fb.setupNameTable(
         dict(
             familyName=fam,
-            styleName="Regular",
-            uniqueFontIdentifier=fam + " 0.100",
-            fullName=fam,
-            psName="Timshel" + name + "-Regular",
+            styleName="Italic" if italic else "Regular",
+            uniqueFontIdentifier=full + " 0.100",
+            fullName=full,
+            psName="TimshelAlder-Italic" if italic else "Timshel" + name + "-Regular",
             version="Version 0.100",
         )
     )
@@ -472,6 +532,12 @@ for name, f in families.items():
     )
     fb.setupPost()
     fb.setupMaxp()
+    if italic:
+        fb.font["head"].macStyle = 2
+        fb.font["OS/2"].fsSelection = 1
+        fb.font["post"].italicAngle = -ITALIC_ANGLE
+        fb.font["hhea"].caretSlopeRise = 1000
+        fb.font["hhea"].caretSlopeRun = round(1000 * tan(radians(ITALIC_ANGLE)))
     addOpenTypeFeaturesFromString(
         fb.font,
         "feature kern { "

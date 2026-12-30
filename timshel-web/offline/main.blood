@@ -17,17 +17,18 @@ fn asset(path: str,mime: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let html = std.sys.Fs.read_text("dist/index.html")?
     let css = std.sys.Fs.read_text("dist/assets/site.css")?
-    for face in ["TimshelAlder.woff2","TimshelBlackthorn.woff2"] {
-        let src = asset("assets/$face","font/woff2")?
-        css = css.replace(face,src)
-        html = html.replace("assets/$face",src)
+    for (file,mime) in [("TimshelAlder.woff2","font/woff2"),("TimshelAlderItalic.woff2","font/woff2"),
+                        ("TimshelBlackthorn.woff2","font/woff2"),("underline.svg","image/svg+xml")] {
+        let src = asset("assets/$file",mime)?
+        css = css.replace(file,src)
+        html = html.replace("assets/$file",src)
     }
     let js = std.sys.Fs.read_text("dist/assets/browser.js")?.replace("press.wasm",asset("press.wasm","application/wasm")?)
     let hosted = delivery.policy(html)?
     assert html.contains(hosted)
     html = html.replace(hosted,delivery.policy(html,js,css)?)
     assert !js.contains("</script>") && !css.contains("</style>")
-    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=21\">","<style>$css</style>")
+    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=22\">","<style>$css</style>")
     html = html.replace("<script type=\"module\" src=\"assets/browser.js?v=19\"></script>","<script type=\"module\">$js</script>")
     for name in ["Editor.svg","Wordmark.svg","ledge.svg","valley.svg?v=11","crossing.svg?v=11"] {
         let file = name.split("?")[0]

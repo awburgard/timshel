@@ -11,7 +11,7 @@ case "${1:-serve}" in
  test) blood check press swimmer arcade; exec blood test delivery site flight preview studio engine plate guard demo sound pond live offline ;;
  art)
     blood run studio.main
-      for name in Branch Clock Crossing Drop Geometry Ledge Navigation Physics Seal Valley; do
+    for name in Branch Clock Crossing Drop Geometry Ledge Navigation Physics Seal Underline Valley; do
       "${VC:-vectorcraft-cli}" run --commands "proofs/$name.json" --export "proofs/$name.vectorcraft" >/dev/null
       echo "proofs/$name.vectorcraft"
     done
