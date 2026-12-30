@@ -1,0 +1,32 @@
+namespace delivery
+
+pub const TITLE: str = "Timshel — An experimental 3D game engine written in Blood"
+pub const OG_PREFIX: str = " prefix=\"og: https://ogp.me/ns#\""
+
+// Crawlers read the first response without JavaScript. Both public copies
+// point to the same permanent URL. The standalone edition omits this block.
+pub fn sharing() -> str {
+    let home = "https://timshel.build/"
+    let image = "${home}assets/timshel-social.png"
+    let description = "Play four browser demos, from a koi pond to a 300-crate avalanche. A hobby experiment with an early version of Blood. Do not use in production."
+    let alt = "A woodcut of the Timshel wordmark above a stone bridge framed by pines. A vermilion sunrise reflects in the river below."
+    let tags = """
+    <link rel="canonical" href="$home">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="Timshel">
+    <meta property="og:url" content="$home">
+    <meta property="og:title" content="$TITLE">
+    <meta property="og:description" content="$description">
+    <meta property="og:image" content="$image">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="$alt">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="$TITLE">
+    <meta name="twitter:description" content="$description">
+    <meta name="twitter:image" content="$image">
+    <meta name="twitter:image:alt" content="$alt">
+    """
+    "\n  ${tags.replace("\n","\n  ")}"
+}

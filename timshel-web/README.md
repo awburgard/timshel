@@ -62,6 +62,12 @@ The web and desktop builds share Alder and Blackthorn. Web links use a third fac
 
 To recreate the original outlines, use Python 3.12 with the packages in [design/requirements.txt](design/requirements.txt) in a separate environment. Run `python design/typefaces.py` to write both TTF and WOFF2 files under `proofs/fonts/`. Compare the generated WOFF2s with `assets/` before replacing anything. [The desktop import tool](../blood-engine/tools/import-brand) reads the two upright faces and generated artwork.
 
+### Rebuild the link preview
+
+Run `./dev build` and open `dist/assets/timshel-social.png`. The [share print](studio/share.blood) reuses the wordmark outlines, mountain ridges, bridge stones and carved seal. [Blood rasterizes the drawing](studio/raster.blood) with 16 samples per pixel and writes a 1200 × 630 PNG. Check that the wordmark, sun and arch all fit inside the central 630 × 630 square for apps that crop the sides.
+
+[The sharing tags](delivery/sharing.blood) give Open Graph and X readers the title, description, image and alt text in the initial HTML. Both hosts point to [the same print](https://timshel.build/assets/timshel-social.png). A visit to the page does not need to download it. The offline edition omits the tags and PNG.
+
 ## Source
 
 - `studio/` draws the valley, ledge, crossing, seal and four instruments in Blood. It writes SVG for the web and command files for ArtCraft from the same shapes. The generator uses seeded grain, contour subdivision, half-plane clipping, insets, winding and scan lines. The seal and keystone share one set of contours. The new cuts differ slightly in grain and hatching from the original hand-edited edition kept in `design/`. Treat `proofs/` as generated output. Save any manual edits elsewhere.

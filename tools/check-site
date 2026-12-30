@@ -7,11 +7,16 @@ import hashlib
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import struct
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+import zlib
 
+HOME = "https://timshel.build/"
+CARD = "assets/timshel-social.png"
+CARD_SIZE = (1200, 630)
 CSS_ASSETS = {"TimshelAlder.woff2", "TimshelAlderItalic.woff2", "TimshelBlackthorn.woff2", "underline.svg"}
 EXPECTED = {
-    "index.html", "press.wasm", "notices.txt",
+    "index.html", "press.wasm", "notices.txt", CARD,
     *("assets/" + name for name in CSS_ASSETS),
     *("assets/" + name for name in (
         "Editor.svg", "Wordmark.svg",
@@ -32,6 +37,25 @@ EXTERNAL = {
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def check_print(png):
+    # The Blood encoder writes an opaque RGB print with a single data chunk.
+    # Reject extra chunks (including text, timestamps and EXIF) and trailing data.
+    require(len(png) < 1_000_000 and png.startswith(b"\x89PNG\r\n\x1a\n"), "Invalid social PNG")
+    offset = 8
+    for kind in (b"IHDR", b"IDAT", b"IEND"):
+        size = int.from_bytes(png[offset:offset + 4], "big")
+        end = offset + 8 + size
+        require(end + 4 <= len(png) and png[offset + 4:offset + 8] == kind, "Unexpected social PNG chunk")
+        require(zlib.crc32(png[offset + 4:end]) == int.from_bytes(png[end:end + 4], "big"),
+                "Corrupt social PNG")
+        if kind == b"IHDR":
+            require(png[offset + 8:end] == struct.pack(">IIBBBBB", *CARD_SIZE, 8, 2, 0, 0, 0),
+                    "Wrong social PNG size or format")
+        if kind == b"IEND":
+            require(size == 0 and end + 4 == len(png), "Extra data in social PNG")
+        offset = end + 4
 
 
 def check_tree(root, pages_host=None):
@@ -63,6 +87,7 @@ def check_tree(root, pages_host=None):
         if name.endswith(".wasm"):
             require(item.read_bytes()[:8] == b"\0asm\1\0\0\0", "Invalid WASM header")
     require(files == EXPECTED, f"Missing files: {sorted(EXPECTED - files)}")
+    check_print((root / CARD).read_bytes())
     # The standalone builder embeds these exact relative URLs before hashing the CSS.
     css = (root / "assets/site.css").read_text(encoding="utf-8")
     require("@import" not in css.lower() and set(re.findall(r"url\(([^)]*)\)", css, re.I)) == CSS_ASSETS,
@@ -80,6 +105,13 @@ class Page(HTMLParser):
         self.policies = []
         self.scripts = []
         self.private = False
+        self.in_head = False
+        self.canonical = []
+        self.sharing = {}
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
 
     def handle_starttag(self, tag, attrs):
         data = dict(attrs)
@@ -88,11 +120,22 @@ class Page(HTMLParser):
             require(data["id"] not in self.ids, "Duplicate page ID")
             self.ids.add(data["id"])
         require(tag not in {"base", "object", "embed", "iframe"}, "Unexpected HTML element")
+        if tag == "head":
+            self.in_head = True
         if tag == "meta":
             if data.get("http-equiv", "").lower() == "content-security-policy":
                 self.policies.append(data["content"])
             if data.get("name") == "referrer" and data.get("content") == "no-referrer":
                 self.private = True
+            for attr in ("property", "name"):
+                field = (data.get(attr) or "").lower()
+                if not field.startswith(("og:", "twitter:")):
+                    continue
+                require(self.in_head and len(self.policies) == 1 and self.private, "Misplaced social metadata")
+                require(attr == ("property" if field.startswith("og:") else "name") and
+                        len(attrs) == 2 and (data.get("content") or "").strip(), "Invalid social metadata")
+                require(field not in self.sharing, "Duplicate social metadata")
+                self.sharing[field] = data["content"]
         if tag == "script":
             self.scripts.append(data.get("src"))
         for key in ("src", "href", "data-model", "data-module", "data-garden", "data-worker", "data-poster"):
@@ -100,12 +143,35 @@ class Page(HTMLParser):
                 continue
             require(len(self.policies) == 1 and self.private, "Policy must precede resource tags")
             link = data[key]
+            if tag == "link" and key == "href" and data.get("rel") == "canonical":
+                require(self.in_head and len(attrs) == 2 and link == HOME, "Invalid canonical URL")
+                self.canonical.append(link)
+                continue
             if tag == "a" and link in EXTERNAL:
                 continue
             if link.startswith("#"):
                 self.links.add(link[1:])
                 continue
             require(link.split("?")[0] in EXPECTED, "Unexpected URL in static site")
+
+
+def verify_sharing(page, html):
+    require(page.canonical == [HOME], "Expected one canonical URL")
+    fields = page.sharing
+    description = fields.get("og:description", "")
+    alt = fields.get("og:image:alt", "")
+    require("Do not use in production" in description and len(description) <= 200, "Check social warning")
+    require("Timshel" in alt and len(alt) <= 420, "Check social image description")
+    title = re.findall(r"<title>(.*?)</title>", html, re.S)
+    require(len(title) == 1 and "Timshel" in title[0], "Check page title")
+    require(fields == {
+        "og:type": "website", "og:site_name": "Timshel", "og:url": HOME,
+        "og:title": title[0], "og:description": description,
+        "og:image": HOME + CARD, "og:image:type": "image/png", "og:image:alt": alt,
+        "og:image:width": str(CARD_SIZE[0]), "og:image:height": str(CARD_SIZE[1]),
+        "twitter:card": "summary_large_image", "twitter:title": title[0],
+        "twitter:description": description, "twitter:image": HOME + CARD, "twitter:image:alt": alt,
+    }, "Check social metadata")
 
 
 def verify_warnings(html):
@@ -124,6 +190,7 @@ def verify_html(root):
     page = Page()
     page.feed(html)
     page.close()
+    verify_sharing(page, html)
     require(len(page.policies) == 1, "Expected exactly one security policy")
     require(not page.links - page.ids, "Broken internal link")
     require({"play-pond", "play-garden", "play-avalanche", "play-guard"} <= page.ids, "Missing demos")
@@ -183,6 +250,10 @@ def cloudflare_zip(root, output, policy, anchors):
   Cross-Origin-Resource-Policy: same-origin
   Cross-Origin-Opener-Policy: same-origin
 
+/{CARD}
+  ! Cross-Origin-Resource-Policy
+  Cross-Origin-Resource-Policy: cross-origin
+
 https://:project.pages.dev/*
   X-Robots-Tag: noindex
 
@@ -219,7 +290,7 @@ def verify_offline(root, standalone):
     # Repeated assets (such as the first poster) must also match byte for byte.
     require(standalone.is_file() and not standalone.is_symlink(), "Expected a standalone page")
     html = standalone.read_bytes()
-    assets = EXPECTED - {"index.html", "assets/browser.js", "assets/site.css"}
+    assets = EXPECTED - {"index.html", "assets/browser.js", "assets/site.css", CARD}
     known = {hashlib.sha256((root / name).read_bytes()).digest(): name for name in assets}
     seen = set()
 
@@ -246,6 +317,8 @@ def verify_offline(root, standalone):
     expected = expected.replace(b"'self'", pin(scripts[1]), 1).replace(b"'self'", pin(styles[0]), 1)
     require(policy[0] == expected.replace(b"'self'", b"data:"), "Check offline policy or hashes")
     bare = re.sub(rb"data:[a-z0-9./+-]+;base64,([a-zA-Z0-9+/=]+)", embedded, html)
+    require(all(marker not in bare for marker in (b'rel="canonical"', b'property="og:', b'name="twitter:',
+                                                 CARD.encode())), "Hosted sharing tags in offline page")
     verify_warnings(bare)
     require(seen == assets, "Missing embedded asset")
     module = re.search(rb'<script type="module">(.*?)</script>', bare, re.S)[1]
@@ -270,4 +343,4 @@ if __name__ == "__main__":
         verify_offline(args.site, args.standalone)
     if args.cloudflare_zip:
         cloudflare_zip(args.site, args.cloudflare_zip, policy, anchors)
-    print(f"Verified {len(EXPECTED)} static files, demo links, boot script, security policy and notices.")
+    print(f"Verified {len(EXPECTED)} static files, link preview, demos, boot script, security policy and notices.")

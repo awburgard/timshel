@@ -16,6 +16,9 @@ fn asset(path: str,mime: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 
 pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let html = std.sys.Fs.read_text("dist/index.html")?
+    let sharing = delivery.sharing()
+    assert html.contains(sharing)
+    html = html.replace(sharing,"").replace(delivery.OG_PREFIX,"")
     let css = std.sys.Fs.read_text("dist/assets/site.css")?
     for (file,mime) in [("TimshelAlder.woff2","font/woff2"),("TimshelAlderItalic.woff2","font/woff2"),
                         ("TimshelBlackthorn.woff2","font/woff2"),("underline.svg","image/svg+xml")] {

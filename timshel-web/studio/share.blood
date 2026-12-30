@@ -1,0 +1,112 @@
+namespace studio
+
+priv fn coordinate(text: str) -> f64 {
+    let value = std.num.parse_f64_bytes(std.bytes.of_str(text)) ?? std.f64.from_bits(std.f64.INF)
+    assert value.is_finite()
+    value
+}
+
+// Wordmark.svg has seven outlines made entirely of absolute M/L/Z paths.
+// Its small reverse-wound cuts let the paper through the tall letters.
+fn wordmark(mut out: Sheet, svg: str) {
+    let letters = svg.split("<path d=\"")
+    assert letters.len() == 8
+    for i in 1..letters.len() {
+        let d = letters[i].split("\"")[0]
+        for contour in d.split("Z") {
+            if contour.trim().is_empty() { continue }
+            let points = Vec.new<(f64,f64)>()
+            let parts = contour.trim().split(" ")
+            assert parts.len()%2 == 0
+            for k in 0..parts.len()/2 {
+                let cmd = parts[k*2]
+                assert cmd.starts_with(if k == 0 { "M" } else { "L" })
+                points.push((coordinate(cmd[1..]),coordinate(parts[k*2+1])))
+            }
+            out.poly(points,if winding(points) < 0.0 { PAPER } else { INK })
+        }
+    }
+}
+
+fn waterline(mut out: Sheet, mut g: Grain) {
+    // The middle distance begins inside the arch. Cut the banks back
+    // in steps so the slivers of red lead the eye into the valley.
+    out.poly(rect(0.0,385.0,1200.0,630.0),PAPER)
+    mountain(mut out,mut g,[(300.0,347.0),(518.0,415.0),(548.0,406.0),(585.0,425.0),
+        (601.0,422.0),(616.0,426.0),(675.0,399.0),(710.0,410.0),(900.0,340.0)],28.0,-1.55,PAPER,INK)
+    let forest: Vec<(f64,f64)> = [(250.0,369.0),(427.0,411.0),(533.0,432.0),(562.0,445.0),
+        (621.0,448.0),(693.0,424.0),(864.0,389.0),(950.0,365.0)]
+    mountain(mut out,mut g,forest,23.0,1.3,INK,PAPER)
+    grove(mut out,mut g,forest,17.0)
+    out.poly(rect(0.0,450.0,1200.0,630.0),PAPER)
+    for s in SIDES {
+        for i in 0..4 {
+            let k = i.to_f64()
+            let y = 454.0+k*k*6.7+s*3.0
+            let x = 600.0+s*(25.0+31.0*k+g.r(-10.0,11.0))
+            let bank: Vec<(f64,f64)> = [(x,y),(x+52.0*s,y-13.0),(x+84.0*s,y-11.0),(x+200.0*s,y-69.0),(x+210.0*s,y+2.0)]
+            out.poly(ridge(mut g,bank,1.4),INK)
+            for _ in 0..68 {
+                let d = g.r(5.0,163.0)
+                let h = g.r(2.0,6.0+0.3*d+k*4.0)
+                fir(mut out,mut g,x+s*d,y-0.10*d,h)
+                out.cut(x+s*g.r(-15.0,146.0),y+g.r(0.0,11.0),s*g.r(9.0,73.0),g.r(-1.7,3.0),g.r(0.45,2.7),INK)
+            }
+        }
+        for _ in 0..280 {
+            let y = g.r(460.0,646.0)
+            let reach = g.r(0.0,1.0)
+            let x = 600.0+s*(11.0+(y-450.0)*0.18+reach*210.0)
+            out.cut(x,y,s*g.r(5.0,106.0),g.r(-2.6,2.6),g.r(0.54,2.4),INK)
+        }
+    }
+    for _ in 0..138 {
+        let y = g.r(452.0,639.0)
+        let t = (y-450.0)/180.0
+        let sway = 9.0*(y*0.093).sin()+4.0*(y*0.37).sin()
+        let w = g.r(7.0,38.0+70.0*t)
+        let x = 600.0+sway+g.r(-22.0,22.0)*(0.4+t)-0.5*w
+        out.cut(x,y,w,g.r(-1.9,1.5),g.r(0.74,2.65+t*1.3),RED)
+    }
+}
+
+fn skyline(mut out: Sheet) {
+    let g = grain(92)
+    let pines: Vec<(f64,f64)> = [(1.0,271.0),(52.0,336.0),(117.0,246.0),(161.0,177.0),(183.0,216.0),
+        (994.0,194.0),(1098.0,252.0),(1152.0,329.0),(1182.0,227.0),(1208.0,304.0)]
+    let marks = grain(752)
+    for (x,h) in pines {
+        pine(mut out,mut g,x,370.0,h)
+        let side = if x < 600.0 { 1.0 } else { -1.0 }
+        for _ in 0..29 {
+            let t = marks.r(0.21,0.93)
+            let w = h*marks.r(0.022,0.108)*t
+            out.cut(x+side*marks.r(1.0,9.0),370.0-h*(1.0-t),side*w,w*marks.r(0.84,1.77),marks.r(0.48,1.59),PAPER)
+        }
+    }
+    // The five birds in the opening print, caught at different wing angles.
+    let flock: Vec<(f64,f64,f64,f64)> = [(1055.0,94.0,1.26,8.0),(1020.0,116.0,1.0,3.5),
+        (991.0,105.0,0.86,6.0),(959.0,129.0,0.71,9.0),(925.0,121.0,0.53,4.0)]
+    for (x,y,s,h) in flock {
+        let wing: Vec<(f64,f64)> = [(-15.0,-h),(-8.0,-h-0.4),(-4.0,-h*0.74),(0.0,-1.0),
+            (4.0,-h*0.89),(9.0,-h),(14.0,-h+1.0),(7.0,-h+2.0),(1.0,2.0),(-1.0,2.4),(-8.0,-h+2.0)]
+        out.poly([(x+s*a,y+s*b) for (a,b) in wing],INK)
+    }
+}
+
+fn share_card(mark: Vec<Vec<(f64,f64)>>, svg: str) -> image.Image {
+    let out = sheet("Timshel",CARD_WIDTH.to_i32(),CARD_HEIGHT.to_i32())
+    out.raster = card_surface()
+    let g = grain(45)
+    out.poly(disc(600.0,354.0,168.0),RED)
+    out.raster.place(0.78,800.0,188.0)
+    ridges(mut out,mut g)
+    out.raster.place(1.0,600.0,0.0)
+    waterline(mut out,mut g)
+    skyline(mut out)
+    out.raster.place(0.90,800.0,162.0)
+    draw_crossing(mut out,mark)
+    out.raster.place(0.425,755.0,42.0)
+    wordmark(mut out,svg)
+    out.raster.image()
+}

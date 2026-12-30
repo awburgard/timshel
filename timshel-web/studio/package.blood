@@ -1,1 +1,5 @@
-Package { name: "studio", entry: "studio.main" }
+Package {
+    name: "studio"
+    deps: [Dep { name: "image" }]
+    entry: "studio.main"
+}

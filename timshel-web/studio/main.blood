@@ -6,11 +6,12 @@ const RED: str = "#c5311a"
 const PI: f64 = 3.141592653589793
 const SIDES: [f64; 2] = [-1.0,1.0]
 
-// Both outputs use the same geometry. The SVG carries playback metadata,
-// while VectorCraft keeps the individual paths available for hand editing.
+// Each output uses the same geometry. SVG carries playback metadata,
+// VectorCraft keeps editable paths and the raster draws a finished print.
 struct Sheet {
     svg: str, commands: str, name: str, batch: bool
     group: bool = false, last: str = "", pending: str = ""
+    raster: Raster = Raster {}
 }
 
 fn sheet(name: str, w: i32, h: i32) -> Sheet {
@@ -56,6 +57,10 @@ fn path(points: Vec<(f64,f64)>, precision: f64) -> str {
 
 fn Sheet.poly(mut out: Sheet, points: Vec<(f64,f64)>, color: str) {
     if points.len() < 3 { return }
+    if !out.raster.samples.is_empty() {
+        if out.raster.visible { out.raster.fill(points,color) }
+        return
+    }
     let d = path(points,if out.name == "Valley" { 10.0 } else { 100.0 })
     if out.batch {
         if out.last != color || out.pending.len() >= 5000 { out.flush() }
@@ -65,6 +70,11 @@ fn Sheet.poly(mut out: Sheet, points: Vec<(f64,f64)>, color: str) {
 }
 
 fn Sheet.layer(mut out: Sheet, label: str, start: f64, duration: f64, way: str, off: f64) {
+    if !out.raster.samples.is_empty() {
+        // The still shows the completed span, after the scaffolding comes down.
+        out.raster.visible = off == 0.0
+        return
+    }
     out.flush()
     if out.group { out.svg.push("</g>\n") }
     out.group = true
@@ -82,7 +92,7 @@ fn save(move out: Sheet) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("proofs/${out.name}.json",out.commands)?
 }
 
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, image.Error } {
     std.sys.Fs.make_dir_all("proofs")?
     let (block,mark) = seal()
     save(move block)?
@@ -96,6 +106,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     save(underline())?
     save(ledge())?
     save(valley())?
+    let card = share_card(mark,std.sys.Fs.read_text("assets/Wordmark.svg")?)
+    std.sys.Fs.write("proofs/Timshel.png",image.png_encode(card)?)?
 }
 
 test "the underline can stretch with a link while its icons keep their proportions" {

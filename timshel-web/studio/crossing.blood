@@ -143,6 +143,11 @@ fn engrave(mut out: Sheet, ring: Vec<(f64,f64)>) {
 
 fn crossing(mark: Vec<Vec<(f64,f64)>>) -> Sheet {
     let out = sheet("Crossing",1600,540)
+    draw_crossing(mut out,mark)
+    out
+}
+
+fn draw_crossing(mut out: Sheet, mark: Vec<Vec<(f64,f64)>>) {
     let g = grain(1749)
     gorge(mut out,mut g)
     supports(mut out,mut g)
@@ -161,5 +166,4 @@ fn crossing(mark: Vec<Vec<(f64,f64)>>) -> Sheet {
         engrave(mut out,points)
     }
     shores(mut out,mut g)
-    out
 }

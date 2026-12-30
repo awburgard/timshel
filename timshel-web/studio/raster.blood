@@ -1,0 +1,93 @@
+namespace studio
+
+// The share print uses the same polygons as the animated SVGs. Paint in
+// three inks on a 4x grid and average once, after all the layers are down.
+const CARD_WIDTH: u64 = 1200
+const CARD_HEIGHT: u64 = 630
+priv const GRID: u64 = 4
+priv const STRIDE: u64 = CARD_WIDTH*GRID
+
+struct Raster {
+    samples: Vec<u8> = []
+    visible: bool = true
+    scale: f64 = 1.0, left: f64 = 0.0, top: f64 = 0.0
+}
+
+fn card_surface() -> Raster {
+    Raster { samples: Vec.filled(STRIDE*CARD_HEIGHT*GRID,0u8) }
+}
+
+fn Raster.place(mut r: Raster, scale: f64, center: f64, top: f64) {
+    r.scale = scale
+    r.left = CARD_WIDTH.to_f64()*0.5-scale*center
+    r.top = top
+}
+
+fn Raster.fill(mut r: Raster, points: Vec<(f64,f64)>, color: str) {
+    assert color == PAPER || color == INK || color == RED
+    let paint: u8 = if color == INK { 1 } else if color == RED { 2 } else { 0 }
+    let grid = GRID.to_f64()
+    let edges = [((x*r.scale+r.left)*grid,(y*r.scale+r.top)*grid) for (x,y) in points]
+    let (_,t,_,b) = bounds(edges)
+    let limit = (CARD_HEIGHT*GRID).to_f64()
+    let hits = Vec.new<u64>()
+    for row in std.num.clamp(t,0.0,limit).to_u64()..std.num.clamp(b.ceil(),0.0,limit).to_u64() {
+        let y = row.to_f64()+0.5
+        hits.clear()
+        let (a,v) = edges[edges.len()-1]
+        for (x,u) in edges {
+            // A vertex shared by two edges belongs to just one half-open span.
+            if (u <= y) != (v <= y) {
+                let hit = x+(a-x)*(y-u)/(v-u)
+                hits.push(std.num.clamp(hit+0.5,0.0,STRIDE.to_f64()).to_u64())
+            }
+            a = x
+            v = u
+        }
+        hits.sort()
+        for i in 0..hits.len()/2 {
+            for col in hits[2*i]..hits[2*i+1] { r.samples[row*STRIDE+col] = paint }
+        }
+    }
+}
+
+fn Raster.image(r: Raster) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(CARD_WIDTH*CARD_HEIGHT*4)
+    let total = (GRID*GRID).to_u32()
+    for y in 0..CARD_HEIGHT {
+        for x in 0..CARD_WIDTH {
+            let counts: [u32;3] = [0,0,0]
+            for row in 0..GRID {
+                let at = (y*GRID+row)*STRIDE+x*GRID
+                for col in 0..GRID { counts[r.samples[at+col].to_u64()] += 1 }
+            }
+            // PAPER, INK and RED in the same order as the sample codes.
+            for (paper,ink,red) in [(248u32,32u32,197u32),(247,31,49),(242,27,26)] {
+                let sum = counts[0]*paper+counts[1]*ink+counts[2]*red
+                pixels.push(((sum+total/2)/total).to_u8())
+            }
+            pixels.push(255)
+        }
+    }
+    image.Image { w: CARD_WIDTH.to_u32(), h: CARD_HEIGHT.to_u32(), pixels: move pixels }
+}
+
+test "the still clips at the edge and leaves the notch in a concave shape" {
+    let r = Raster { samples: Vec.filled(STRIDE*GRID,0u8) }
+    r.fill([(-1.0,-2.0),(0.25,-2.0),(0.25,0.5),(0.75,0.5),(0.75,-2.0),(1.0,-2.0),(1.0,1.0),(-1.0,1.0)],RED)
+    assert r.samples[0]==2 && r.samples[1]==0 && r.samples[3]==2 && r.samples[4]==0
+    assert r.samples[STRIDE*3+1]==2
+    r.fill(rect(0.0,0.0,0.5,1.0),INK)
+    assert r.samples[0]==1 && r.samples[1]==1 && r.samples[3]==2
+}
+
+test "only permanent bridge layers reach the finished print" {
+    let out = sheet("Timshel",CARD_WIDTH.to_i32(),CARD_HEIGHT.to_i32())
+    out.raster = card_surface()
+    out.raster.place(0.5,1200.0,0.0)
+    out.layer("piles",1.45,0.74,"up",13.93)
+    out.poly(rect(0.0,0.0,4.0,4.0),INK)
+    out.layer("arch",3.85,0.61,"left",0.0)
+    out.poly(rect(2.0,0.0,4.0,4.0),INK)
+    assert out.raster.samples[0]==0 && out.raster.samples[GRID]==1
+}

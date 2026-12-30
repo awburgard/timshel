@@ -60,7 +60,28 @@ def test(source, work):
     (site / "assets/site.css").write_bytes(b'@import "https://example.org/style.css";\n' + css)
     check(*cf, reject="stylesheet asset URLs")
     (site / "assets/site.css").write_bytes(css)
+    print_path = site / "assets/timshel-social.png"
+    png = print_path.read_bytes()
+    print_path.write_bytes(png + b"trailing bytes")
+    check(*cf, reject="Extra data in social PNG")
+    print_path.write_bytes(png[:50] + bytes([png[50] ^ 1]) + png[51:])
+    check(*cf, reject="Corrupt social PNG")
+    print_path.write_bytes((source / "assets/koi.png").read_bytes())
+    check(*cf, reject="Wrong social PNG size or format")
+    print_path.write_bytes(png)
     html = (source / "index.html").read_bytes()
+    for original, changed, error in (
+        (b'rel="canonical" href="https://timshel.build/', b'rel="canonical" href="https://example.org/',
+         "Invalid canonical URL"),
+        (b'https://timshel.build/assets/timshel-social.png', b'https://example.org/other.png',
+         "Check social metadata"),
+        (b'property="og:image:width" content="1200"', b'property="og:image:width" content="400"',
+         "Check social metadata"),
+        (b'property="og:image:alt"', b'property="og:title"', "Duplicate social metadata"),
+        (b'name="twitter:image:alt"', b'name="unused"', "Check social metadata"),
+    ):
+        (site / "index.html").write_bytes(html.replace(original, changed, 1))
+        check(*cf, reject=error)
     (site / "index.html").write_bytes(html.replace(b"worker-src 'self'", b"worker-src *"))
     check(*cf, reject="Check CSP")
     (site / "index.html").write_bytes(html)
@@ -79,6 +100,10 @@ def test(source, work):
         policy = re.search(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)[1]
         verify(b"Content-Security-Policy: " + policy + b"; frame-ancestors 'none'\n" in headers, "Wrong CSP")
         verify(b"X-Content-Type-Options: nosniff" in headers, "Missing MIME protection")
+        public_print = (b"\n/assets/timshel-social.png\n  ! Cross-Origin-Resource-Policy\n"
+                        b"  Cross-Origin-Resource-Policy: cross-origin\n")
+        verify(public_print in headers and headers.count(b"Cross-Origin-Resource-Policy") == 3 and
+               b"Cross-Origin-Resource-Policy: same-origin\n" in headers, "Check social image policy")
         verify(b'href="/#examples"' in archive.read("404.html"), "No way back to demos")
     print("Portable, GitHub Pages and Cloudflare Pages packaging checks passed.")
 

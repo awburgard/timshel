@@ -20,7 +20,7 @@ tools/package
 | File | Purpose |
 | --- | --- |
 | `source.zip` | Complete committed source with licenses and no Git history |
-| `site.zip` | Static host contents with relative URLs and notices |
+| `site.zip` | Static site with relative asset paths, public sharing tags and notices |
 | `Timshel.html` | Single-file edition with embedded modules, models, fonts and films |
 | `SHA256SUMS` | Checksums of the three files |
 
@@ -47,7 +47,7 @@ unzip -l "$stage/timshel-build.zip"
 gitleaks dir --config .gitleaks.toml --redact --max-archive-depth=2 "$stage/timshel-build.zip"
 ```
 
-The checker copies the 29 approved files, adds a [404 page](../tools/cloudflare/404.html) and writes `_headers` using the verified script hash from the site. It reads back the ZIP and compares each entry. The extra page makes a missing module return HTTP 404 instead of the homepage. The [header rules](https://developers.cloudflare.com/pages/configuration/headers/) prevent framing, limit access to browser features and request that search engines skip the Pages preview addresses.
+The checker copies the 30 approved files, adds a [404 page](../tools/cloudflare/404.html) and writes `_headers` using the verified script hash from the site. It reads back the ZIP and compares each entry. The extra page makes a missing module return HTTP 404 instead of the homepage. The [header rules](https://developers.cloudflare.com/pages/configuration/headers/) prevent framing, limit access to browser features and request that search engines skip the Pages preview addresses. Only the [social PNG](https://timshel.build/assets/timshel-social.png) allows embedding as a cross-origin image.
 
 1. In **Workers & Pages**, open the existing **timshel-build** Pages project and select **Create deployment**. Choose **Preview** to test a change or **Production** to publish it.
 2. Upload only `timshel-build.zip`. Confirm the project and the file count before selecting **Save and deploy**. Keep the checkout, offline HTML, local settings, source ZIP and toolchain off the host.
@@ -68,11 +68,18 @@ Check the actual certificate, redirect destination, media response and module ty
 ```sh
 curl -sSI 'https://www.timshel.build/assets/site.css?v=22'
 curl -fsSI https://timshel.build/
+curl -fsSI https://timshel.build/assets/timshel-social.png
 curl -fsSI https://timshel.build/assets/live.wasm
 curl -fsS -D - -o /dev/null -r 0-0 https://timshel.build/assets/films/guard-web.mp4
 ```
 
 The player accepts either a partial response (206) or a full movie (200). In the latter case it reuses the complete download for seeking.
+
+### Check the link preview
+
+Inspect the initial HTML without JavaScript. Both the site and mirror identify `https://timshel.build/` as canonical. Open Graph and X use the same absolute HTTPS image URL. Check for HTTP 200, `Content-Type: image/png` and the [1200 × 630 print](../timshel-web/README.md#rebuild-the-link-preview). Chat apps can cache the old preview. The single-file edition omits the public metadata and image.
+
+For a fork, change the public site and image addresses in [delivery/sharing.blood](../timshel-web/delivery/sharing.blood), the expected URLs in [check-site](../tools/check-site) and the corresponding [publishing tests](../tools/test-publishing). Keep the canonical URL and sharing image on a host you control.
 
 ## Update the GitHub Pages mirror
 
@@ -92,7 +99,7 @@ mkdir "$stage/review"
 git -C "$stage/pages" archive "$tree" | tar -xf - -C "$stage/review"
 ```
 
-Check the staged export against the release. This mirror uses its original `github.io` URL. Keep the Cloudflare domain out of **Settings → Pages** and the branch. Both the generic site and the mirror should pass without a `CNAME` file.
+Check the staged export against the release. This mirror uses its original `github.io` URL. Keep the Cloudflare domain out of **Settings → Pages**. Both the generic site and the mirror should pass without a `CNAME` file.
 
 ```sh
 tools/check-site "$stage/review"
