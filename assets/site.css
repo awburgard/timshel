@@ -58,8 +58,17 @@ h3{font-size:1.7rem;margin:1em 0 .5em}
 #experiment h3{font-size:1.5rem;color:var(--red);margin:.85em 0 .6em;text-wrap:balance}
 #experiment p+p,#guide>div>p+p{margin-top:1em}
 footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wrap}
-.sources{display:flex;flex-wrap:wrap;gap:.6em 1.5em}
-@media(max-width:485px){.sources{flex-direction:column;text-align:right}}
+.sources{display:flex;flex-wrap:wrap;gap:0 2em}
+.sources a{display:flex;align-items:center;gap:.38em;min-height:44px}
+.sources svg{width:1.65em;flex:none}
+.link-end{white-space:nowrap}
+.link-end svg{display:inline-block;width:.78em;margin-left:.2em;vertical-align:baseline}
+@media(max-width:485px){.sources{flex-direction:column}}
+@media(prefers-reduced-motion:no-preference){
+ .link-end svg,.sources svg{transition:transform .2s ease-out}
+ a:is(:hover,:focus-visible) .link-end svg{transform:translate(.1em,-.1em)}
+ .sources a:is(:hover,:focus-visible) svg{transform:translateY(-2px) rotate(-5deg)}
+}
 @media(max-width:950px){
  .chapters{grid-template-columns:1fr 1fr;gap:45px}
  #guide,#demo{grid-template-columns:100%;gap:32px}
