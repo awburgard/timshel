@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'sha256-begXwp00AQVGvPi0VHyJ8PsedQm97ZqxYnv/B/6KWTs=' 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Timshel — An experimental 3D game engine written in Blood</title>
-  <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">
+  <meta name="description" content="Swim with the koi, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">
   <link rel="canonical" href="https://timshel.build/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Timshel">
@@ -25,7 +25,7 @@
   <meta name="twitter:image:alt" content="A woodcut of the Timshel wordmark above a stone bridge framed by pines. A vermilion sunrise reflects in the river below.">
   <link rel="icon" href="assets/Editor.svg">
   <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="assets/site.css?v=23">
+  <link rel="stylesheet" href="assets/site.css?v=24">
   <script>
     if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
       document.documentElement.classList.add("inking");
@@ -42,10 +42,10 @@
     };
     document.addEventListener("click", pendingDemo);
   </script>
-  <script type="module" src="assets/browser.js?v=19"></script>
+  <script type="module" src="assets/browser.js?v=20"></script>
 </head>
 <body id="top">
-<a class="skip" href="#demo">Skip to the demo</a>
+<a class="skip" href="#examples">Skip to the demos</a>
 <header>
   <a class="brand" href="#top"><span class="seal"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true">
 <path class="block" fill="#201f1b" d="M0.36,0.52 2.41,0.56 4.53,0.27 6.18,0.68 8.29,0.36 10.67,0.48 12.56,0.49 14.44,0.31 16.41,0.7 18.33,0.63 20.39,0.26 22.42,0.55 24.15,0.25 26.44,0.49 28.34,0.7 30.32,0.73 32.12,0.66 34.13,0.74 36.34,0.28 37.92,0.35 40.35,0.47 42.15,0.39 44.06,0.44 45.96,0.55 48.07,0.72 50.1,0.73 52.17,0.77 54.05,0.32 56.13,0.75 58.14,0.54 60.02,0.34 62.06,0.54 63.74,0.26 66.03,0.76 67.6,0.66 69.75,0.31 71.67,0.65 73.96,0.25 75.8,0.25 77.84,0.41 79.91,0.76 81.68,0.77 83.56,0.27 85.69,0.25 87.46,0.45 89.66,0.31 91.33,0.7 93.46,0.75 95.75,0.43 97.5,0.51 99.58,0.55 99.53,2.54 99.74,4.46 99.46,6.56 99.36,8.31 99.76,10.41 99.53,12.12 99.45,14.4 99.24,16.4 99.57,18.08 99.57,20.28 99.6,22.2 99.61,24.39 99.24,26.0 99.6,28.47 99.37,30.18 99.55,32.08 99.43,34.06 99.43,36.19 99.39,38.05 99.65,39.84 99.54,42.21 99.4,43.91 99.66,45.9 99.33,47.99 99.61,49.78 99.4,51.89 99.68,53.93 99.69,55.76 99.41,58.0 99.71,59.87 99.35,61.68 99.52,63.69 99.67,66.02 99.33,67.7 99.67,69.88 99.67,71.7 99.3,73.65 99.66,75.62 99.42,77.68 99.46,79.65 99.73,81.49 99.23,83.9 99.71,85.9 99.46,87.86 99.73,89.45 99.63,91.76 99.59,93.57 99.39,95.45 99.35,97.29 99.55,99.38 97.69,99.25 95.76,99.6 93.79,99.71 91.8,99.54 89.34,99.63 87.44,99.39 85.73,99.51 83.61,99.74 81.74,99.41 79.57,99.7 77.71,99.65 75.66,99.34 73.78,99.67 71.6,99.66 70.03,99.67 67.99,99.23 65.91,99.7 63.62,99.38 61.76,99.51 59.86,99.49 58.07,99.23 55.7,99.3 53.76,99.27 52.24,99.69 49.78,99.5 47.92,99.4 45.96,99.58 44.11,99.42 41.91,99.41 39.9,99.53 38.24,99.44 35.91,99.33 34.09,99.56 32.33,99.44 30.36,99.57 28.18,99.43 26.24,99.61 24.22,99.6 22.26,99.36 20.32,99.61 18.09,99.46 16.3,99.71 14.6,99.43 12.59,99.66 10.27,99.48 8.22,99.67 6.53,99.71 4.62,99.59 2.61,99.53 0.29,99.55 0.23,97.33 0.65,95.29 0.28,93.34 0.71,91.41 0.24,89.78 0.3,87.81 0.59,85.82 0.74,83.7 0.66,81.43 0.64,79.71 0.62,77.51 0.63,75.97 0.26,73.67 0.53,71.96 0.36,69.63 0.36,67.88 0.64,65.78 0.43,63.8 0.42,61.84 0.27,59.9 0.76,57.87 0.63,55.76 0.6,54.1 0.59,51.99 0.49,50.08 0.71,47.83 0.28,46.17 0.72,44.07 0.47,42.2 0.33,39.97 0.34,38.17 0.4,36.0 0.6,34.4 0.39,32.29 0.45,30.39 0.55,28.09 0.35,25.98 0.49,24.2 0.32,22.2 0.4,20.45 0.31,18.59 0.49,16.39 0.48,14.54 0.67,12.41 0.49,10.52 0.69,8.37 0.63,6.69 0.48,4.31 0.36,2.6ZM2.06,2.17 2.13,2.45 3.67,2.4 5.44,2.52 7.46,2.54 9.02,2.48 10.82,2.27 12.75,2.1 14.3,2.32 16.15,2.1 18.03,2.16 16.04,2.03 14.42,2.07 12.56,2.1 11.05,2.02 9.13,1.91 7.25,2.09 5.42,2.16 3.92,1.87ZM2.16,3.5 2.1,4.18 3.71,4.1 5.63,4.09 7.28,4.02 9.32,3.93 10.95,3.68 12.72,3.71 14.59,3.77 16.32,3.54 14.56,3.68 12.61,3.77 10.99,3.48 9.31,3.47 7.3,3.67 5.61,3.59 3.84,3.55ZM1.93,4.98 1.84,5.72 3.89,5.59 5.69,5.46 7.32,5.41 9.33,5.22 11.0,5.23 12.9,5.21 14.54,5.17 12.81,5.28 10.95,5.3 9.06,5.07 7.26,5.0 5.7,5.21 3.69,5.0ZM1.97,6.74 2.11,7.28 3.85,6.99 5.6,6.93 7.46,6.99 9.16,6.81 11.18,6.65 13.01,6.89 11.25,6.69 9.29,6.75 7.5,6.87 5.7,6.61 3.95,6.66ZM2.04,8.28 1.82,8.84 3.9,8.65 5.69,8.55 7.41,8.49 9.19,8.39 11.25,8.28 9.38,8.45 7.66,8.13 5.79,8.28 3.68,8.17ZM1.9,9.6 2.01,10.44 3.81,10.31 5.82,9.94 7.75,10.0 9.65,9.93 7.71,9.77 5.86,9.96 4.01,9.75ZM96.1,2.01 94.27,1.88 92.63,1.91 90.78,1.93 89.1,1.95 87.44,1.94 85.38,1.97 83.81,1.99 81.95,2.11 83.86,2.1 85.44,2.34 87.43,2.21 89.04,2.28 90.86,2.4 92.74,2.41 94.32,2.44 96.07,2.38 97.86,2.38 98.09,1.99ZM96.25,3.38 94.49,3.74 92.58,3.44 90.96,3.65 88.97,3.53 87.43,3.55 85.59,3.63 83.78,3.57 85.35,3.54 87.32,3.7 89.05,3.69 90.75,3.72 92.47,4.09 94.39,3.94 96.29,3.87 97.98,4.06 97.84,3.38ZM96.32,5.13 94.49,5.21 92.75,5.03 90.74,5.22 88.86,5.13 87.13,5.31 85.56,5.05 87.13,5.3 89.16,5.16 90.91,5.54 92.77,5.44 94.54,5.41 96.04,5.63 97.88,5.47 97.83,4.95ZM96.32,6.65 94.42,6.82 92.46,6.82 90.8,6.57 88.9,6.83 87.18,6.58 88.91,6.7 90.81,6.86 92.63,7.01 94.28,6.92 96.28,7.11 97.97,7.09 98.15,6.6ZM96.06,8.24 94.22,8.41 92.51,8.08 90.51,8.33 88.71,8.14 90.49,8.44 92.5,8.34 94.48,8.42 96.01,8.62 97.94,8.69 98.14,8.28ZM96.03,9.89 94.1,9.79 92.27,9.97 90.33,10.02 92.49,9.82 94.13,9.92 96.14,10.07 98.04,10.39 97.97,9.85Z"/>
@@ -104,113 +104,11 @@
       <span id="bridge" aria-hidden="true"></span>
     </div>
   </section>
-  <section id="demo" class="wrap">
-    <div>
-      <h2>Across the river</h2>
-      <p>How slowly can you throw the stone and still get three skips?</p>
-      <p class="note">Drag farther for speed. Keep the angle low to skim the water. The same Blood physics library that stacks crates in <a href="#play-guard" data-play="guard">Guard the Avocado</a> moves this stone.</p>
-      <details><summary>Read the Blood source</summary><pre tabindex="0" role="region" aria-label="Skipping stone source"><code>namespace flight
-
-@derive(Copy)
-pub struct Sample {
-    pub x: f64, pub height: f64, pub spin: f64
-    pub skips: u64, pub contact: bool, pub sinking: bool
-}
-
-/// Split the release speed into two components. Positive angles point up.
-/// Height measures clearance from the water to the bottom of the disc.
-pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt; fails { bbox3d.WorldError } {
-    let angle = degrees*3.141592653589793/180.0
-    let vx = (speed*angle.cos()).to_f32()
-    let vy = (speed*angle.sin()).to_f32()
-    let world = bbox3d.World.new(bbox3d.WorldDef {
-        gravity: bbox3d.Vec3.new(0.0, -9.81, 0.0)
-    })?
-    let body = world.create_body(bbox3d.BodyDef {
-        body_type: .Dynamic
-        position: bbox3d.Pos.new(0.0,(height+0.01).to_f32(),0.0)
-        linear_velocity: bbox3d.Vec3.new(vx,vy,0.0)
-        angular_velocity: bbox3d.Vec3.new(0.0,32.0,0.0)
-    })?
-    let .Some(disc) = bbox3d.Hull.from_cylinder(0.02,0.055,-0.01,12) else { fail .InvalidInput }
-    let shape = world.create_hull(body,bbox3d.ShapeDef { density: 2600.0 },disc)?
-    let mass = world.body_mass(body)?
-    let river = bbox3d.Water { linear_drag: 35.0, angular_drag: 10.0 }
-    let samples = Vec.new&lt;Sample&gt;()
-    let skips = 0u64
-    let sinking = false
-    let submerged = 0u64
-    for tick in 0..360 {
-        let contact = false
-        // Sample the waterline four times per displayed frame.
-        if tick &gt; 0 {
-            for _ in 0..4 {
-                if sinking { world.apply_buoyancy(shape,river,true)? }
-                world.step(1.0/240.0,1)?
-                if sinking || world.body_position(body)?.y &gt; 0.01 { continue }
-                let v = world.body_linear_velocity(body)?
-                if v.y &gt;= 0.0 { continue }
-                contact = true
-                // Approximate planing lift. A shallow, fast impact redirects
-                // momentum upward and dissipates some forward speed.
-                if v.x &lt; 5.8 || -v.y &gt; 0.62*v.x || -v.y &lt; 1.35 {
-                    sinking = true
-                } else {
-                    // Steeper entries lose more energy to the splash.
-                    let efficiency = 1.0-2.2*std.num.max(0.0,-v.y/v.x-0.36)
-                    let lift = std.num.min(-0.76*v.y,0.32*v.x)*efficiency
-                    let impulse = bbox3d.Vec3.new(-0.16*v.x*mass,(lift-v.y)*mass,0.0)
-                    world.apply_linear_impulse_to_center(body,impulse,true)?
-                    skips += 1
-                }
-            }
-        }
-        let p = world.body_position(body)?
-        let axis = world.world_vector(body,bbox3d.Vec3.AXIS_X)?
-        samples.push(Sample {
-            x: p.x.to_f64(), height: if contact { 0.0 } else { p.y.to_f64()-0.01 }
-            spin: axis.x.to_f64(), skips, contact, sinking
-        })
-        if sinking { submerged += 1 }
-        if submerged == 31 { break }
-    }
-    samples
-}
-</code></pre></details>
-    </div>
-    <div class="study">
-      <div class="riverbed">
-      <svg viewBox="0 0 640 300" role="group" aria-label="A flat red stone skips over the river in successively shorter arcs">
-        <image href="assets/ledge.svg" x="-62" y="117" width="188" height="206"/>
-        <g id="course">
-        <path id="arc-clearance" stroke="var(--paper)" fill="none" stroke-width="10"/>
-        <path id="arc" d="M60.0 165.800003695488 62.96306513249874 161.21452211141587 65.92613026499748 157.05140708684922 68.88919562101364 153.31067709922792 71.85226052999496 149.99231367111207 74.81532543897629 147.09632604122163 77.77839303016663 144.6227142095566 80.74146151542664 142.57147817611695 83.70453000068665 140.94261794090272 86.66759848594666 139.7361335039139 89.63066697120667 138.95202486515046 92.5937283039093 138.5902827858925 95.55678963661194 138.65092574357988 98.51985096931458 139.13393526077272 101.48291230201721 140.0393298149109 104.44597363471985 141.36709092855455 107.40903496742249 143.11723707914354 110.37209630012512 145.289749789238 113.33515763282776 147.88463829755784 116.2982189655304 150.9019026041031 119.26128029823303 154.34154270887376 122.22435235977173 158.20355861186982 125.18742799758911 162.4879503130913 128.1505036354065 167.19470857381822 131.11357927322388 172.3238518714905 134.07665491104126 177.87536172866822 137.03973054885864 183.84924738407136 140.00280618667603 190.2455088376999 142.9658818244934 197.06414608955384 145.9289574623108 204.3051591396332 148.89203310012817 211.96854336857797 151.85510873794556 220.05430339574815 154.81818437576294 228.56243922114373 157.78126001358032 237.49294853508474 160.7443356513977 246.84583133757116 163.7074112892151 256.621089938283 166.67048692703247 265.0 169.15946245193481 259.21212994232775 171.64843797683716 252.0279113456607 174.1374135017395 245.26606796979905 176.62638902664185 238.92659923732282 179.1153645515442 233.009503993392 181.60433292388916 227.51478685736657 184.0933084487915 222.44244320988656 186.58228397369385 217.79247074127198 189.0712594985962 213.5648740708828 191.56023502349854 209.75965319871904 194.04921054840088 206.37680812478067 196.53818607330322 203.41633422970773 199.02716159820557 200.8782361328602 201.5161371231079 198.76251383423806 204.00511264801025 197.06916733384134 206.4940881729126 195.79819663167 208.98306369781494 194.9496017277241 211.47203922271729 194.5233780026436 213.96101474761963 194.5195300757885 216.44999027252197 194.93805794715882 218.93896579742432 195.77896161675454 221.42794132232666 197.04224108457566 223.916916847229 198.7278963506222 226.40589237213135 200.83592741489412 228.8948678970337 203.36633427739145 231.38384342193604 206.3191123187542 233.87281894683838 209.69426615834237 236.36179447174072 213.49179579615594 238.85076999664307 217.71169661283494 241.3397455215454 222.35397322773935 243.82872104644775 227.41862564086915 246.3176965713501 232.90565385222436 248.80667209625244 238.815055552125 251.29564762115479 245.14683074057103 253.78462314605713 251.9009805724025 256.2735986709595 259.07750504761935 258.7625741958618 265.0 260.8532953262329 261.04484888464214 262.944016456604 255.83566824644805 265.0347375869751 251.04886109679938 267.1254587173462 246.68442859053613 269.2161798477173 242.74237072765828 271.3069009780884 239.22268635332586 273.3976221084595 236.12537777721883 275.48834323883057 233.4504449993372 277.57906436920166 231.197888019681 279.66978549957275 229.3677022188902 281.76050662994385 227.95989221632482 283.85122776031494 226.97446032166482 285.94194889068604 226.41140191555024 288.03267002105713 226.27071930766107 290.1233911514282 226.5524124979973 292.2141122817993 227.25648148655893 294.3048334121704 228.38292396366597 296.3955545425415 229.93173992931844 298.4862756729126 231.9029316931963 300.57701110839844 234.29649925529958 302.66773223876953 237.11244261562825 304.7584533691406 240.35076177418233 306.8491744995117 244.01145211160184 308.9398956298828 248.09451709240676 311.0306167602539 252.5999567165971 313.121337890625 257.5277721390128 315.2120590209961 262.87796335965396 317.13552474975586 265.0 318.8917350769043 259.74528087973596 320.64794540405273 256.295803847909 322.4041557312012 253.26870261430741 324.1603660583496 250.66397486925126 325.91657638549805 248.48162061274053 327.6727867126465 246.7216421544552 329.4289970397949 245.38404180407525 331.18520736694336 244.46881494224073 332.9414176940918 243.97596156895162 334.69762802124023 243.9054839938879 336.4538383483887 244.2573822170496 338.2100486755371 245.0316562384367 339.96625900268555 246.2283060580492 341.722469329834 247.84733052104713 343.4786796569824 249.88872962743045 345.23488998413086 252.35250453203918 346.9911003112793 255.2386540800333 348.74731063842773 258.54717711657287 350.5035209655762 262.27807508520783 352.1894931793213 265.0 353.66475105285645 261.7536426123232 355.1400089263916 259.3489836782217 356.61526679992676 257.36669852137567 358.0905246734619 255.80678916275502 359.56578254699707 254.66925560235978 361.0410404205322 253.95409784018995 362.5162982940674 253.6613158762455 363.99155616760254 253.7909062460065 365.4668140411377 254.3428712591529 366.94207191467285 255.3172120705247 368.417329788208 256.7139286801219 369.89258766174316 258.5330210879445 371.3678455352783 260.77448871657253 372.8431034088135 263.43833069987596 374.31358337402344 265.0 " fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-dasharray="0.1 11"/>
-        <path id="trail" fill="none" stroke="#bf3019" stroke-width="2"/>
-        <path fill="currentColor" d="M71 274l89 -2 -19 2Z M155 277l39 -1 15 1Z M210 272l107 -1 -34 2Z M309 277l83 -2 -36 3Z M379 271l48 1 -33 1Z M459 276l84 -3 -27 3Z M531 272l51 -1 -26 2Z"/>
-        <g id="splash" aria-hidden="true"></g>
-        <g id="stone" transform="translate(60 165.8)">
-          <path fill="#ac2815" d="M-21 0L-16 -5L-5 -8L11 -7L20 -4L22 0L15 5L-1 7L-14 5Z"/>
-          <path fill="#d04122" d="M-21 0L-16 -5L-5 -8L11 -7L20 -4L10 -1L-8 2Z"/>
-          <path fill="var(--paper)" d="M-16 -3L-6 -7L8 -6L-5 -5Z M-12 3L-5 4L-9 5Z M8 3L18 0L14 3Z"/>
-          <path id="vein" fill="var(--paper)" d="M-3 -7L-1 -7L3 -2L1 2L2 6L0 6L-1 2L1 -2Z"/>
-        </g>
-        </g>
-      </svg>
-      <button type="button" id="grip" hidden aria-label="Skipping stone" aria-describedby="aim-help"></button>
-      </div>
-      <p id="fallback">Enable JavaScript and WebAssembly to skip the stone.</p>
-      <div id="controls" hidden>
-        <div class="aim"><span id="aim-help">Drag to aim, then release</span><span id="velocity">12 m/s · 9°</span></div>
-        <label>Frame <input type="range" id="frame" min="0" value="0"><output id="counter" for="frame">0</output></label>
-        <div class="actions"><button id="play">Skip stone</button><button id="next">Step +1</button><button id="reset">Reset</button><output id="skips" aria-live="polite">0 skips</output></div>
-      </div>
-    </div>
-  </section>
   <section id="koi" class="wrap">
     <div class="beneath">
       <h2>Beneath the surface</h2>
-      <p>Follow the stone down. A splash sends this koi darting away.</p>
-      <p class="note">This is the fish from <a href="#play-pond" data-play="pond">Koi Pond</a>. Your browser runs Timshel’s animation code to bend its ten joints. A Blood renderer draws each pose in ink.</p>
+      <p>Each stroke travels from head to tail.</p>
+      <p class="note">This fish comes from <a href="#play-pond" data-play="pond">Koi Pond</a>. Timshel bends ten joints along its spine and draws each pose in ink, right in your browser.</p>
       <details><summary>Read the animation code</summary>
         <p>Swim takes two seconds per cycle. Dart takes less than one. The slider blends the two poses before the engine moves the vertices.</p>
         <pre tabindex="0" role="region" aria-label="Koi animation source"><code>pub fn Study.render(mut s: Study, time: f32, blend: f32, joints: bool) fails { BadModel } {
@@ -246,7 +144,7 @@ pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt;
     </div>
   </section>
   <section id="examples" class="wrap" aria-labelledby="made">
-    <div class="program-head">
+    <div class="program-head" id="demo">
       <h2 id="made">Made with Timshel</h2>
       <p class="note"><span id="play-note" hidden>Choose <strong>Play</strong> or <strong>Edit</strong> to try a demo in your browser. </span>Select a title to watch the desktop recording. <a href="#experiment">Read before building</a>.</p>
     </div>
@@ -514,7 +412,7 @@ pub fn trajectory(speed: f64, degrees: f64, height: f64) -&gt; Vec&lt;Sample&gt;
         <p>These launch Koi Pond, Guard the Avocado and Avalanche respectively. Timshel manages graphics memory, compiles WGSL shaders and submits work directly to the Linux AMD driver. Its Wayland client hands the finished frame to the desktop. This path runs without Vulkan or OpenGL. The kernel, GPU firmware, desktop, libc and libm remain external.</p>
       </details>
       <details><summary>How this page works</summary>
-        <p>Blood draws the valley, cuts the stones and writes the HTML. In your browser, Blood compiled to WebAssembly moves the water, reflects the bridge and simulates the throw with bbox3d. A small JavaScript adapter connects it to the page.</p>
+        <p>Blood draws the valley, cuts the bridge stones and writes the HTML. In your browser, Blood compiled to WebAssembly moves the water and draws the bridge’s reflection. A small JavaScript adapter connects it to the page.</p>
         <p>The koi uses the desktop model, animation and skinning code. The garden editor shares the engine’s placement, dragging and undo tools. Guard and Avalanche share the desktop games’ physics, meshes and printed materials.</p>
         <p>The playable scenes use a fixed-height camera and a Blood software renderer in a browser worker. The four films show the native renderer on Linux. Unmute Guard or Avalanche to hear the desktop sound engine. <a href="notices.txt">Software <span class="link-end">credits<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="currentColor"><path d="M1 13 L10.7 3.5 4.3 3.8 4 1.6 10.2 1.1 15 1.4 14.6 12 12.5 12.4 12.6 5.2 3.1 15 2.8 14 2.1 14.4 Z"/></svg></span></a></p>
       </details>

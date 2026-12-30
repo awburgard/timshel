@@ -32,7 +32,7 @@ h1 img{width:min(76vw,115svh,1300px);margin:auto}
 /* Keep the entire sky. A shorter box with bottom-aligned cover clips the sun. */
 .valley{width:100%;height:auto;aspect-ratio:1600/420;object-fit:cover;object-position:center bottom}
 .wrap{width:min(88%,1300px);margin:auto;padding:clamp(80px,10vw,175px) 0}
-#guide,#demo{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);gap:8%}
+#guide{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);gap:8%}
 h2{font-size:clamp(46px,5.4vw,88px);text-wrap:balance}
 p{max-width:60ch}
 h2+p,.note{margin-top:1.2em}
@@ -42,16 +42,12 @@ details{margin-top:1.5em}
 summary{cursor:pointer;padding:.3em 0;color:var(--red)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:1.2em;background:#ebe9de;line-height:1.5}
 code{font-size:.86rem}
-.study{align-self:start}
-.study svg{width:100%}
-.study label{display:grid;grid-template-columns:8em 1fr 5em;align-items:center;margin:1em auto;font-size:.95rem}
 input{width:100%;accent-color:var(--red);cursor:pointer;min-width:0;height:28px}
-output{text-align:right;font-variant-numeric:tabular-nums}
+output{font-variant-numeric:tabular-nums}
 .actions{gap:12px;flex-wrap:wrap;margin-top:1.5em}
 button{cursor:pointer;padding:12px 23px;background:transparent;color:inherit;border:1.5px solid var(--ink);font-size:1.1rem}
-#play{background:var(--ink);color:var(--paper);min-width:7em}
 button:disabled{opacity:.45;cursor:default}
-button:enabled:hover,#play:hover{background:var(--red);border-color:var(--red);color:var(--paper)}
+button:enabled:hover{background:var(--red);border-color:var(--red);color:var(--paper)}
 #engine{border-block:1px solid var(--line)}
 .chapters{display:grid;grid-template-columns:repeat(4,1fr);gap:4%;margin-top:4em}
 h3{font-size:1.7rem;margin:1em 0 .5em}
@@ -94,7 +90,7 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 }
 @media(max-width:950px){
  .chapters{grid-template-columns:1fr 1fr;gap:45px}
- #guide,#demo{grid-template-columns:100%;gap:32px}
+ #guide{grid-template-columns:100%;gap:32px}
  #experiment{max-width:60ch}
  .valley{min-height:30svh;object-position:61% bottom}
  h1 img{width:93vw}
@@ -112,9 +108,7 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
  .chapters article{display:grid;grid-template-columns:72px 1fr;gap:6px 18px}
  .instrument{grid-row:1/3}
  h3{margin:0}
- .study label{grid-template-columns:7em 1fr 4.5em}
  button{padding:12px 15px}
- #play{min-width:6em}
  footer.wrap{font-size:1rem}
 }
 /* Let the first fragment jump finish before the bridge adds its scroll distance. */
@@ -185,16 +179,6 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 .journey{--overlap:clamp(calc(var(--ridge)*.22),calc(var(--ridge) + var(--scene) - 99svh),calc(var(--ridge)*.6));--pin:calc((100svh - var(--ridge) + var(--overlap) - var(--scene)) / 2);position:relative;margin-top:6px}
 .land{margin:0}
 .hero #current{display:block;inset:auto 0 auto;width:100%;pointer-events:none}
-#demo{position:relative;padding-top:clamp(48px,7vw,105px)}
-#demo h2{max-width:9em;text-wrap:balance}
-#demo .study svg{overflow:visible}
-#demo .study{min-width:0}
-#demo #controls{margin-top:2.7em}
-@media(max-width:950px){
- #demo .study{grid-row:1}
- #demo h2{max-width:none}
- #demo{padding-top:36px}
-}
 @media(prefers-reduced-motion:no-preference){
  .printing #current,.inking #current{opacity:var(--near-ink,0)}
 }
@@ -221,20 +205,9 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
  .proof .bottom-sand{transform-origin:50px 82px;transform:scale(1.14,1.35)}
  .proof .crystal{transform-origin:center;transform:scaleX(-1)}
 }
-#skips{font:1.2rem Alder,sans-serif;color:var(--red);margin-left:auto}
-@media(max-width:600px){.actions{gap:8px}.actions button{padding:10px 12px}#play{min-width:5.4em}#skips{font-size:1rem}}
-@media(max-width:370px){.actions button{padding:10px 8px;font-size:.91rem}#skips{font-size:.9rem}}
-.aim{display:flex;justify-content:space-between;align-items:center;font-size:.95rem;gap:8px}
-#velocity{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--red)}
-.riverbed{position:relative;user-select:none}
-#grip,#grip:hover{position:absolute;left:9.375%;top:55.27%;width:max(48px,9%);height:48px;
- transform:translate(-50%,-50%);cursor:grab;touch-action:none;background:transparent;border:none;padding:0}
-#grip.dragging{cursor:grabbing;outline:none}
-@media(max-width:600px){.aim{font-size:.83rem}}
+@media(max-width:600px){.actions{gap:8px}.actions button{padding:10px 12px}}
+@media(max-width:370px){.actions button{padding:10px 8px;font-size:.91rem}}
 
-/* Each study faces the other across the fold. */
-#demo{padding-bottom:clamp(60px,6.5vw,105px)}
-#koi,#examples{border-top:1px solid var(--line)}
 #koi{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,4fr);column-gap:8%;align-items:start;padding-block:clamp(64px,7.6vw,120px)}
 .beneath{grid-column:2;grid-row:1}
 .specimen-wrap{grid-column:1;grid-row:1;display:grid;align-content:start}
@@ -253,7 +226,8 @@ details p+p,details pre+p{margin-top:1em}
 pre{overflow:auto;max-height:26rem;tab-size:2;font-size:.83rem}
 pre code{font-size:inherit}
 /* One screen and a printed program. */
-#examples{padding-block:clamp(70px,8vw,128px)}
+#examples{border-top:1px solid var(--line);padding-block:clamp(70px,8vw,128px)}
+#demo{scroll-margin-top:clamp(32px,5vw,72px)}
 .program-head,.cinema{display:grid;grid-template-columns:minmax(0,65fr) minmax(0,35fr);gap:6%}
 .program-head{align-items:center;margin-bottom:clamp(32px,4.2vw,72px)}
 .program-head p{margin:0;max-width:36ch}
