@@ -1,5 +1,8 @@
 # Timshel on the web
 
+> [!WARNING]
+> **Do not use Timshel in production.** This is a hobby experiment built with an early version of Blood. The browser demos use a software renderer and require no driver installation. Open only trusted garden files and save a copy before closing the demo. [Read the safety notes](../SECURITY.md).
+
 [Play on GitHub Pages](https://awburgard.github.io/timshel/#examples) · [Desktop engine](../blood-engine/README.md) · [Project overview](../README.md)
 
 Run `./dev` from this directory and open http://127.0.0.1:4173. The local Blood server binds to IPv4 loopback. Set PORT to change the port. Run `./dev build` in another terminal after edits, then refresh. Restart the server after editing its source.

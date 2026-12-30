@@ -2,6 +2,9 @@
 /// here, and anything else is a fault and not someone else's memory.
 namespace amdgpu
 
+/// Print on stderr before a sample submits commands. Film frames use stdout.
+pub const DRIVER_WARNING: str = "Experimental Timshel AMD driver. Do not use in production. A GPU reset can close apps and discard unsaved work. See SECURITY.md."
+
 priv const READ_WRITE: i32 = 3
 priv const SHARED: i32 = 1
 priv const PRIVATE_ANONYMOUS: i32 = 0x22

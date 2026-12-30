@@ -1,0 +1,25 @@
+namespace engine
+
+/// The games also run directly, outside the build launcher. Keep code listings
+/// and emulator checks quiet, and warn about the driver even for offscreen work.
+pub fn startup_notice(args: [str]) -> str {
+    let mode = if args.len() == 0 { "--portable" } else { args[0] }
+    match mode {
+        "--native" | "--timings" | "--film" | "--film-editor" | "--shot" |
+        "--compare" | "--bare" | "--check-small" => amdgpu.DRIVER_WARNING
+        "--portable" => "Timshel is an experiment built with an early version of Blood. Do not use in production."
+        _ => ""
+    }
+}
+
+test "the desktop examples distinguish direct GPU commands from portable play and offline checks" {
+    for mode in ["--native","--timings","--film","--film-editor","--shot","--compare","--bare","--check-small"] {
+        assert startup_notice([mode.clone()]).contains("GPU reset")
+    }
+    assert startup_notice([]) == startup_notice(["--portable"])
+    assert startup_notice([]).contains("Do not use in production")
+    assert !startup_notice([]).contains("GPU reset")
+    for mode in ["--bench","--vulkan","--code","--tell","--emulate"] {
+        assert startup_notice([mode.clone()]) == ""
+    }
+}

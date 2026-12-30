@@ -1,6 +1,16 @@
 # Security and privacy
 
-Timshel is an experimental game engine. Use the browser demos or the default Linux renderer to try it. Security fixes are developed on `main`. Older snapshots and forks have no separate support policy.
+> [!WARNING]
+> **Do not use Timshel in production.** I built it for fun to see how far I could take Blood. The language is still in early development. Use a test environment where you can afford a crash, a lost file or a broken build.
+
+## What to expect
+
+- **Start in the browser.** The demos require no installation. They use a software renderer and never submit commands through Timshel’s AMD driver. Save a garden before closing its tab or dialog. Changes in memory disappear when the session ends.
+- **For desktop play, use the default Vulkan path.** Run as an ordinary user with trusted code, models, fonts, shaders and garden files. Back up anything you want to keep. The native editor can replace the file you opened.
+- **Expect changes.** The engine targets a particular pre-release Blood compiler. Code, build tools, APIs and saved scenes can change between snapshots. Check that a copy of a project still opens before switching versions.
+- **Use at your own risk.** The [MIT license](LICENSE) provides the software as is, without warranty. Tests cover specific examples and configurations. They cannot establish safety on your hardware. No support schedule, security response time or backwards compatibility is guaranteed.
+
+Security fixes are developed on `main`. Older snapshots and forks have no separate support policy.
 
 ## Report a problem privately
 
@@ -22,7 +32,7 @@ The [preview server](timshel-web/preview/) binds to IPv4 loopback. It checks the
 
 ## Desktop and driver safety
 
-- Use trusted assets and shaders. The native parsers and experimental GPU command generator have no sandbox. The project and Blood toolchain have not undergone an independent security audit.
+- The native parsers and experimental GPU command generator have no sandbox. Timshel has not had an independent security audit. Do not assume the compiler, dependencies or input files are safe solely because the examples pass their tests.
 - Desktop games default to the portable graphics path. `--native` opts into custom commands for AMD GFX 11.5 on Linux. A matching device check cannot validate every model, firmware or kernel combination. A bad command can hang a GPU, reset a session or lose unsaved work. Never run these programs as root or change device permissions to get past an error.
 - Some developer commands use the driver directly. These include native captures, comparisons, timing runs, films, `test-pictures`, `test-pond`, `bare` and low-level GPU examples. The [desktop guide](blood-engine/README.md#checks-and-recording) explains them. `blood-engine/dev test` runs CPU checks without submitting work to the GPU.
 - Native garden reads require a regular UTF-8 file of at most 4 MiB and reject a symbolic link at the final component. The editor can replace the selected file on save. Use a copy in a directory you control. The browser has tighter [garden limits](docs/architecture.md#koi-water-and-editing).

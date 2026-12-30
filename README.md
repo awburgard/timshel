@@ -1,6 +1,11 @@
 # Timshel
 
-**A 3D game engine written in [Blood](https://blood-lang.org/), from a swimming koi’s skeleton to an experimental AMD graphics driver.** Play the examples in a browser, change a garden, then open the same garden in the Linux engine.
+I built Timshel for fun to see how much of a 3D game engine I could write in [Blood](https://blood-lang.org/). I got as far as animating a koi, making a game about protecting an avocado and writing a shader compiler and an AMD graphics driver.
+
+> [!WARNING]
+> **Do not use Timshel in production.** This is an experiment. Blood is still in early development. Builds can break, APIs and file formats may change, and a crash can cost you work. There are no guarantees of stability, compatibility or support.
+>
+> Try the browser demos first. They use a software renderer. The optional Linux driver can freeze your desktop or reset the GPU. Save your work and read the [safety notes](SECURITY.md) before trying it.
 
 [Play the demos](https://awburgard.github.io/timshel/#examples) · [Offline download](https://github.com/awburgard/timshel/releases/latest) · [How it works](docs/architecture.md) · [Build locally](#build-locally) · [Contribute](CONTRIBUTING.md)
 
@@ -50,7 +55,7 @@ Open [the local preview](http://127.0.0.1:4173/). The server listens on loopback
 
 ### Desktop games
 
-Use Linux with a working Vulkan driver and a Wayland or X11 session. Audio uses PulseAudio or a compatible PipeWire server.
+Use Linux with a working Vulkan driver and a Wayland or X11 session. These commands use the system graphics driver. Run as an ordinary user and stick to trusted assets. Audio uses PulseAudio or a compatible PipeWire server.
 
 ```sh
 blood-engine/dev pond
@@ -58,7 +63,7 @@ blood-engine/dev guard
 blood-engine/dev run
 ```
 
-Run one command at a time. To load your saved garden, use `blood-engine/dev pond --garden "$HOME/Downloads/pond.json"`. Press Tab to edit and P to save. Saving updates the selected file.
+Run one command at a time. To load your saved garden, use `blood-engine/dev pond --garden "$HOME/Downloads/pond.json"`. Press Tab to edit and P to save. **Keep a backup.** Saving replaces the selected file.
 
 For the engine tests, install Python 3 and LLVM with an AMDGPU-capable `llvm-mc`. Run `blood-engine/dev test`. This checks instruction encodings and recorded graphics state without submitting work to a GPU.
 

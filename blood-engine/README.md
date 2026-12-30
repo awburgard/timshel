@@ -1,5 +1,10 @@
 # Timshel
 
+> [!WARNING]
+> **Do not use Timshel in production.** This is a hobby experiment built with an early version of Blood. Use trusted files, keep backups and expect breaking changes.
+>
+> Start with the browser demos or the default Vulkan commands below. **Save work in every application before testing the custom AMD driver.** It can hang the GPU, reset your desktop and lose unsaved changes. Read the [safety notes](../SECURITY.md#desktop-and-driver-safety) first.
+
 A small 3D engine and three examples written in [Blood](https://blood-lang.org/). On supported Linux systems, the experimental native path compiles WGSL into AMD machine code, submits work to the Linux kernel and shares finished pictures with Wayland. The portable path renders the same scenes with Vulkan.
 
 [![Three woodcut koi among lily pads, ripples and vermilion water lilies](../timshel-web/assets/films/pond-web.webp)](https://awburgard.github.io/timshel/#play-pond)
@@ -18,7 +23,7 @@ All three scenes and the garden editor open in Timshel’s woodcut style. The ri
 
 For the original full-color scenes, put `classic` before the command, as in `./dev classic guard --portable`, `./dev classic pond` or `./dev classic portable`. A built executable also accepts `TIMSHEL_STYLE=classic`. The two styles share the same game rules, simulation and level files.
 
-The **native driver is experimental**. It needs Linux, a GFX 11.5 AMD GPU at `/dev/dri/renderD128`, and a Wayland compositor that accepts linear XRGB8888 DMA-BUFs. Save work before testing driver changes. A bad command stream can reset the GPU and interrupt the desktop. The Vulkan path uses the system graphics and window libraries. The movies below work without either setup.
+The **native driver is experimental**. It needs Linux, a GFX 11.5 AMD GPU at `/dev/dri/renderD128`, and a Wayland compositor that accepts linear XRGB8888 DMA-BUFs. The games print a warning to standard error and continue immediately. Save your work **before** running a command. The Vulkan path uses the system graphics and window libraries. The movies below work without either setup.
 
 ### Koi Pond
 

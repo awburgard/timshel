@@ -1,5 +1,7 @@
 # Publishing the static site
 
+**Do not use Timshel in production.** This guide covers sharing the experiment as a static demo. Keep the [safety notes](../SECURITY.md) visible in the release description and the experimental warning in both editions. The preview server is for local development only.
+
 The public source is on [main](https://github.com/awburgard/timshel). [GitHub Pages](https://awburgard.github.io/timshel/) serves a separate `gh-pages` branch. Its root contains only the 27 reviewed website files and an empty `.nojekyll`. It has no server code, deployment credentials or connection to a local preview process.
 
 ## Build a release

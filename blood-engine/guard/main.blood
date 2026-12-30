@@ -223,6 +223,8 @@ priv fn shot(mode: str, count: u64, path: str) needs { engine.Drawing, amdgpu.Ke
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, amdgpu.Kernel, systole_pad.Drivers, sound.Kernel, engine.Reel, std.Log.Null } {
         let args = std.os.args()
+        let notice = engine.startup_notice(args)
+        if notice != "" { std.sys.Stdio.eprintln(notice) }
         let usage = "usage: guard [--portable | --native | --shot|--vulkan|--compare|--emulate STEPS out.png [title | paused] | --timings STEPS | --film STEPS]"
         let why = try {
             if (args.len() == 3 || args.len() == 4) && (args[0] == "--shot" || args[0] == "--vulkan" || args[0] == "--compare" || args[0] == "--emulate") {

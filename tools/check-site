@@ -22,6 +22,7 @@ EXTERNAL = {
     "https://blood-lang.org/",
     "https://github.com/awburgard/timshel",
     "https://github.com/awburgard/timshel#build-locally",
+    "https://github.com/awburgard/timshel/blob/main/SECURITY.md",
 }
 
 
@@ -87,8 +88,19 @@ class Page(HTMLParser):
             require(link.split("?")[0] in EXPECTED, "Unexpected URL in static site")
 
 
+def verify_warnings(html):
+    # A description in a meta tag alone won't warn someone reading the page.
+    intro = re.search(rb'<div class="intro">(.*?)</div>', html, re.S)
+    note = re.search(rb'<aside id="experiment"[^>]*>(.*?)</aside>', html, re.S)
+    require(intro and b"Do not use in production" in intro[1], "Missing introductory warning")
+    require(note and b"Do not use Timshel in production" in note[1]
+            and b"early development" in note[1] and b"unsaved work" in note[1]
+            and note.end() < html.find(b"./dev "), "Check safety note before desktop commands")
+
+
 def verify_html(root):
     html = (root / "index.html").read_text(encoding="utf-8")
+    verify_warnings(html.encode())
     page = Page()
     page.feed(html)
     page.close()
@@ -144,6 +156,7 @@ def verify_offline(root, standalone):
     expected = expected.replace(b"'self'", pin(scripts[1]), 1).replace(b"'self'", pin(styles[0]), 1)
     require(policy[0] == expected.replace(b"'self'", b"data:"), "Check offline policy or hashes")
     bare = re.sub(rb"data:[a-z0-9./+-]+;base64,([a-zA-Z0-9+/=]+)", embedded, html)
+    verify_warnings(bare)
     require(seen == assets, "Missing embedded asset")
     module = re.search(rb'<script type="module">(.*?)</script>', bare, re.S)[1]
     style = re.search(rb"<style>(.*?)</style>", bare, re.S)[1]

@@ -52,6 +52,7 @@ priv fn go(step: str) -> str needs { amdgpu.Kernel } fails { amdgpu.Error } {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] != "ask" { std.sys.Stdio.eprintln(amdgpu.DRIVER_WARNING) }
     provide { amdgpu.Kernel } {
         let said = try { go(if args.len() == 1 { args[0] } else { "" })? } catch { amdgpu.Error { message, code } => "WRONG: $message (error $code)" }
         std.sys.Stdio.eprintln(said)

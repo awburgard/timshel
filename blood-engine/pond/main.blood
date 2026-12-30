@@ -130,6 +130,8 @@ priv fn roll(mut g: Game, t: engine.Turn) -> Option<engine.Shown> fails { Troubl
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, sound.Kernel, amdgpu.Kernel, systole_pad.Drivers, engine.Reel, std.Log.Null } {
         let args = std.os.args()
+        let notice = engine.startup_notice(args)
+        if notice != "" { std.sys.Stdio.eprintln(notice) }
         let usage = "usage: pond [--portable | --native | --film COUNT | --film-editor | --timings COUNT | --vulkan|--shot|--emulate|--compare FRAME out.png]"
         let why = try {
             if args.len() == 1 && args[0] == "--native" { engine.play_direct<Game>("Timshel / $NAME", load, play)? }

@@ -121,6 +121,8 @@ priv fn circled(mut g: Game, t: engine.Turn) -> Option<engine.Shown> fails { Tro
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, sound.Kernel, amdgpu.Kernel, systole_pad.Drivers, engine.Reel, std.Log.Null } {
         let args = std.os.args()
+        let notice = engine.startup_notice(args)
+        if notice != "" { std.sys.Stdio.eprintln(notice) }
         let why = try {
             if args.len() == 3 && args[0] == "--bench" { bench(std.num.parse_u64(args[1])?, args[2])? }
             else if args.len() == 0 || args.len() == 1 && args[0] == "--portable" { engine.play<Game>("Timshel / Avalanche", load, turn)? }

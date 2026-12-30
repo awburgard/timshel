@@ -73,6 +73,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(amdgpu.samples().listing())?
         return 0
     }
+    std.sys.Stdio.eprintln(amdgpu.DRIVER_WARNING)
     provide { amdgpu.Kernel } {
         let said = try { go(step)? } catch { amdgpu.Error { message, code } => "WRONG: $message (error $code)" }
         std.sys.Stdio.eprintln(said)
