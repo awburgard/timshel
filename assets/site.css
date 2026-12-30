@@ -297,7 +297,6 @@ nav a[href="#examples"]{color:var(--red)}
 }
 @media(max-width:600px){
  header nav{gap:4vw}
- header nav a[href="#bridge"]{display:none}
  .hero p{max-width:400px}
  #koi,#examples{padding-block:58px}
  #koi .actions{gap:9px;margin-top:1.1em}
