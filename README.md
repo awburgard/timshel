@@ -2,7 +2,7 @@
 
 **A 3D game engine written in [Blood](https://blood-lang.org/), from a swimming koi’s skeleton to an experimental AMD graphics driver.** Play the examples in a browser, change a garden, then open the same garden in the Linux engine.
 
-[Play the demos](https://awburgard.github.io/timshel/#examples) · [How it works](docs/architecture.md) · [Build locally](#build-locally) · [Contribute](CONTRIBUTING.md)
+[Play the demos](https://awburgard.github.io/timshel/#examples) · [Offline download](https://github.com/awburgard/timshel/releases/latest) · [How it works](docs/architecture.md) · [Build locally](#build-locally) · [Contribute](CONTRIBUTING.md)
 
 [![Three koi in black ink and vermilion swim among lilies in the editable garden](timshel-web/assets/films/pond-web.webp)](https://awburgard.github.io/timshel/#play-pond)
 
@@ -14,6 +14,8 @@
 | [Garden editor](https://awburgard.github.io/timshel/#play-garden) | Plant a lily, move it, undo and save `pond.json`. | [Projecting a pointer onto the water](blood-engine/engine/changes.blood) |
 | [Guard the Avocado](https://awburgard.github.io/timshel/#play-guard) | Clear every red crate in ten throws. Keep your own boxes off the avocado. | [Aiming, collisions and scoring](blood-engine/guard/rules.blood) |
 | [Avalanche](https://awburgard.github.io/timshel/#play-avalanche) | Drop 300 crates, turn on sound and throw 40 more. | [Building the pile](blood-engine/demo/world.blood) and [choosing impacts](timshel-web/demo/impacts.blood) |
+
+To play offline, download **Timshel.html** from the [latest release](https://github.com/awburgard/timshel/releases/latest) and open it in a browser. It includes the games, models, sounds and films in one file.
 
 The [interactive field guide](https://awburgard.github.io/timshel/#demo) starts with a smaller experiment. Skip a stone across the river, step one frame at a time and see how the final splash changes the koi’s stroke. Each example includes a short recording from the desktop engine and a function taken directly from its source.
 

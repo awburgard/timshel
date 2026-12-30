@@ -13,7 +13,7 @@ tools/package
 (cd output/timshel-web && sha256sum -c SHA256SUMS)
 ```
 
-[tools/package](../tools/package) creates a source archive from the current commit, unpacks it into a fresh working directory, runs both test suites, checks the web snapshot, builds the static and offline editions and checks the extracted site against its inputs. It leaves these files in `output/timshel-web/` or the destination supplied as its only argument.
+[tools/package](../tools/package) creates a source archive from the current commit, unpacks it into a fresh working directory, runs both test suites, checks the web snapshot, builds the static and offline editions and checks the extracted site against its inputs. It also compares every embedded asset in the single-file edition with the site and verifies the inline script and style hashes. It leaves these files in `output/timshel-web/` or the destination supplied as its only argument.
 
 | File | Purpose |
 | --- | --- |
@@ -39,7 +39,7 @@ For an existing deployment, use a separate worktree and inspect it before pushin
 git fetch origin gh-pages
 stage=$(mktemp -d)
 unzip -q output/timshel-web/site.zip -d "$stage/site"
-tools/check-site "$stage/site"
+tools/check-site "$stage/site" output/timshel-web/Timshel.html
 git worktree add --detach "$stage/pages" origin/gh-pages
 cp -R "$stage/site/." "$stage/pages/"
 git -C "$stage/pages" status --short

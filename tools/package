@@ -35,7 +35,7 @@ find "$site" -type d -exec chmod 755 {} +
 unzip -tq "$stage/site.zip"
 unzip -q "$stage/site.zip" -d "$stage/check-site"
 diff -qr "$site" "$stage/check-site"
-tools/check-site "$stage/check-site"
+tools/check-site "$stage/check-site" "$stage/Timshel.html"
 cd "$stage"
 sha256sum Timshel.html site.zip source.zip > SHA256SUMS
 mv -t "$out" -- Timshel.html site.zip source.zip SHA256SUMS

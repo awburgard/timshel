@@ -19,7 +19,16 @@ Blood is pre-release software. Both [desktop](../blood-engine/workspace.blood) a
 printf '%s  %s\n' 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 blood-0.0.26-linux-x86_64.tar.gz | sha256sum --check
 ```
 
-Compare the digest with the one on the official release before extracting it. Keep the toolchain directory intact, including its standard library, and put its `bin` directory on your `PATH`. Run `blood --version` to verify 0.0.26. There is no need for administrator access, an API key or a project-specific environment file.
+Compare the digest with the one on the official release before extracting it. The Linux archive contains the compiler at its root, alongside `std-store/` and `share/`. Extract into a new directory outside the repository and add that directory to your shell’s `PATH`.
+
+```sh
+compiler=$(mktemp -d "$HOME/blood-0.0.26.XXXXXXXX")
+tar -xzf blood-0.0.26-linux-x86_64.tar.gz -C "$compiler"
+export PATH="$compiler:$PATH"
+blood --version
+```
+
+Check for `blood 0.0.26`. Keep the directory intact. There is no need for administrator access, an API key or a project-specific environment file.
 
 The launchers set `BLOOD_OFFLINE=1`. If more than one Clang is installed, select a compatible one with `BLOOD_CC`. Avoid Clang 23.1.5 because of Blood’s loop-vectorization warning. If `wasm-ld` is absent from `PATH` the web launcher also checks the linker shipped with stable Rust on Linux. Use `BLOOD_WASM_LD` to specify a trusted absolute path.
 

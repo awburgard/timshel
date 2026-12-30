@@ -112,9 +112,52 @@ def verify_html(root):
         require(name in notices, f"Missing notice for {name}")
 
 
+def verify_offline(root, standalone):
+    # Replace every embedded payload with the corresponding approved filename.
+    # Repeated assets (such as the first poster) must also match byte for byte.
+    require(standalone.is_file() and not standalone.is_symlink(), "Expected a standalone page")
+    html = standalone.read_bytes()
+    assets = EXPECTED - {"index.html", "assets/browser.js", "assets/site.css"}
+    known = {hashlib.sha256((root / name).read_bytes()).digest(): name for name in assets}
+    seen = set()
+
+    def embedded(match):
+        payload = base64.b64decode(match[1], validate=True)
+        name = known.get(hashlib.sha256(payload).digest())
+        require(name is not None, "Unrecognized embedded data")
+        seen.add(name)
+        return name.encode()
+
+    policy = re.findall(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)
+    require(len(policy) == 1, "Missing offline policy")
+    scripts = re.findall(rb'<script(?: type="module")?>(.*?)</script>', html, re.S)
+    styles = re.findall(rb"<style>(.*?)</style>", html, re.S)
+    require(len(scripts) == 2 and len(styles) == 1, "Unexpected offline scripts or styles")
+
+    def pin(content):
+        return b"'sha256-" + base64.b64encode(hashlib.sha256(content).digest()) + b"'"
+
+    hosted = (root / "index.html").read_bytes()
+    boot = re.search(rb"<script>(.*?)</script>", hosted, re.S)[1]
+    require(scripts[0] == boot, "Offline boot script differs from site")
+    expected = re.search(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', hosted)[1]
+    expected = expected.replace(b"'self'", pin(scripts[1]), 1).replace(b"'self'", pin(styles[0]), 1)
+    require(policy[0] == expected.replace(b"'self'", b"data:"), "Check offline policy or hashes")
+    bare = re.sub(rb"data:[a-z0-9./+-]+;base64,([a-zA-Z0-9+/=]+)", embedded, html)
+    require(seen == assets, "Missing embedded asset")
+    module = re.search(rb'<script type="module">(.*?)</script>', bare, re.S)[1]
+    style = re.search(rb"<style>(.*?)</style>", bare, re.S)[1]
+    require(module == (root / "assets/browser.js").read_bytes(), "Offline module differs from site")
+    require(style.replace(b"assets/Timshel", b"Timshel") == (root / "assets/site.css").read_bytes(),
+            "Offline styles differ from site")
+    print(f"Verified {len(seen)} embedded assets, offline scripts, stylesheet and security policy.")
+
+
 if __name__ == "__main__":
-    require(len(sys.argv) == 2, "Usage: tools/check-site SITE_DIRECTORY")
+    require(len(sys.argv) in (2, 3), "Usage: tools/check-site SITE_DIRECTORY [Timshel.html]")
     tree = Path(sys.argv[1])
     check_tree(tree)
     verify_html(tree)
+    if len(sys.argv) == 3:
+        verify_offline(tree, Path(sys.argv[2]))
     print(f"Verified {len(EXPECTED)} static files, demo links, boot script, security policy and notices.")
