@@ -170,13 +170,16 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 
 [hidden]{display:none!important}
 /* The first fold ends on the river. The foreground continues below it. */
-.hero{--ridge:26.25vw;--scene:min(65svh,max(48vw, min(77vw,38svh)));--nav:clamp(86px,13svh,140px)}
+.hero{--ridge:26.25vw;--scene:min(65svh,max(48vw, min(77vw,38svh)));--nav:clamp(86px,13svh,140px);
+  --pool:max(112px,15.625vw);padding-bottom:var(--pool)}
 @media(min-aspect-ratio:19/10),(max-height:540px) and (min-aspect-ratio:3/2){.hero{--nav:clamp(60px,11svh,118px)}}
 @media(max-width:950px){.hero{--ridge:max(26.25vw,30svh)}}
 @media(max-width:600px){.hero{--ridge:max(26.25vw,min(32svh,62vw))}}
 .hero>.intro{min-height:calc(100svh - var(--nav) - var(--ridge) - 6px);display:flex;flex-direction:column;justify-content:center;align-items:center}
 .hero h1{margin:0 auto}
-.journey{--overlap:clamp(calc(var(--ridge)*.22),calc(var(--ridge) + var(--scene) - 99svh),calc(var(--ridge)*.6));--pin:calc((100svh - var(--ridge) + var(--overlap) - var(--scene)) / 2);position:relative;margin-top:6px}
+.journey{--overlap:clamp(calc(var(--ridge)*.22),calc(var(--ridge) + var(--scene) - 99svh),calc(var(--ridge)*.6));
+  --free:calc((100svh - var(--ridge) + var(--overlap) - var(--scene)) / 2);
+  --pin:calc(var(--free) - clamp(0px,var(--free),var(--pool)*.5));position:relative;margin-top:6px}
 .land{margin:0}
 .hero #current{display:block;inset:auto 0 auto;width:100%;pointer-events:none}
 @media(prefers-reduced-motion:no-preference){
@@ -188,11 +191,26 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 @media(max-width:600px){.painting .valley{object-position:62% top}}
 .foreground{position:relative;margin-top:calc(-1 * var(--overlap));height:var(--scene)}
 .foreground>*{display:block;position:absolute;left:50%;transform:translateX(-50%);width:max(100%,calc(var(--scene)*2.65));max-width:none;height:100%;object-fit:fill}
+/* The waterline falls 150 units down a 400-unit block. On phones, crop
+   the outer rocks to keep the reeds and the opening between them legible. */
+.shallows{position:absolute;top:100%;left:50%;transform:translate(-50%,-37.5%);
+  width:max(100%,min(176%,720px));max-width:none;height:calc(var(--pool)*1.6);pointer-events:none}
+.shallows img{width:100%;height:100%}
+#ripple{position:absolute;left:32%;top:37.5%;width:36%;height:62.5%;padding:0;
+  background:none;border:none;pointer-events:auto;touch-action:manipulation}
+#ripple span{opacity:0;position:absolute;bottom:0;left:50%;transform:translate(-50%,35%);
+  background:var(--paper);color:var(--red);padding:.15em .55em;white-space:nowrap;font:italic 1rem Alder,sans-serif}
+#ripple:focus-visible{outline:none}
+#ripple:focus-visible span{opacity:1;outline:2px solid currentColor;outline-offset:1px}
+@media(prefers-reduced-motion:no-preference){
+ .printing .shallows,.inking .shallows{opacity:var(--near-ink,0)}
+}
 #reprint,#water-toggle{top:calc(var(--ridge)*.79);bottom:auto}
 #water-toggle{top:calc(var(--ridge)*.79 + 46px)}
 #bridge{position:absolute;top:calc(var(--travel,0px)*.90 - var(--pin));left:0}
+#shallows{position:absolute;top:calc(100% + var(--pool) - 71svh);left:0}
 @media(prefers-reduced-motion:no-preference){
- .journey.live{--travel:185svh;margin-bottom:clamp(0px,var(--pin),56px)}
+ .journey.live{--travel:185svh}
  .journey.live::after{content:"";display:block;height:var(--travel)}
  .live .land{position:sticky;top:var(--pin);transform:translateY(var(--glide,0px))}
  .intro:not(:has(:focus-visible)){opacity:var(--intro-opacity,1)}
@@ -208,7 +226,7 @@ p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background
 @media(max-width:600px){.actions{gap:8px}.actions button{padding:10px 12px}}
 @media(max-width:370px){.actions button{padding:10px 8px;font-size:.91rem}}
 
-#koi{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,4fr);column-gap:8%;align-items:start;padding-block:clamp(64px,7.6vw,120px)}
+#koi{display:grid;grid-template-columns:minmax(0,6fr) minmax(0,4fr);column-gap:8%;align-items:start;padding-block:clamp(22px,3vw,52px) clamp(64px,7.6vw,120px)}
 .beneath{grid-column:2;grid-row:1}
 .specimen-wrap{grid-column:1;grid-row:1;display:grid;align-content:start}
 #specimen{width:100%;aspect-ratio:1080/502}
@@ -272,7 +290,8 @@ nav a[href="#examples"]{color:var(--red)}
 @media(max-width:600px){
  header nav{gap:4vw}
  .hero p{max-width:400px}
- #koi,#examples{padding-block:58px}
+ #koi{padding-bottom:58px}
+ #examples{padding-block:58px}
  #koi .actions{gap:9px;margin-top:1.1em}
  #koi .actions a{font-size:1rem}
  #koi .actions button{font-size:1.03rem;padding-inline:10px}
