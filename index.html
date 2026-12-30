@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'sha256-5hOd5Kq5M9QxJv6dvxYpBblc3xYqviBBaqWyckoaYBY=' 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src 'sha256-begXwp00AQVGvPi0VHyJ8PsedQm97ZqxYnv/B/6KWTs=' 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Timshel — An experimental 3D game engine written in Blood</title>
   <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">
@@ -15,8 +15,18 @@
       document.documentElement.classList.add("inking");
       setTimeout(() => document.documentElement.classList.remove("inking"), 1600);
     }
+    // Keep ordinary links usable while the games load. Remember which one
+    // made the fragment jump so the dialog can return to it on close.
+    const pendingDemo = {
+      handleEvent(e) {
+        if (e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+        const link = e.target.closest?.("a[data-play]");
+        if (link && link.hash !== location.hash) this.link = link;
+      }
+    };
+    document.addEventListener("click", pendingDemo);
   </script>
-  <script type="module" src="assets/browser.js?v=18"></script>
+  <script type="module" src="assets/browser.js?v=19"></script>
 </head>
 <body id="top">
 <a class="skip" href="#demo">Skip to the demo</a>
