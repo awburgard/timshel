@@ -101,8 +101,18 @@ priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
           document.documentElement.classList.add("inking");
           setTimeout(() => document.documentElement.classList.remove("inking"), 1600);
         }
+        // Keep ordinary links usable while the games load. Remember which one
+        // made the fragment jump so the dialog can return to it on close.
+        const pendingDemo = {
+          handleEvent(e) {
+            if (e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+            const link = e.target.closest?.("a[data-play]");
+            if (link && link.hash !== location.hash) this.link = link;
+          }
+        };
+        document.addEventListener("click", pendingDemo);
       </script>
-      <script type="module" src="assets/browser.js?v=18"></script>
+      <script type="module" src="assets/browser.js?v=19"></script>
     </head>
     <body id="top">
     <a class="skip" href="#demo">Skip to the demo</a>

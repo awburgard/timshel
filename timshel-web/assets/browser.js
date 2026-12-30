@@ -115,11 +115,13 @@ const text=(p,n)=>decoder.decode(new Uint8Array(wasm.memory.buffer,p,n));
 const numbers=(p,n)=>new Float64Array(wasm.memory.buffer,p,n);
 const svg=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
 const send=(code,id=0,value=0,dy=0)=>{if(state)wasm.web_event(state,code,id,value,dy,performance.now())};
+// A cached page from an older release may lack the early click listener.
+const earlyDemo=typeof pendingDemo==='undefined'?null:pendingDemo;
 // A game has a shareable fragment. Back dismisses a game opened on this
 // page, and following a shared link uses the regular Play or Edit action.
 function linkDialog(dialog,closed){
   let address,leaving=false;
-  function follow(){
+  function follow(opener){
     if(address){
       if(location.hash!==address){
         leaving=true;
@@ -130,7 +132,12 @@ function linkDialog(dialog,closed){
     const row=document.getElementById(location.hash.slice(1));
     const button=row?.querySelector(':scope > .play-here');
     if(!button||button.hidden)return;
-    button.focus({preventScroll:true});
+    // A click before startup already created a same-document history entry.
+    // Mark that entry in place. A shared URL has no opener and stays unmarked.
+    if(opener?.hash===location.hash){
+      try{history.replaceState({timshel:true},'')}catch{}
+    }else opener=button;
+    opener.focus({preventScroll:true});
     button.click();
   }
   dialog.openAt=hash=>{
@@ -156,12 +163,21 @@ function linkDialog(dialog,closed){
     address=undefined;
     leaving=false;
     closed();
-    if(moved)follow();
-    else if(history.state?.timshel)history.back();
+    if(moved){
+      follow();
+      // A fragment jump to the top of a tall section can leave keyboard
+      // focus below the screen. Respect jumps to a different section.
+      const link=document.activeElement;
+      const section=document.getElementById(location.hash.slice(1));
+      if(link?.matches('a[data-play]')&&(!location.hash||section?.contains(link))){
+        link.scrollIntoView({block:'nearest',behavior:'instant'});
+      }
+    }else if(history.state?.timshel)history.back();
     else try{history.replaceState(history.state,'','#examples')}catch{}
   };
-  window.addEventListener('hashchange',follow);
-  queueMicrotask(follow);
+  window.addEventListener('hashchange',()=>follow());
+  const opener=earlyDemo?.link;
+  queueMicrotask(()=>follow(opener));
 }
 const env={
   web_speaker(id,mode,failed){
@@ -510,4 +526,9 @@ try{
     img.hidden=false;
   });
   console.warn('Static edition',error);
+}finally{
+  if(earlyDemo){
+    document.removeEventListener('click',earlyDemo);
+    delete earlyDemo.link;
+  }
 }
