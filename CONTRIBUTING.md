@@ -1,6 +1,6 @@
 # Contributing to Timshel
 
-Start with the [playable examples](https://timshel.build/#examples) and [architecture tour](docs/architecture.md). For a first change, pick a visible behavior, such as the flight of the stone or the way the koi change speed. Describe what you observed and what you expect to happen. For security issues use [private reporting](SECURITY.md#report-a-problem-privately).
+Start with the [playable examples](https://timshel.build/#examples) and [architecture tour](docs/architecture.md). For a first change, pick a visible behavior, such as the arc of a thrown crate or the way the koi change speed. Describe what you observed and what you expect to happen. For security issues use [private reporting](SECURITY.md#report-a-problem-privately).
 
 ## Make a change
 

@@ -47,7 +47,7 @@ unzip -l "$stage/timshel-build.zip"
 gitleaks dir --config .gitleaks.toml --redact --max-archive-depth=2 "$stage/timshel-build.zip"
 ```
 
-The checker copies the 30 approved files, adds a [404 page](../tools/cloudflare/404.html) and writes `_headers` using the verified script hash from the site. It reads back the ZIP and compares each entry. The extra page makes a missing module return HTTP 404 instead of the homepage. The [header rules](https://developers.cloudflare.com/pages/configuration/headers/) prevent framing, limit access to browser features and request that search engines skip the Pages preview addresses. Only the [social PNG](https://timshel.build/assets/timshel-social.png) allows embedding as a cross-origin image.
+The checker copies the 29 approved files, adds a [404 page](../tools/cloudflare/404.html) and writes `_headers` using the verified script hash from the site. It reads back the ZIP and compares each entry. The extra page makes a missing module return HTTP 404 instead of the homepage. The [header rules](https://developers.cloudflare.com/pages/configuration/headers/) prevent framing, limit access to browser features and request that search engines skip the Pages preview addresses. Only the [social PNG](https://timshel.build/assets/timshel-social.png) allows embedding as a cross-origin image.
 
 1. In **Workers & Pages**, open the existing **timshel-build** Pages project and select **Create deployment**. Choose **Preview** to test a change or **Production** to publish it.
 2. Upload only `timshel-build.zip`. Confirm the project and the file count before selecting **Save and deploy**. Keep the checkout, offline HTML, local settings, source ZIP and toolchain off the host.
@@ -63,11 +63,12 @@ The checker copies the 30 approved files, adds a [404 page](../tools/cloudflare/
 - In the domain dashboard, turn off **Speed → Real user monitoring** and **Network → Network Error Logging**. Leave Pages Web Analytics off. Check both the custom domain and the preview with a browser. Preserve the site’s content security policy.
 - Pages can supply its own reporting headers even after the zone setting is off. A [response header rule](https://developers.cloudflare.com/rules/transform/response-header-modification/) matching only `http.host eq "timshel.build"` removes `NEL` and `Report-To`. Verify their absence on both the homepage and a static asset. The rule has no effect on Cloudflare’s `pages.dev` addresses. See [Security and privacy](../SECURITY.md#the-public-website).
 
-Check the actual certificate, redirect destination, media response and module type. The first request should return a single 301 to `https://timshel.build/assets/site.css?v=23`. Also try [a www link with a fragment](https://www.timshel.build/#play-guard) in a browser. The game should open on the primary domain.
+Check the actual certificate, redirect destination, media response and module type. The first request should return a single 301 to `https://timshel.build/assets/site.css?v=24`. Also try [a www link with a fragment](https://www.timshel.build/#play-guard) in a browser. The game should open on the primary domain.
 
 ```sh
-curl -sSI 'https://www.timshel.build/assets/site.css?v=23'
+curl -sSI 'https://www.timshel.build/assets/site.css?v=24'
 curl -fsSI https://timshel.build/
+curl -fsSI 'https://timshel.build/press.wasm?v=2'
 curl -fsSI https://timshel.build/assets/timshel-social.png
 curl -fsSI https://timshel.build/assets/live.wasm
 curl -fsS -D - -o /dev/null -r 0-0 https://timshel.build/assets/films/guard-web.mp4

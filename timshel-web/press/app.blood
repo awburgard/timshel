@@ -1,7 +1,7 @@
 namespace press
 
 struct Page {
-    bridge: Crossing, river: Water, study: Throw, print: Print, crystal: Crystal, koi: Koi
+    bridge: Crossing, river: Water, print: Print, crystal: Crystal, koi: Koi
     arcade: Arcade = Arcade {}
     retried: bool = false
     visible: bool = false, paused: bool = false
@@ -20,10 +20,9 @@ pub fn start(now: f64) -> u64 needs { Web } {
     let span = crossing()
     let _ = bridge(mut span,now)
     let river = water(span)
-    reveal(river,span)
     bind(1,"scroll",1)
     bind(1,"resize",3)
-    for node in [span.track,span.land,el(".painting"),el(".study svg")] { bind(node,"resize-box",3) }
+    for node in [span.track,span.land,el(".painting")] { bind(node,"resize-box",3) }
     bind(river.canvas,"visible:0",4)
     bind(0,"visibilitychange",5)
     bind(2,"change",6)
@@ -42,7 +41,7 @@ pub fn start(now: f64) -> u64 needs { Web } {
     if el("html.inking") != 0 { replay(mut printing) } else { finish(mut printing) }
     instruments()
     if printing.active { stamp(el("header svg")) }
-    let page = Page { bridge: move span, river: move river, study: study(), print: move printing, crystal: Crystal {}, koi: watch_koi() }
+    let page = Page { bridge: move span, river: move river, print: move printing, crystal: Crystal {}, koi: watch_koi() }
     std.hot.box_new(move page)
 }
 
@@ -84,19 +83,8 @@ fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) need
     if code == 21 { impression(mut p.print,now); return }
     if code == 6 || code == 5 && get(0,"hidden") > 0.0 { finish(mut p.print) }
     if code == 3 && p.print.active { fit_print(mut p.print) }
-    if code >= 40 { aim(mut p.study,code,value,dy,now); return }
-    if code == 5 && get(0,"hidden") > 0.0 && p.study.dragging { aim(mut p.study,43,0.0,0.0,now) }
-    if code >= 10 {
-        playback(mut p.study,code,now)
-        if p.study.plunge {
-            p.study.plunge = false
-            swim(mut p.koi,68,0.0,now)
-        }
-        return
-    }
     if code == 1 { Web.frame(2); return }
     if code == 4 { p.visible = value > 0.0 }
-    if code == 5 && get(0,"hidden") > 0.0 { playback(mut p.study,11,now) }
     if code == 6 {
         if reduced() { set(el("body"),"cancel","") }
         set(el(".invitation"),".textContent",if reduced() { "See the bridge" } else { "Scroll to build" })
@@ -112,7 +100,6 @@ fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) need
     }
     let redraw = code != 8
     if code == 2 || code == 3 || code == 6 {
-        reveal(p.river,p.bridge)
         let changed = bridge(mut p.bridge,now)
         if code == 2 { redraw = changed }
     }

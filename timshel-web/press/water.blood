@@ -3,7 +3,7 @@ namespace press
 struct Fleck { lane: f64, offset: f64, length: f64, weight: f64, rate: f64, phase: f64 }
 struct Water {
     canvas: i32, ctx: i32, rocks: i32
-    width: f64, height: f64, scale: f64, unit: f64, sx: f64, sy: f64
+    width: f64, height: f64, unit: f64, sx: f64, sy: f64
     upstream: f64, channel: f64, tail: f64
     course: Vec<(f64,f64)>, rows: Vec<f64>, marks: Vec<Fleck>
 }
@@ -60,19 +60,16 @@ fn shoal(ctx: i32, mut seed: u32, x: f64, y: f64, size: f64, grass: bool) needs 
     op(ctx,"restore")
 }
 
-// Coordinates are registered to the bends in the Valley plate. The lower
-// reach is measured from the diagram so it meets the wake even after resize.
+// The current follows the cuts in the Valley plate. Past the last rocks,
+// let the ink run out before the first line of the koi illustration.
 fn water(c: Crossing) -> Water needs { Web } {
     let canvas = el("#current")
     let width = get(c.land,"clientWidth")
     let foot = get(c.land,"clientHeight")
     let zoom = get(el(".painting"),"clientHeight")/420.0
-    let box = el(".study svg")
-    let bw = get(box,"rect.width")
-    let scale = bw/640.0
     let channel = foot-514.0*zoom
     let upstream = 254.0*zoom
-    let tail = std.num.max(1.0,get(box,"rect.top")-get(c.track,"rect.bottom")+308.0*scale)
+    let tail = std.num.max(1.0,get(el("#koi"),"css.paddingTop")*0.78)
     let height = channel+tail
     let dpr = std.num.min(2600.0/width,std.num.clamp(get(1,"devicePixelRatio"),1.4,2.0))
     set(canvas,"style.top","${260.0*zoom}px")
@@ -80,8 +77,6 @@ fn water(c: Crossing) -> Water needs { Web } {
     let ctx = Web.surface(canvas,width*dpr,(height+upstream)*dpr)
     draw(ctx,"setTransform",[dpr,0.0,0.0,dpr,0.0,upstream*dpr])
     let unit = std.num.clamp(width/1440.0,0.62,1.22)
-    let middle = get(box,"rect.left")+bw*0.52
-    let bend = width*0.48
     let sx = get(el("#river"),"clientWidth")/1600.0
     let sy = get(el(".foreground"),"clientHeight")/540.0
     let crop = (width-1600.0*zoom)*get(el("img.valley"),"css.objectPosition")/100.0
@@ -103,9 +98,9 @@ fn water(c: Crossing) -> Water needs { Web } {
             continue
         }
         let t = clamp(y/std.num.max(1.0,channel))
-        let u = std.num.max(0.0,(y-channel)/tail)
-        let center = bend+width*0.035*(5.0*t+2.0).sin()+(middle-bend-width*0.035*std.f64.sin(7.0))*ease(u*1.55)+bw*0.13*(u*7.2).sin()*(u*3.14159265).sin()
-        let span = width*(0.33+0.05*(t*6.3).sin())*(1.0-ease(u*3.0))+bw*(0.41+0.13*(u*8.0).sin()+0.61*ease((u-0.65)*3.0))*ease(u*3.0)
+        let u = ease((y-channel)/tail)
+        let center = width*(0.48+0.035*(5.0*t+2.0).sin()-0.032*u)
+        let span = width*(0.33+0.05*(t*6.3).sin()+0.09*u)
         let blend = ease(y/std.num.max(1.0,channel*0.28))
         course.push((center*blend+(crop+817.0*zoom)*(1.0-blend),span*blend+374.0*zoom*(1.0-blend)))
     }
@@ -135,14 +130,7 @@ fn water(c: Crossing) -> Water needs { Web } {
     shoal(rocks,mut seed,width*0.40,channel+unit*19.0,unit*0.37,false)
     shoal(rocks,mut seed,width*0.62,channel-unit*13.0,unit*0.85,false)
     shoal(rocks,mut seed,width*0.566,channel+unit*2.0,unit*0.33,false)
-    Water { canvas,ctx,rocks,width,height,scale,unit,sx,sy,upstream,channel,tail,course: move course,rows: move rows,marks: move marks }
-}
-
-fn reveal(w: Water, c: Crossing) needs { Web } {
-    let remaining = get(c.track,"rect.bottom")-get(1,"innerHeight")
-    let exposed = if reduced() { 1.0 } else { ease(1.0-remaining/(w.tail*0.76)) }
-    let edge = w.upstream+w.channel+w.tail*exposed
-    set(w.canvas,"style.mask-image",if exposed == 1.0 { "none" } else { "linear-gradient(black ${edge}px,transparent ${edge+85.0}px)" })
+    Water { canvas,ctx,rocks,width,height,unit,sx,sy,upstream,channel,tail,course: move course,rows: move rows,marks: move marks }
 }
 
 fn flow(w: Water, mirror: i32, seconds: f64) needs { Web } {
@@ -166,7 +154,7 @@ fn flow(w: Water, mirror: i32, seconds: f64) needs { Web } {
             let near = ease(row/(w.upstream+w.channel))
             let phase = f.phase+seconds*2.4
             let shimmer = 0.67+0.33*phase.sin()
-            let end = 1.0-ease((y-w.height+54.0*w.scale)/(54.0*w.scale))
+            let end = 1.0-ease((y-w.channel)/w.tail)
             let length = std.num.min(span*0.25,w.unit*(5.0+f.length*(16.0+40.0*near)))*shimmer
             let dx = x+f.lane*(span-length)+(phase*0.75).sin()*w.unit*3.0
             let strength = ease(row/14.0)*end*(0.4+0.6*near)*shimmer

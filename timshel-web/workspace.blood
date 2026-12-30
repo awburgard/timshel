@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.26"
-    members: ["delivery", "site", "flight", "press", "studio", "preview", "engine", "plate", "swimmer", "offline", "guard", "demo", "sound", "pond", "live", "arcade", "vendor/bbox3d", "vendor/math", "vendor/image", "vendor/verify"]
+    members: ["delivery", "site", "press", "studio", "preview", "engine", "plate", "swimmer", "offline", "guard", "demo", "sound", "pond", "live", "arcade", "vendor/bbox3d", "vendor/math", "vendor/image", "vendor/verify"]
 }

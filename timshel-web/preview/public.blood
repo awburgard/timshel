@@ -2,9 +2,9 @@ namespace preview
 
 // The preview has no directory index. Adding a file to dist never makes
 // it public by itself. Keep this list in step with the static release.
-priv const PUBLIC: [str;30] = [
+priv const PUBLIC: [str;29] = [
     "index.html","notices.txt","press.wasm",
-    "assets/Editor.svg","assets/Wordmark.svg","assets/crossing.svg","assets/ledge.svg","assets/valley.svg",
+    "assets/Editor.svg","assets/Wordmark.svg","assets/crossing.svg","assets/valley.svg",
     "assets/TimshelAlder.woff2","assets/TimshelAlderItalic.woff2","assets/TimshelBlackthorn.woff2",
     "assets/underline.svg","assets/site.css","assets/timshel-social.png",
     "assets/browser.js","assets/worker.js","assets/live.wasm","assets/swimmer.wasm",

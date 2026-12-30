@@ -20,7 +20,7 @@ EXPECTED = {
     *("assets/" + name for name in CSS_ASSETS),
     *("assets/" + name for name in (
         "Editor.svg", "Wordmark.svg",
-        "ledge.svg", "valley.svg", "crossing.svg", "site.css", "browser.js", "worker.js",
+        "valley.svg", "crossing.svg", "site.css", "browser.js", "worker.js",
         "koi.png", "koi.glb", "garden.glb", "props.glb", "swimmer.wasm", "live.wasm",
     )),
     *(f"assets/films/{name}-web.{ext}" for ext in ("mp4", "webp")
@@ -102,6 +102,7 @@ class Page(HTMLParser):
         super().__init__()
         self.ids = set()
         self.links = set()
+        self.skip_links = []
         self.policies = []
         self.scripts = []
         self.private = False
@@ -115,6 +116,8 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         data = dict(attrs)
+        if tag == "a" and "skip" in (data.get("class") or "").split():
+            self.skip_links.append(data.get("href"))
         require(not any(k.startswith("on") for k in data), "Inline event handler")
         if "id" in data:
             require(data["id"] not in self.ids, "Duplicate page ID")
@@ -193,6 +196,8 @@ def verify_html(root):
     verify_sharing(page, html)
     require(len(page.policies) == 1, "Expected exactly one security policy")
     require(not page.links - page.ids, "Broken internal link")
+    require(page.skip_links == ["#examples"], "Skip link must lead to the demos")
+    require("demo" in page.ids, "Missing legacy demo bookmark")
     require({"play-pond", "play-garden", "play-avalanche", "play-guard"} <= page.ids, "Missing demos")
     require(len(page.scripts) == 2 and page.scripts[0] is None and
             (page.scripts[1] or "").split("?")[0] == "assets/browser.js", "Unexpected scripts")
@@ -299,7 +304,8 @@ def verify_offline(root, standalone):
         name = known.get(hashlib.sha256(payload).digest())
         require(name is not None, "Unrecognized embedded data")
         seen.add(name)
-        return name.encode()
+        # The hosted loader uses a versioned URL so it cannot start an older page controller.
+        return b"press.wasm?v=2" if name == "press.wasm" else name.encode()
 
     policy = re.findall(rb'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', html)
     require(len(policy) == 1, "Missing offline policy")

@@ -48,8 +48,8 @@ fn crossing() -> Crossing needs { Web } {
 
 // Register a single ragged cut on the SVG and on its reflected impression.
 fn impress(mut p: Piece, index: f64, time: f64, ctx: i32) needs { Web } {
-    let fade = if p.off > 0.0 { flight.settle(time,p.off,0.46) } else { 0.0 }
-    let amount = flight.settle(time,p.start,p.duration)*(1.0-fade)
+    let fade = if p.off > 0.0 { ease((time-p.off)/0.46) } else { 0.0 }
+    let amount = ease((time-p.start)/p.duration)*(1.0-fade)
     if amount != p.amount {
         p.amount = amount
         set(p.node,"style.visibility",if amount > 0.0 { "visible" } else { "hidden" })

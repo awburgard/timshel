@@ -4,7 +4,6 @@ struct Koi {
     visible: bool = false, started: bool = false, ready: bool = false
     busy: bool = false, changed: bool = true, paused: bool, joints: bool = false
     time: f64 = 0.32, last: f64 = 0.0, blend: f64 = 0.0
-    splash: f64 = -1.0, manual: bool = false
 }
 
 fn watch_koi() -> Koi needs { Web } {
@@ -15,8 +14,6 @@ fn watch_koi() -> Koi needs { Web } {
     Koi { paused: reduced() }
 }
 
-// Only the last splash of a live throw startles the koi. A manual choice of
-// blend takes precedence, and scrubbing the throw never starts a new action.
 fn swim(mut k: Koi, code: i32, value: f64, now: f64) needs { Web } {
     if code == 60 { k.visible = value > 0.0; k.last = now }
     if code == 61 { k.ready = true; k.last = now }
@@ -39,15 +36,13 @@ fn swim(mut k: Koi, code: i32, value: f64, now: f64) needs { Web } {
         return
     }
     if code == 5 { k.last = now }
-    if code == 6 && reduced() { k.paused = true; k.splash = -1.0 }
+    if code == 6 && reduced() { k.paused = true }
     if code == 65 { k.paused = !k.paused; k.last = now }
     if code == 61 || code == 65 || code == 6 {
         set(el("#swim"),".textContent",if k.paused { "Play" } else { "Pause" })
     }
     if code == 66 {
         let percent = get(el("#blend"),"valueAsNumber").to_i32()
-        k.manual = true
-        k.splash = -1.0
         k.blend = percent.to_f64()/100.0
         k.changed = true
         set(el("#blend"),"aria-valuetext","${100-percent}% swim, $percent% dart")
@@ -56,9 +51,6 @@ fn swim(mut k: Koi, code: i32, value: f64, now: f64) needs { Web } {
         k.joints = !k.joints
         k.changed = true
         set(el("#joints"),".textContent",if k.joints { "Hide joints" } else { "Show joints" })
-    }
-    if code == 68 && !k.manual && !k.paused && !reduced() {
-        k.splash = k.time
     }
     if !k.visible || get(0,"hidden") > 0.0 || get(el("#arcade"),"open")>0.0 { return }
     if !k.started {
@@ -72,13 +64,7 @@ fn swim(mut k: Koi, code: i32, value: f64, now: f64) needs { Web } {
         k.changed = true
     }
     if k.changed {
-        let amount = k.blend
-        if k.splash >= 0.0 {
-            let age = k.time-k.splash
-            amount = ease(age/0.11)*(1.0-ease((age-0.75)/1.15))
-            if age >= 1.90 { k.splash = -1.0 }
-        }
-        Web.pose(el("#fish"),k.time,amount,k.joints)
+        Web.pose(el("#fish"),k.time,k.blend,k.joints)
         k.busy = true
         k.changed = false
     } else if !k.paused { Web.frame(64) }

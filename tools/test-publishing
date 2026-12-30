@@ -71,6 +71,8 @@ def test(source, work):
     print_path.write_bytes(png)
     html = (source / "index.html").read_bytes()
     for original, changed, error in (
+        (b'class="skip" href="#examples"', b'class="skip" href="#guide"', "Skip link must lead to the demos"),
+        (b'id="demo"', b'id="other"', "Missing legacy demo bookmark"),
         (b'rel="canonical" href="https://timshel.build/', b'rel="canonical" href="https://example.org/',
          "Invalid canonical URL"),
         (b'https://timshel.build/assets/timshel-social.png', b'https://example.org/other.png',

@@ -22,7 +22,7 @@ I built Timshel for fun to see how much of a 3D game engine I could write in [Bl
 
 To play offline, download **Timshel.html** from the [latest release](https://github.com/awburgard/timshel/releases/latest) and open it in a browser. It includes the games, models, sounds and films in one file.
 
-The [interactive field guide](https://timshel.build/#demo) starts with a smaller experiment. Skip a stone across the river, step one frame at a time and see how the final splash changes the koi’s stroke. Each example includes a short recording from the desktop engine and a function taken directly from its source.
+To see how a fish moves, [show the koi’s joints](https://timshel.build/#koi) and slide from Swim to Dart. Each [playable demo](https://timshel.build/#examples) includes a short recording from the desktop engine and a function taken directly from its source.
 
 ## What runs where
 

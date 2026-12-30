@@ -26,14 +26,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Mal
         css = css.replace(file,src)
         html = html.replace("assets/$file",src)
     }
-    let js = std.sys.Fs.read_text("dist/assets/browser.js")?.replace("press.wasm",asset("press.wasm","application/wasm")?)
+    let js = std.sys.Fs.read_text("dist/assets/browser.js")?.replace("press.wasm?v=2",asset("press.wasm","application/wasm")?)
     let hosted = delivery.policy(html)?
     assert html.contains(hosted)
     html = html.replace(hosted,delivery.policy(html,js,css)?)
     assert !js.contains("</script>") && !css.contains("</style>")
-    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=23\">","<style>$css</style>")
-    html = html.replace("<script type=\"module\" src=\"assets/browser.js?v=19\"></script>","<script type=\"module\">$js</script>")
-    for name in ["Editor.svg","Wordmark.svg","ledge.svg","valley.svg?v=11","crossing.svg?v=11"] {
+    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=24\">","<style>$css</style>")
+    html = html.replace("<script type=\"module\" src=\"assets/browser.js?v=20\"></script>","<script type=\"module\">$js</script>")
+    for name in ["Editor.svg","Wordmark.svg","valley.svg?v=11","crossing.svg?v=11"] {
         let file = name.split("?")[0]
         html = html.replace("assets/$name",asset("assets/$file","image/svg+xml")?)
     }

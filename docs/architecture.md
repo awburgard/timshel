@@ -50,7 +50,7 @@ The [studio](../timshel-web/studio/) generates vector artwork in Blood. The [sit
 
 | Module | Work it does |
 | --- | --- |
-| [press.wasm](../timshel-web/press/) | Moves the woodcut, simulates the stone, handles the controls and starts workers |
+| [press.wasm](../timshel-web/press/) | Animates the bridge and river, handles the koi and demo controls and starts workers |
 | [swimmer.wasm](../timshel-web/swimmer/) | Draws the interactive fish study and its skeleton |
 | [live.wasm](../timshel-web/arcade/) | Runs the games and editor, including their physics, software drawing and sound |
 

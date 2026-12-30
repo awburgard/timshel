@@ -373,44 +373,6 @@ const env={
       };
       return;
     }
-    if(event==='drag-xy'){
-      let pointer,origin,top;
-      target.onpointerdown=e=>{
-        if(pointer!==undefined||!e.isPrimary||e.button!==0)return;
-        pointer=e.pointerId;
-        origin=e.clientX;top=e.clientY;
-        target.setPointerCapture(pointer);
-        send(code,id,0);
-      };
-      target.onpointermove=e=>{
-        if(e.pointerId===pointer)send(code+1,id,e.clientX-origin,e.clientY-top);
-      };
-      target.onpointerup=e=>{
-        if(e.pointerId!==pointer)return;
-        pointer=undefined;
-        send(code+2,id,e.clientX-origin,e.clientY-top);
-      };
-      target.onpointercancel=target.onlostpointercapture=e=>{
-        if(e.pointerId!==pointer)return;
-        pointer=undefined;
-        send(code+3,id);
-      };
-      target.onclick=e=>{if(e.detail===0&&pointer===undefined)send(code+5,id)};
-      target.onkeydown=e=>{
-        if(e.key==='Escape'){
-          if(pointer!==undefined)target.releasePointerCapture(pointer);
-          pointer=undefined;
-          send(code+3,id);
-        }else if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
-          e.preventDefault();
-          if(pointer===undefined)send(code+4,id,
-            Number(e.key==='ArrowRight')-Number(e.key==='ArrowLeft'),
-            Number(e.key==='ArrowDown')-Number(e.key==='ArrowUp'));
-
-        }
-      };
-      return;
-    }
     if(event==='resize-box')return void new ResizeObserver(()=>send(code,id)).observe(target);
     if(event.startsWith('visible:')){
       const threshold=Number(event.slice(8));
@@ -496,7 +458,7 @@ const env={
 };
 
 try{
-  const module=asset('press.wasm').then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes,{env}));
+  const module=asset('press.wasm?v=2').then(r=>r.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes,{env}));
   const vectors=Array.from(document.querySelectorAll('[data-vector]'),async img=>{
     const xml=await (await asset(img.src)).text();
     const root=new DOMParser().parseFromString(xml,'image/svg+xml').documentElement;
