@@ -58,8 +58,17 @@ priv fn listing(id: str, index: i32, title: str, seconds: i32) -> str {
     """
 }
 
+// Keep the cut arrow with the final word when a link wraps.
+priv fn link_end(word: str) -> str {
+    """
+    <span class="link-end">${escape(word)}<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="currentColor"><path d="M1 13 L10.7 3.5 4.3 3.8 4 1.6 10.2 1.1 15 1.4 14.6 12 12.5 12.4 12.6 5.2 3.1 15 2.8 14 2.1 14.4 Z"/></svg></span>
+    """
+}
+
 priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let seal = std.sys.Fs.read_text("proofs/Seal.svg")?
+    let branch = std.sys.Fs.read_text("proofs/Branch.svg")?
+    let drop = std.sys.Fs.read_text("proofs/Drop.svg")?
     let pose = excerpt(std.sys.Fs.read_text("engine/print.blood")?,"pub fn Study.render")
     let captions = std.text.join([
         caption(0,"Three koi share a pond. Each fish moves to its own rhythm, casting a shadow on the stones below.",
@@ -95,7 +104,7 @@ priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
       <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, an experimental 3D game engine written in Blood. Do not use Timshel in production.">
       <link rel="icon" href="assets/Editor.svg">
       <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
-      <link rel="stylesheet" href="assets/site.css?v=20">
+      <link rel="stylesheet" href="assets/site.css?v=21">
       <script>
         if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
           document.documentElement.classList.add("inking");
@@ -308,12 +317,12 @@ priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
             <h3 id="caution">Do not use Timshel in production.</h3>
             <p>I built Timshel for fun to see how much of a game engine I could write in Blood. Now there’s a custom graphics driver behind a game about protecting an avocado.</p>
             <p>Blood is still in early development. Timshel can crash, and the next version might break your code or stop reading your saved gardens. Keep backups.</p>
-            <p>Try the browser demos first. They use a software renderer. The optional AMD driver on Linux can freeze your desktop and cost you unsaved work. Read the <a href="https://github.com/awburgard/timshel/blob/main/SECURITY.md">safety notes ↗</a> before trying it.</p>
+            <p>Try the browser demos first. They use a software renderer. The optional AMD driver on Linux can freeze your desktop and cost you unsaved work. Read the <a href="https://github.com/awburgard/timshel/blob/main/SECURITY.md">safety ${link_end("notes")}</a> before trying it.</p>
           </aside>
         </div>
         <div>
-          <p>Start with the <a href="#examples">playable demos</a>. Copy the address while a demo is open to share it. The engine, games and website are <a href="https://github.com/awburgard/timshel">open source on GitHub ↗</a> under the MIT license.</p>
-          <p>To play on Linux, follow the <a href="https://github.com/awburgard/timshel#build-locally">build guide</a> and run these commands from <code>timshel/blood-engine</code> with Blood 0.0.26. Desktop games use Vulkan by default.</p>
+          <p>Start with the <a href="#examples">playable demos</a>. Copy the address while a demo is open to share it. The engine, games and website are <a href="https://github.com/awburgard/timshel">open source on ${link_end("GitHub")}</a> under the MIT license.</p>
+          <p>To play on Linux, follow the <a href="https://github.com/awburgard/timshel#build-locally">build ${link_end("guide")}</a> and run these commands from <code>timshel/blood-engine</code> with Blood 0.0.26. Desktop games use Vulkan by default.</p>
           <details open><summary>Take your garden to the desktop</summary>
             <p>Open the <a href="#play-garden" data-play="garden">garden editor</a>. Place a pad, drag it into position with Move, then add a lily. Choose Done to watch the fish swim past.</p>
             <p>Save downloads <code>pond.json</code> to your device. Open reads it back locally. Save before closing the demo. To share a garden, send the file along with the editor link.</p>
@@ -361,14 +370,14 @@ priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
           <details><summary>How this page works</summary>
             <p>Blood draws the valley, cuts the stones and writes the HTML. In your browser, Blood compiled to WebAssembly moves the water, reflects the bridge and simulates the throw with bbox3d. A small JavaScript adapter connects it to the page.</p>
             <p>The koi uses the desktop model, animation and skinning code. The garden editor shares the engine’s placement, dragging and undo tools. Guard and Avalanche share the desktop games’ physics, meshes and printed materials.</p>
-            <p>The playable scenes use a fixed-height camera and a Blood software renderer in a browser worker. The four films show the native renderer on Linux. Unmute Guard or Avalanche to hear the desktop sound engine. <a href="notices.txt">Software credits ↗</a></p>
+            <p>The playable scenes use a fixed-height camera and a Blood software renderer in a browser worker. The four films show the native renderer on Linux. Unmute Guard or Avalanche to hear the desktop sound engine. <a href="notices.txt">Software ${link_end("credits")}</a></p>
           </details>
         </div>
       </section>
     </main>
-    <footer class="wrap"><a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
-      <div class="sources"><a href="https://github.com/awburgard/timshel">GitHub ↗</a>
-        <a href="https://blood-lang.org/">Blood language ↗</a></div></footer>
+    <footer class="wrap" id="sources"><a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
+      <div class="sources"><a href="https://github.com/awburgard/timshel">$branch GitHub</a>
+        <a href="https://blood-lang.org/">$drop Blood language</a></div></footer>
     </body>
     </html>
     """
@@ -404,6 +413,12 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
 
 test "source cannot inject HTML" {
     assert escape("<a>&") == "&lt;a&gt;&amp;"
+}
+
+test "a field guide link ends with text and a decorative vector" {
+    let end = link_end("A&B")
+    assert end.contains(">A&amp;B<svg") && end.contains("aria-hidden=\"true\"")
+    assert end.contains("<path ") && end.ends_with("</svg></span>")
 }
 
 test "a printed function includes nested blocks and stops before the next example" {

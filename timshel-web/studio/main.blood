@@ -90,6 +90,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
     save(clock())?
     save(physics())?
     save(geometry())?
+    save(git_branch())?
+    save(ink_drop())?
     save(ledge())?
     save(valley())?
 }

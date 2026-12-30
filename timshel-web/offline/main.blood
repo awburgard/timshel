@@ -27,7 +27,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Mal
     assert html.contains(hosted)
     html = html.replace(hosted,delivery.policy(html,js,css)?)
     assert !js.contains("</script>") && !css.contains("</style>")
-    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=20\">","<style>$css</style>")
+    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=21\">","<style>$css</style>")
     html = html.replace("<script type=\"module\" src=\"assets/browser.js?v=19\"></script>","<script type=\"module\">$js</script>")
     for name in ["Editor.svg","Wordmark.svg","ledge.svg","valley.svg?v=11","crossing.svg?v=11"] {
         let file = name.split("?")[0]
