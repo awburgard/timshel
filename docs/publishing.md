@@ -63,10 +63,10 @@ The checker copies the 30 approved files, adds a [404 page](../tools/cloudflare/
 - In the domain dashboard, turn off **Speed → Real user monitoring** and **Network → Network Error Logging**. Leave Pages Web Analytics off. Check both the custom domain and the preview with a browser. Preserve the site’s content security policy.
 - Pages can supply its own reporting headers even after the zone setting is off. A [response header rule](https://developers.cloudflare.com/rules/transform/response-header-modification/) matching only `http.host eq "timshel.build"` removes `NEL` and `Report-To`. Verify their absence on both the homepage and a static asset. The rule has no effect on Cloudflare’s `pages.dev` addresses. See [Security and privacy](../SECURITY.md#the-public-website).
 
-Check the actual certificate, redirect destination, media response and module type. The first request should return a single 301 to `https://timshel.build/assets/site.css?v=22`. Also try [a www link with a fragment](https://www.timshel.build/#play-guard) in a browser. The game should open on the primary domain.
+Check the actual certificate, redirect destination, media response and module type. The first request should return a single 301 to `https://timshel.build/assets/site.css?v=23`. Also try [a www link with a fragment](https://www.timshel.build/#play-guard) in a browser. The game should open on the primary domain.
 
 ```sh
-curl -sSI 'https://www.timshel.build/assets/site.css?v=22'
+curl -sSI 'https://www.timshel.build/assets/site.css?v=23'
 curl -fsSI https://timshel.build/
 curl -fsSI https://timshel.build/assets/timshel-social.png
 curl -fsSI https://timshel.build/assets/live.wasm
