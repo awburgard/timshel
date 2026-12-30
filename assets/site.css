@@ -85,7 +85,8 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
  #play{min-width:6em}
  footer.wrap{font-size:1rem}
 }
-@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+/* Let the first fragment jump finish before the bridge adds its scroll distance. */
+@media(prefers-reduced-motion:no-preference){html:has(.journey.live){scroll-behavior:smooth}}
 
 /* The original SVGs set layout and remain the fallback for every frame. */
 @media(min-aspect-ratio:19/10),(max-height:540px) and (min-aspect-ratio:3/2){
