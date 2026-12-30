@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Check the complete static tree before making it public. Standard library only."""
 
+import argparse
 import base64
 import hashlib
 from html.parser import HTMLParser
 from pathlib import Path
 import re
-import sys
 
 EXPECTED = {
     "index.html", "press.wasm", "notices.txt",
@@ -31,8 +31,13 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def check_tree(root):
+def check_tree(root, pages_host=None):
     require(root.is_dir() and not root.is_symlink(), "Expected a static site directory")
+    if pages_host is not None:
+        labels = pages_host.split(".")
+        require(len(pages_host) <= 253 and len(labels) >= 2 and
+                all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in labels),
+                "Expected a lowercase Pages hostname without a scheme, path or wildcard")
     files = set()
     for item in root.rglob("*"):
         name = item.relative_to(root).as_posix()
@@ -44,12 +49,20 @@ def check_tree(root):
         if name == ".nojekyll":
             require(not item.stat().st_size, "Expected an empty .nojekyll")
             continue
+        if name == "CNAME" and pages_host is not None:
+            expected = (pages_host + "\n").encode("ascii")
+            require(item.stat().st_size == len(expected) and item.read_bytes() == expected,
+                    "Unexpected Pages CNAME")
+            continue
         require(name in EXPECTED, "Unexpected file in site")
         require(0 < item.stat().st_size <= 16 * 1024 * 1024, "Wrong asset size")
         files.add(name)
         if name.endswith(".wasm"):
             require(item.read_bytes()[:8] == b"\0asm\1\0\0\0", "Invalid WASM header")
     require(files == EXPECTED, f"Missing files: {sorted(EXPECTED - files)}")
+    if pages_host is not None:
+        require((root / "CNAME").is_file() and (root / ".nojekyll").is_file(),
+                "Expected CNAME and .nojekyll in the Pages deployment")
 
 
 class Page(HTMLParser):
@@ -167,10 +180,13 @@ def verify_offline(root, standalone):
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) in (2, 3), "Usage: tools/check-site SITE_DIRECTORY [Timshel.html]")
-    tree = Path(sys.argv[1])
-    check_tree(tree)
-    verify_html(tree)
-    if len(sys.argv) == 3:
-        verify_offline(tree, Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("site", type=Path)
+    parser.add_argument("standalone", type=Path, nargs="?")
+    parser.add_argument("--pages-host", help="Require this exact CNAME in an exported Pages tree")
+    args = parser.parse_args()
+    check_tree(args.site, args.pages_host)
+    verify_html(args.site)
+    if args.standalone:
+        verify_offline(args.site, args.standalone)
     print(f"Verified {len(EXPECTED)} static files, demo links, boot script, security policy and notices.")

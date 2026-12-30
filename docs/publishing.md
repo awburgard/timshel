@@ -45,21 +45,32 @@ tools/check-site "$stage/site" output/timshel-web/Timshel.html
 git worktree add --detach "$stage/pages" origin/gh-pages
 cp -R "$stage/site/." "$stage/pages/"
 git -C "$stage/pages" status --short
-diff -qr --exclude=.git "$stage/site" "$stage/pages"
+git -C "$stage/pages" add -- .nojekyll index.html press.wasm notices.txt assets
+tree=$(git -C "$stage/pages" write-tree)
+mkdir "$stage/review"
+git -C "$stage/pages" archive "$tree" | tar -xf - -C "$stage/review"
 ```
 
-Once the directories match, stage only the website files and verify the diff and publishing identity. Commit and push only if the intended source revision and static files have been reviewed.
+Check the staged export against the release. If the site has a custom domain, supply the exact hostname from **Settings → Pages** using `--pages-host`. That check requires a one-line `CNAME` and an empty `.nojekyll` in the deployment. Without a custom domain, omit the option. The generic site archive must always pass without it.
 
 ```sh
-git -C "$stage/pages" add -- .nojekyll index.html press.wasm notices.txt assets
+tools/check-site "$stage/review"
+diff -qr --exclude=CNAME "$stage/site" "$stage/review"
 git -C "$stage/pages" diff --cached --stat
 git -C "$stage/pages" diff --cached --check
+```
+
+Inspect any differences and verify the publishing identity before committing. Only push a reviewed export that passed the checks.
+
+```sh
 git -C "$stage/pages" commit -m "Publish the reviewed Timshel site"
 git -C "$stage/pages" push origin HEAD:gh-pages
 git worktree remove "$stage/pages"
 ```
 
 Keep **Settings → Pages** set to deploy from `gh-pages` at `/ (root)` with HTTPS enforced. For a new fork, first create an independent branch containing only the extracted files. Adjust hard-coded project and documentation links and [the release check](../tools/check-site) for the fork. Never point Pages at the workspace root or forward the local server.
+
+Keep any custom domain in the publishing branch alone. Claim the hostname in Pages before pointing DNS at it. Avoid wildcard records. Check the certificate and both the apex and `www` redirects. When retiring a site, remove the DNS records before releasing the domain in Pages. See [GitHub’s domain setup guide](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site).
 
 After deployment, open all four demo URLs from the [README](../README.md), seek through each film and save and reopen a garden. Test the published project subpath and a direct refresh. Verify the browser requests assets from the same origin and reports no policy errors. If an update fails, revert the offending Pages commit and push the revert. Keep the original branch history intact.
 
