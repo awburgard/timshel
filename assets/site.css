@@ -1,4 +1,5 @@
 @font-face{font-family:Alder;src:url(TimshelAlder.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Alder;src:url(TimshelAlderItalic.woff2) format("woff2");font-style:italic;font-display:swap}
 @font-face{font-family:Blackthorn;src:url(TimshelBlackthorn.woff2) format("woff2");font-display:swap}
 :root{--paper:#f8f7f2;--ink:#201f1b;--red:#ac2815;--line:#cccac1;color:var(--ink);background:var(--paper);font:18px/1.6 system-ui,sans-serif}
 *{box-sizing:border-box}
@@ -24,8 +25,10 @@ nav a{display:flex;align-items:center;min-height:44px}
 h1 img{width:min(76vw,115svh,1300px);margin:auto}
 .hero p{font-size:clamp(23px,2.35vw,41px);margin:clamp(28px,5svh,72px) auto .95em;padding:0 22px;text-wrap:balance}
 .hero small{display:block;margin-top:.65em;color:#56544d;font:clamp(15px,1.16vw,20px)/1.45 system-ui,sans-serif}
-.hero a{display:inline-block;color:var(--red);font-size:clamp(20px,1.65vw,30px);padding:6px 10px;text-underline-offset:.2em}
-.hero a span[aria-hidden]{display:inline-block;transform:rotate(90deg);margin-left:.15em}
+.hero a{display:inline-block;position:relative;color:var(--red);font-size:clamp(20px,1.65vw,30px);font-style:italic;letter-spacing:.008em;padding:6px 10px}
+.hero a:is(:hover,:focus-visible){color:var(--ink);text-decoration:none}
+.hero a::after{content:"";position:absolute;inset:auto 6% -1px;height:7px;transform-origin:left;background:url(underline.svg) left bottom / 100% 100% no-repeat}
+.hero a span[aria-hidden]{display:inline-block;font-style:normal;transform:rotate(90deg);margin-left:.15em}
 /* Keep the entire sky. A shorter box with bottom-aligned cover clips the sun. */
 .valley{width:100%;height:auto;aspect-ratio:1600/420;object-fit:cover;object-position:center bottom}
 .wrap{width:min(88%,1300px);margin:auto;padding:clamp(80px,10vw,175px) 0}
@@ -61,13 +64,33 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 .sources{display:flex;flex-wrap:wrap;gap:0 2em}
 .sources a{display:flex;align-items:center;gap:.38em;min-height:44px}
 .sources svg{width:1.65em;flex:none}
+/* Give every line of a wrapped link its own full impression. Keep the
+   icons outside the stroke and centre the footer lettering beside them. */
+p a,.link-label{
+  font:italic 1em/1 Alder,sans-serif;letter-spacing:.008em;
+  background:url(underline.svg) left bottom / 100% .23em no-repeat;
+  padding-block-end:.265em;-webkit-box-decoration-break:clone;box-decoration-break:clone
+}
+p a{color:var(--red);font-size:1.075em}
+.link-label{padding-block:.35em}
+p a:is(:hover,:focus-visible),#koi .actions a:is(:hover,:focus-visible){color:var(--ink);text-decoration:none}
+p a:focus-visible{outline:2px solid var(--red);outline-offset:0}
+.sources a:is(:hover,:focus-visible){color:var(--red);text-decoration:none}
+p a:is(:hover,:focus-visible),a:is(:hover,:focus-visible) .link-label{background-size:100% .28em}
 .link-end{white-space:nowrap}
-.link-end svg{display:inline-block;width:.78em;margin-left:.2em;vertical-align:baseline}
+.link-end svg{display:inline-block;width:.78em;margin-left:.26em;vertical-align:baseline}
 @media(max-width:485px){.sources{flex-direction:column}}
 @media(prefers-reduced-motion:no-preference){
+ p a,.link-label{transition:background-size .18s ease-out}
  .link-end svg,.sources svg{transition:transform .2s ease-out}
  a:is(:hover,:focus-visible) .link-end svg{transform:translate(.1em,-.1em)}
  .sources a:is(:hover,:focus-visible) svg{transform:translateY(-2px) rotate(-5deg)}
+}
+@media(forced-colors:active),print{
+ .hero a::after{display:none}
+ p a,p a:is(:hover,:focus-visible),.link-label,.hero a,.hero a:is(:hover,:focus-visible){
+   background:none;text-decoration:underline;text-underline-offset:.2em
+ }
 }
 @media(max-width:950px){
  .chapters{grid-template-columns:1fr 1fr;gap:45px}
@@ -117,13 +140,12 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 @media(prefers-reduced-motion:no-preference){
   #reprint svg{transition:transform .55s cubic-bezier(.25,.8,.25,1)}
   #reprint:hover svg{transform:rotate(-45deg)}
-  nav a,.hero a{position:relative}
-  nav a:hover,.hero a:hover{text-decoration:none}
-  nav a::after,.hero a::after{content:"";position:absolute;inset:auto 0 -4px;height:5px;background:var(--red);
+  nav a{position:relative}
+  nav a:hover{text-decoration:none}
+  nav a::after{content:"";position:absolute;inset:auto 0 4px;height:5px;background:var(--red);
     clip-path:polygon(0 40%,17% 20%,62% 6%,100% 30%,88% 40%,99% 53%,25% 68%,2% 100%);
     transform:scaleX(0);transform-origin:left;transition:transform .32s cubic-bezier(.25,.8,.2,1)}
-  nav a:is(:hover,:focus-visible)::after,.hero a:is(:hover,:focus-visible)::after{transform:scaleX(1)}
-  nav a::after{bottom:4px}
+  nav a:is(:hover,:focus-visible)::after{transform:scaleX(1)}
 }
 @media(prefers-reduced-motion:reduce),print{
   #water-toggle,#reprint,.printing canvas{display:none}
@@ -133,9 +155,7 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 
 /* A single cut below the invitation finishes the impression. */
 @media(prefers-reduced-motion:no-preference){
-  .hero a::after{height:7px;left:6%;right:6%;bottom:-1px;
-    clip-path:polygon(0 55%,13% 33%,57% 8%,81% 11%,100% 29%,92% 36%,96% 46%,61% 38%,16% 80%,4% 98%);
-    transform:scaleX(var(--signature,1));transition:none}
+  .hero a::after{transform:scaleX(var(--signature,1))}
   .inking .hero a::after{transform:scaleX(0)}
   .hero a span[aria-hidden]{transition:transform .32s ease-out}
   .hero a:is(:hover,:focus-visible) span[aria-hidden]{transform:translateY(4px) rotate(90deg)}
@@ -228,8 +248,7 @@ footer.wrap{padding:35px 0;border-top:1px solid var(--line);gap:1em;flex-wrap:wr
 #swim{background:var(--ink);color:var(--paper);min-width:5.4em}
 #swim:hover{background:var(--red);border-color:var(--red)}
 #joints{min-width:8.3em}
-#koi .actions a{margin-left:auto;font:1.1rem Alder,sans-serif;color:var(--red);padding:.55em 0}
-.note a,details p a,.chapters a{color:var(--red);text-decoration:underline;text-underline-offset:.18em;text-decoration-thickness:1px}
+#koi .actions a{display:flex;align-items:center;gap:.32em;min-height:44px;margin-left:auto;font:1.1rem Alder,sans-serif;color:var(--red)}
 details p+p,details pre+p{margin-top:1em}
 pre{overflow:auto;max-height:26rem;tab-size:2;font-size:.83rem}
 pre code{font-size:inherit}
@@ -241,7 +260,6 @@ pre code{font-size:inherit}
 .program-head strong{color:var(--ink)}
 #engine .program-head{margin-bottom:0}
 nav a[href="#examples"]{color:var(--red)}
-#guide p>a{color:var(--red);text-decoration:underline;text-underline-offset:.18em;text-decoration-thickness:1px}
 .cinema figure{margin:0}
 @media(min-width:951px){.cinema figure{grid-area:1/1}}
 .stage{position:relative;width:100%;aspect-ratio:16/9;background:var(--paper);scroll-margin-top:min(16svh,130px)}
