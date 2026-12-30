@@ -1,0 +1,117 @@
+namespace studio
+
+const INK: str = "#201f1b"
+const PAPER: str = "#f8f7f2"
+const RED: str = "#c5311a"
+const PI: f64 = 3.141592653589793
+const SIDES: [f64; 2] = [-1.0,1.0]
+
+// Both outputs use the same geometry. The SVG carries playback metadata,
+// while VectorCraft keeps the individual paths available for hand editing.
+struct Sheet {
+    svg: str, commands: str, name: str, batch: bool
+    group: bool = false, last: str = "", pending: str = ""
+}
+
+fn sheet(name: str, w: i32, h: i32) -> Sheet {
+    let extra = if name == "Crossing" { " preserveAspectRatio=\"none\"" } else { " aria-hidden=\"true\"" }
+    Sheet {
+        name: name.clone(), batch: name == "Crossing"
+        svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\"$extra>\n"
+        commands: "[{\"command\":\"file.new\",\"params\":{\"width\":$w,\"height\":$h}}"
+    }
+}
+
+fn Sheet.emit(mut out: Sheet, d: str, color: str, label: str) {
+    out.commands.push(",{\"command\":\"path.create\",\"params\":{\"d\":\"$d\"}},{\"command\":\"paint.setFill\",\"params\":{\"color\":\"$color\"}},{\"command\":\"paint.setStroke\",\"params\":{\"none\":true}}")
+    if !label.is_empty() {
+        out.svg.push("<path class=\"$label\" fill=\"$color\" d=\"$d\"/>\n")
+    } else if out.batch || color == RED {
+        out.svg.push("<path fill=\"$color\" d=\"$d\"/>\n")
+    } else {
+        let points = d[1..d.len()-1].clone()
+        out.svg.push("<polygon points=\"$points\" fill=\"$color\"/>\n")
+    }
+}
+
+fn Sheet.flush(mut out: Sheet) {
+    if !out.pending.is_empty() {
+        let d = out.pending.clone()
+        let color = out.last.clone()
+        out.emit(d,color,"")
+        out.pending = ""
+    }
+}
+
+fn path(points: Vec<(f64,f64)>, precision: f64) -> str {
+    let d = "M"
+    for (x,y) in points {
+        if d.len() > 1 { d.push(" ") }
+        d.push("${(x*precision).round_ties_even()/precision},${(y*precision).round_ties_even()/precision}")
+    }
+    d.push("Z")
+    d
+}
+
+fn Sheet.poly(mut out: Sheet, points: Vec<(f64,f64)>, color: str) {
+    if points.len() < 3 { return }
+    let d = path(points,if out.name == "Valley" { 10.0 } else { 100.0 })
+    if out.batch {
+        if out.last != color || out.pending.len() >= 5000 { out.flush() }
+        out.last = color.clone()
+        out.pending.push(d)
+    } else { out.emit(d,color,"") }
+}
+
+fn Sheet.layer(mut out: Sheet, label: str, start: f64, duration: f64, way: str, off: f64) {
+    out.flush()
+    if out.group { out.svg.push("</g>\n") }
+    out.group = true
+    let hide = if off > 0.0 { " display=\"none\"" } else { "" }
+    let at = (start*1000.0).round()/1000.0
+    out.svg.push("<g data-part=\"$label\" data-at=\"$at\" data-duration=\"$duration\" data-way=\"$way\" data-off=\"$off\"$hide>\n")
+}
+
+fn save(move out: Sheet) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.flush()
+    if out.group { out.svg.push("</g>\n") }
+    out.svg.push("</svg>")
+    out.commands.push("]")
+    std.sys.write_text("proofs/${out.name}.svg",out.svg)?
+    std.sys.write_text("proofs/${out.name}.json",out.commands)?
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("proofs")?
+    let (block,mark) = seal()
+    save(move block)?
+    save(crossing(mark))?
+    save(navigation())?
+    save(clock())?
+    save(physics())?
+    save(geometry())?
+    save(ledge())?
+    save(valley())?
+}
+
+test "the same seal is registered on the arch and on the page" {
+    let (block,mark) = seal()
+    assert mark.len() == 19 && block.svg.split("class=\"stone\"").len() == 18
+    let span = crossing(mark)
+    span.flush()
+    assert span.svg.split("data-part=\"arch\"").len() == 23
+    assert span.svg.split("data-part=\"courses\"").len() == 49
+    assert span.svg.split("display=\"none\"").len() == 37
+    assert span.svg.contains("data-part=\"inscription\"")
+}
+
+test "the opening can still separate the six ridges and lift the sun" {
+    let landscape = valley()
+    let n = 0u64
+    for line in landscape.svg.lines() {
+        if line.starts_with("<polygon") && line.len() > 230 { n += 1 }
+    }
+    assert n >= 6
+    assert landscape.svg.contains("<path fill=\"#c5311a\"")
+    assert ledge().svg.split("<polygon").len() > 191
+}

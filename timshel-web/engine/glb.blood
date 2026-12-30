@@ -1,0 +1,376 @@
+/// The small single-model loader and the shared readers for binary glTF 2.0 scenes.
+namespace engine
+
+pub struct BadModel { pub why: str }
+
+pub struct Model {
+    pub positions: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub uvs: Vec<[f32; 2]>
+    pub order: Vec<u32>
+    /// The pictures of its material, as the PNG or JPEG in the file.
+    pub color: Option<Vec<u8>> = .None
+    pub rough: Option<Vec<u8>> = .None
+    pub bumps: Option<Vec<u8>> = .None
+    pub roughness: f32 = 0.75
+    pub metallic: f32 = 0.0
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct Doc {
+    nodes: Vec<Node> = [], meshes: Vec<DocMesh> = [], accessors: Vec<Accessor> = [], buffer_views: Vec<View> = []
+    materials: Vec<DocMaterial> = [], textures: Vec<DocTexture> = [], images: Vec<DocImage> = []
+    scenes: Vec<DocScene> = [], scene: Option<u64> = .None, animations: Vec<Animation> = [], skins: Vec<DocSkin> = []
+    buffers: Vec<DocBuffer> = [], extensions_required: Vec<str> = []
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct DocBuffer { byte_length: u64, uri: Option<str> = .None }
+@derive(std.Json) struct DocScene { nodes: Vec<u64> = [] }
+@derive(std.Json) struct Node {
+    name: str = "", mesh: Option<u64> = .None, skin: Option<u64> = .None, children: Vec<u64> = []
+    matrix: Option<Vec<f32>> = .None, translation: Vec<f32> = [0.0, 0.0, 0.0]
+    rotation: Vec<f32> = [0.0, 0.0, 0.0, 1.0], scale: Vec<f32> = [1.0, 1.0, 1.0]
+}
+@derive(std.Json) struct DocMesh { primitives: Vec<Primitive> }
+@derive(std.Json) struct Primitive { attributes: Attributes, indices: Option<u64> = .None, material: Option<u64> = .None, mode: u64 = 4 }
+@derive(std.Json) struct Attributes {
+    @std.Json(rename: "POSITION") position: Option<u64> = .None
+    @std.Json(rename: "NORMAL") normal: Option<u64> = .None
+    @std.Json(rename: "TEXCOORD_0") uv: Option<u64> = .None
+    @std.Json(rename: "JOINTS_0") joints: Option<u64> = .None
+    @std.Json(rename: "WEIGHTS_0") weights: Option<u64> = .None
+    @std.Json(rename: "JOINTS_1") extra: Option<u64> = .None
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct Accessor {
+    buffer_view: u64, byte_offset: u64 = 0, component_type: u64, count: u64, normalized: bool = false
+    @std.Json(rename: "type") shape: str
+    sparse: Option<Sparse> = .None
+}
+@derive(std.Json) struct Sparse { count: u64 }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct View { buffer: u64 = 0, byte_offset: u64 = 0, byte_length: u64, byte_stride: u64 = 0 }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct DocMaterial {
+    pbr_metallic_roughness: Option<Pbr> = .None, normal_texture: Option<Use> = .None
+    alpha_mode: str = "OPAQUE", double_sided: bool = false
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct Pbr {
+    base_color_texture: Option<Use> = .None, metallic_roughness_texture: Option<Use> = .None
+    base_color_factor: Vec<f32> = [1.0, 1.0, 1.0, 1.0], roughness_factor: f32 = 1.0, metallic_factor: f32 = 1.0
+}
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct Use { index: u64, tex_coord: u64 = 0 }
+@derive(std.Json) struct DocTexture { source: Option<u64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct DocImage { buffer_view: Option<u64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase") struct DocSkin { joints: Vec<u64>, inverse_bind_matrices: Option<u64> = .None }
+@derive(std.Json) struct Animation { name: str = "", channels: Vec<Channel>, samplers: Vec<Sampler> }
+@derive(std.Json) struct Channel { sampler: u64, target: Destination }
+@derive(std.Json) struct Destination { node: u64, path: str }
+@derive(std.Json) struct Sampler { input: u64, output: u64, interpolation: str = "LINEAR" }
+
+fn bad(why: str) -> BadModel { BadModel { why: why.clone() } }
+priv fn word(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+/// Combine a glTF JSON description and one embedded buffer for an asset generator.
+pub fn pack_glb(description: str, data: [u8]) -> Vec<u8> requires description.len() + data.len() < 0xFFFF_FFC0 {
+    let padded = (description.len() + 3) / 4 * 4
+    let bytes = (data.len() + 3) / 4 * 4
+    let length = 28 + padded + bytes
+    let file: Vec<u8> = Vec.with_capacity(length)
+    for n in [0x46546C67u32, 2, length.to_u32(), padded.to_u32(), 0x4E4F534A] { file.push_u32_le(n) }
+    file.push_bytes(description)
+    while file.len() % 4 != 0 { file.push(32) }
+    file.push_u32_le(bytes.to_u32()); file.push_u32_le(0x004E4942)
+    file.push_bytes(data)
+    while file.len() % 4 != 0 { file.push(0) }
+    file
+}
+
+/// Do not include padding at the end of BIN in the addressable buffer.
+fn unpack_glb(file: [u8]) -> (Doc, u64, u64) fails { BadModel } {
+    if file.len() < 20 || word(file, 0) != 0x46546C67 || word(file, 4) != 2 || word(file, 16) != 0x4E4F534A { fail bad("not a glTF 2.0 .glb file") }
+    if word(file, 8) != file.len() { fail bad("the GLB length is wrong") }
+    let json_end = 20 + word(file, 12)
+    if json_end % 4 != 0 || json_end + 8 > file.len() || word(file, json_end + 4) != 0x004E4942 { fail bad("the file has no binary part") }
+    let start = json_end + 8
+    let size = word(file, json_end)
+    if start + size > file.len() { fail bad("the file ends too early") }
+    let text = std.text.from_utf8_lossy(file[20..json_end])
+    let doc = try { std.json.decode<Doc>(text)? } catch { std.json.Bad { .. } => fail bad("the description is not valid") }
+    if doc.extensions_required.len() > 0 { fail bad("the file requires a glTF extension") }
+    if doc.buffers.len() != 1 || doc.buffers[0].uri is .Some(_) || doc.buffers[0].byte_length > size { fail bad("expected one embedded buffer") }
+    let end = start + doc.buffers[0].byte_length
+    (move doc, start, end)
+}
+
+/// Where the bytes of a view are in the binary part.
+priv fn span(doc: Doc, view: u64, size: u64) -> (u64, u64) fails { BadModel } {
+    if view >= doc.buffer_views.len() { fail bad("a buffer view is missing") }
+    let v = doc.buffer_views[view]
+    if v.buffer != 0 || v.byte_offset > size || v.byte_length > size - v.byte_offset { fail bad("a buffer view is outside of the file") }
+    (v.byte_offset, v.byte_length)
+}
+
+/// Where item 0 is, how far apart items are, and how many there are. `item` is the size of one.
+priv fn items(doc: Doc, index: u64, item: u64, size: u64) -> (u64, u64, u64) fails { BadModel } {
+    if index >= doc.accessors.len() { fail bad("an accessor is missing") }
+    let a = doc.accessors[index]
+    let (start, length) = span(doc, a.buffer_view, size)?
+    let given = doc.buffer_views[a.buffer_view].byte_stride
+    let stride = if given == 0 { item } else { given }
+    if a.sparse is .Some(_) { fail bad("sparse accessors are not supported") }
+    if a.count == 0 || stride < item || stride > 252 || a.count > size || a.byte_offset > length || (a.count - 1) * stride + item > length - a.byte_offset { fail bad("an accessor is outside of its view") }
+    (start + a.byte_offset, stride, a.count)
+}
+
+/// Read floats or unsigned components. Only UVs and weights accept normalized integers.
+@derive(Copy, Eq) enum Components { Float, Fraction, Joint }
+fn floats(doc: Doc, bin: [u8], index: u64, width: u64, kind: Components = .Float) -> Vec<f32> fails { BadModel } {
+    if index >= doc.accessors.len() { fail bad("an accessor is missing") }
+    let a = doc.accessors[index]
+    let shape = match width { 1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", 16 => "MAT4", _ => fail bad("invalid component count") }
+    if a.shape != shape { fail bad("unexpected accessor shape") }
+    let bytes: u64 = match a.component_type { 5121 => 1, 5123 => 2, 5126 => 4, _ => fail bad("unsupported attribute format") }
+    if bytes == 4 {
+        if kind is .Joint || a.normalized { fail bad("expected unsigned joint indices or non-normalized floats") }
+    } else if kind is .Float || a.normalized != (kind is .Fraction) { fail bad("unexpected integer component type") }
+    let (start, stride, count) = items(doc, index, width * bytes, bin.len())?
+    let out: Vec<f32> = Vec.with_capacity(count * width)
+    for i in 0..count { for k in 0..width {
+        let at = start + i * stride + k * bytes
+        let v = if bytes == 4 { std.f32.from_bits(std.bytes.load_u32_le(bin, at)) } else {
+            let x = if bytes == 1 { bin[at].to_f32() } else { (bin[at].to_u32() | bin[at + 1].to_u32() << 8).to_f32() }
+            if !a.normalized { x } else if bytes == 1 { x / 255.0 } else { x / 65535.0 }
+        }
+        if !std.f32.is_finite(v) { fail bad("a component is not finite") }
+        out.push(v)
+    } }
+    out
+}
+
+priv fn indices(doc: Doc, bin: [u8], index: u64, corners: u64) -> Vec<u32> fails { BadModel } {
+    if index >= doc.accessors.len() { fail bad("an accessor is missing") }
+    if doc.accessors[index].shape != "SCALAR" || doc.accessors[index].normalized { fail bad("invalid index format") }
+    let item: u64 = match doc.accessors[index].component_type { 5121 => 1, 5123 => 2, 5125 => 4, _ => { fail bad("an unknown kind of index") } }
+    let (start, stride, count) = items(doc, index, item, bin.len())?
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let n: u32 = 0
+        for k in 0..item { n = n | bin[start + i * stride + k].to_u32() << (k * 8).to_u32() }
+        if n.to_u64() >= corners { fail bad("an index without a corner") }
+        out.push(n)
+    }
+    out
+}
+
+/// The image of a texture, if there is one and the file has it inside.
+priv fn picture_in(doc: Doc, bin: [u8], what: Option<Use>) -> Option<Vec<u8>> fails { BadModel } {
+    let .Some(use_) = what else { return .None }
+    if use_.tex_coord != 0 { fail bad("a texture needs a second set of UVs") }
+    if use_.index >= doc.textures.len() { fail bad("a texture is missing") }
+    let .Some(image) = doc.textures[use_.index].source else { fail bad("a texture source is missing") }
+    if image >= doc.images.len() { fail bad("an image is missing") }
+    let .Some(view) = doc.images[image].buffer_view else { fail bad("only embedded images are supported") }
+    let (start, length) = span(doc, view, bin.len())?
+    .Some(bin[start..start + length].to_vec())
+}
+
+/// The common indexed triangle representation. A primitive with no indices already lists its corners in order.
+fn geometry(doc: Doc, bin: [u8], primitive: Primitive) -> Model fails { BadModel } {
+    if primitive.mode != 4 { fail bad("only triangle lists are supported") }
+    let .Some(position) = primitive.attributes.position else { fail bad("a primitive needs positions") }
+    let p = floats(doc, bin, position, 3)?
+    let count = p.len() / 3
+    let order = if primitive.indices is .Some(i) { indices(doc, bin, i, count)? } else { [i.to_u32() for i in 0..count] }
+    if order.len() % 3 != 0 { fail bad("the indices don't make triangles") }
+    let m = Model {
+        positions: [triple(p, i * 3) for i in 0..count]
+        normals: Vec.filled(count, math.Vec3.ZERO), uvs: Vec.filled(count, [0.0f32, 0.0f32]), order: move order
+    }
+    if primitive.attributes.normal is .Some(i) {
+        let n = floats(doc, bin, i, 3)?
+        if n.len() != p.len() { fail bad("the number of normals is wrong") }
+        for k in 0..count { m.normals[k] = triple(n, k * 3) }
+    } else {
+        for i in 0..m.order.len() / 3 {
+            let (a, b, c) = (m.order[i * 3].to_u64(), m.order[i * 3 + 1].to_u64(), m.order[i * 3 + 2].to_u64())
+            let n = m.positions[b].sub(m.positions[a]).cross(m.positions[c].sub(m.positions[a]))
+            for k in [a, b, c] { m.normals[k] = m.normals[k].add(n) }
+        }
+        for k in 0..count { m.normals[k] = m.normals[k].try_normalize() ?? math.Vec3.Y }
+    }
+    if primitive.attributes.uv is .Some(i) {
+        let v = floats(doc, bin, i, 2, .Fraction)?
+        if v.len() != count * 2 { fail bad("the number of UVs is wrong") }
+        for k in 0..count { m.uvs[k] = [v[k * 2], v[k * 2 + 1]] }
+    }
+    m
+}
+
+fn Model.appearance(mut m: Model, doc: Doc, bin: [u8], material: Option<u64>) -> math.Vec4 fails { BadModel } {
+    // glTF uses unit factors both for an omitted material and an omitted PBR block.
+    m.roughness = 1.0
+    m.metallic = 1.0
+    let .Some(i) = material else { return math.Vec4.ONE }
+    if i >= doc.materials.len() { fail bad("a material is missing") }
+    let looks = doc.materials[i]
+    m.bumps = picture_in(doc, bin, looks.normal_texture)?
+    let .Some(p) = looks.pbr_metallic_roughness else { return math.Vec4.ONE }
+    let f = p.base_color_factor
+    if f.len() != 4 { fail bad("a base color needs four components") }
+    for x in [f[0], f[1], f[2], f[3], p.roughness_factor, p.metallic_factor] {
+        if !std.f32.is_finite(x) || x < 0.0 || x > 1.0 { fail bad("material factors must be between zero and one") }
+    }
+    m.color = picture_in(doc, bin, p.base_color_texture)?
+    m.rough = picture_in(doc, bin, p.metallic_roughness_texture)?
+    m.roughness = p.roughness_factor
+    m.metallic = p.metallic_factor
+    math.Vec4.new(f[0], f[1], f[2], f[3])
+}
+
+/// For a game that needs one solid model, for example a collider. Use Assets.add_glb for the entire animated scene.
+pub fn read_glb(file: [u8]) -> Model fails { BadModel } {
+    let (doc, start, end) = unpack_glb(file)?
+    let bin = file[start..end]
+    let rig = doc.rig()?
+    let active = doc.active(rig, .None)?
+    let pose = rig.pose(Playback {})?
+    let found: Option<u64> = .None
+    let world = math.Transform.IDENTITY
+    for i in rig.order {
+        if active[i] && doc.nodes[i].mesh is .Some(index) { found = .Some(index); world = pose[i]; break }
+    }
+    let .Some(mesh) = found else { fail bad("there is no mesh in the scene") }
+    if mesh >= doc.meshes.len() || doc.meshes[mesh].primitives.len() == 0 { fail bad("there is no mesh") }
+    let first = doc.meshes[mesh].primitives[0]
+    let m = geometry(doc, bin, first)?
+    let _ = m.appearance(doc, bin, first.material)?
+    m.place(world)?
+    m
+}
+
+priv fn Model.place(mut m: Model, world: math.Transform) fails { BadModel } {
+    let .Some(inverse) = world.matrix3().try_inverse() else { fail bad("a model has zero scale") }
+    let normals = inverse.transpose()
+    for i in 0..m.positions.len() {
+        m.positions[i] = world.transform_point3(m.positions[i])
+        m.normals[i] = normals.mul_vec3(m.normals[i]).normalize_or_zero()
+    }
+    if world.matrix3().determinant() < 0.0 {
+        for i in 0..m.order.len() / 3 {
+            let a = m.order[i * 3]
+            m.order[i * 3] = m.order[i * 3 + 1]
+            m.order[i * 3 + 1] = a
+        }
+    }
+}
+
+/// Scales it and stands it on the floor.
+pub fn Model.grounded(move m: Model, scale: f32) -> Model {
+    let floor = std.f32.MAX
+    for p in m.positions { floor = std.num.min(floor, p.y) }
+    for i in 0..m.positions.len() { m.positions[i] = m.positions[i].sub(math.Vec3.new(0.0, floor, 0.0)).scale(scale) }
+    m
+}
+
+/// Its material. What the file doesn't have is white, straight and rather rough.
+pub fn Model.material(m: Model) -> Material fails { BadModel } {
+    let color = if m.color is .Some(b) { opened(b)? } else { Picture.solid(255, 255, 255) }
+    let bumps = if m.bumps is .Some(b) { opened(b)? } else { Picture.solid(128, 128, 255) }
+    let rough = if m.rough is .Some(b) { opened(b)? } else { Picture.solid(255, 255, 255) }
+    // As large as the larger of both.
+    let (width, height) = (std.num.max(bumps.width, rough.width), std.num.max(bumps.height, rough.height))
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height { for x in 0..width {
+        let (b, r) = ((y * bumps.height / height * bumps.width + x * bumps.width / width) * 4, (y * rough.height / height * rough.width + x * rough.width / width) * 4)
+        for c in [bumps.pixels[b], bumps.pixels[b + 1], (rough.pixels[r + 1].to_f32() * m.roughness).to_u8(), (rough.pixels[r + 2].to_f32() * m.metallic).to_u8()] { pixels.push(c) }
+    } }
+    Material { color: move color, surface: Picture { width, height, pixels } }
+}
+priv fn opened(bytes: [u8]) -> Picture fails { BadModel } {
+    let p = try { image.decode(bytes, image.Caps.default())? } catch { _ => fail bad("a picture can't be read") }
+    Picture { width: p.w.to_u64(), height: p.h.to_u64(), pixels: p.pixels }
+}
+
+/// At each corner, which way u goes along the surface, and on which side of that the picture's top is: 1 is to the left, seen from outside.
+fn Model.directions(m: Model) -> Vec<(math.Vec3, f32)> {
+    let (along, down) = (Vec.filled(m.positions.len(), math.Vec3.ZERO), Vec.filled(m.positions.len(), math.Vec3.ZERO))
+    for t in 0..m.order.len() / 3 {
+        let (a, b, c) = (m.order[t * 3].to_u64(), m.order[t * 3 + 1].to_u64(), m.order[t * 3 + 2].to_u64())
+        let (e, f) = (m.positions[b].sub(m.positions[a]), m.positions[c].sub(m.positions[a]))
+        let (u, v) = ([m.uvs[b][0] - m.uvs[a][0], m.uvs[c][0] - m.uvs[a][0]], [m.uvs[b][1] - m.uvs[a][1], m.uvs[c][1] - m.uvs[a][1]])
+        let whole = u[0] * v[1] - v[0] * u[1]
+        if whole.abs() < 1.0e-12 { continue }
+        for i in [a, b, c] {
+            along[i] = along[i].add(e.scale(v[1] / whole).sub(f.scale(v[0] / whole)))
+            down[i] = down[i].add(f.scale(u[0] / whole).sub(e.scale(u[1] / whole)))
+        }
+    }
+    let out: Vec<(math.Vec3, f32)> = []
+    for i in 0..m.positions.len() {
+        let n = m.normals[i]
+        let flat = along[i].sub(n.scale(n.dot(along[i])))
+        // Any way along the surface will do where there is no picture.
+        let way = if flat.length() > 1.0e-9 { flat.normalize_or_zero() } else { (if n.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }).cross(n).normalize_or_zero() }
+        out.push((way, if n.cross(way).dot(down[i]) > 0.0 { -1.0 } else { 1.0 }))
+    }
+    out
+}
+
+/// The corners as shaders read them.
+fn Model.corners(m: Model) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(m.positions.len() * CORNER_SIZE)
+    let ways = m.directions()
+    for i in 0..m.positions.len() {
+        for v in [m.positions[i], m.normals[i]] { push_f32(mut out, v.x); push_f32(mut out, v.y); push_f32(mut out, v.z) }
+        push_f32(mut out, m.uvs[i][0]); push_f32(mut out, m.uvs[i][1])
+        push_vec4(mut out, ways[i].0, ways[i].1)
+    }
+    out
+}
+
+/// A box with flat sides, `half` as large in each direction.
+pub fn Model.cuboid(half: math.Vec3) -> Model {
+    let m = Model { positions: [], normals: [], uvs: [], order: [] }
+    for face in 0..6u64 {
+        let axis = face / 2
+        let side: f32 = if face % 2 == 0 { 1.0 } else { -1.0 }
+        let base = m.positions.len().to_u32()
+        for corner in 0..4u64 {
+            let s: f32 = if corner == 1 || corner == 2 { 1.0 } else { -1.0 }
+            let t: f32 = if corner >= 2 { side } else { -side }
+            let (at, out) = if axis == 0 { (math.Vec3.new(side, s, t), math.Vec3.new(side, 0.0, 0.0)) } else if axis == 1 { (math.Vec3.new(t, side, s), math.Vec3.new(0.0, side, 0.0)) } else { (math.Vec3.new(s, t, side), math.Vec3.new(0.0, 0.0, side)) }
+            m.positions.push(at.mul(half))
+            m.normals.push(out)
+            m.uvs.push([s * 0.5 + 0.5, t * 0.5 + 0.5])
+        }
+        for k in [0u32, 1, 2, 0, 2, 3] { m.order.push(base + k) }
+    }
+    m
+}
+
+test "every side of a cuboid faces outward" {
+    let m = Model.cuboid(math.Vec3.new(1.0, 2.0, 3.0))
+    assert m.order.len() == 36
+    for t in 0..12u64 {
+        let (a, b, c) = (m.positions[m.order[t * 3].to_u64()], m.positions[m.order[t * 3 + 1].to_u64()], m.positions[m.order[t * 3 + 2].to_u64()])
+        assert b.sub(a).cross(c.sub(a)).dot(m.normals[m.order[t * 3].to_u64()]) > 0.0
+    }
+}
+
+test "damaged files are refused" {
+    let empty: Vec<u8> = []
+    let endless: Vec<u8> = [0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0, 20, 0, 0, 0, 255, 255, 255, 255, 0x4A, 0x53, 0x4F, 0x4E]
+    for file in [empty, Vec.filled(64, 0u8), endless] {
+        assert (try read_glb(file)).is_err()
+    }
+}
+
+test "a model stands as its node says" {
+    let m = Model { positions: [math.Vec3.new(1.0, 2.0, 3.0)], normals: [math.Vec3.new(0.0, 0.0, -1.0)], uvs: [[0.0, 0.0]], order: [] }
+    // Half a turn around y, as in the avocado.
+    let node = Node { rotation: [0.0, 1.0, 0.0, 0.0], scale: [2.0, 2.0, 2.0], translation: [0.0, 1.0, 0.0] }
+    m.place(node.local()?.transform())?
+    assert m.positions[0].sub(math.Vec3.new(-2.0, 5.0, -6.0)).length() < 0.0001 && m.normals[0].z > 0.999
+}
+
+test "u goes the way it should, and the top is where v is smaller" {
+    // A square in the plane of x and y, seen from z, with u to the right and v down.
+    let m = Model { positions: [math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.new(0.0, 1.0, 0.0)], normals: Vec.filled(3, math.Vec3.new(0.0, 0.0, 1.0)), uvs: [[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]], order: [0, 1, 2] }
+    for (way, side) in m.directions() { assert way.sub(math.Vec3.X).length() < 0.001 && side == 1.0 }
+}

@@ -1,0 +1,176 @@
+/// A scene owns the skeleton and clips. Meshes, textures and their GPU storage are shared by all its actors.
+namespace engine
+
+@derive(Copy) struct Surface { texture: TextureId, tint: math.Vec4, blend: bool, two_sided: bool }
+@derive(Copy) struct Attachment { node: u64, skin: Option<u64> }
+struct Part { mesh: MeshId, surface: Surface, nodes: Vec<Attachment>, bounds: Bounds, deform: Option<Deform> }
+
+pub struct Scene {
+    priv rig: Rig
+    priv skins: Vec<Skin>
+    priv parts: Vec<Part>
+    priv names: Vec<str>
+}
+
+pub fn Scene.clip_count(s: Scene) -> u64 { s.rig.clips.len() }
+pub fn Scene.clip_name(s: Scene, index: u64) -> str requires index < s.clip_count() { s.rig.clips[index].name.clone() }
+pub fn Scene.duration(s: Scene, index: u64) -> f32 requires index < s.clip_count() { s.rig.clips[index].duration }
+pub fn Scene.primitive_count(s: Scene) -> u64 { s.parts.len() }
+/// Maximum instance slots for one actor before culling. Shared meshes can have many nodes.
+pub fn Scene.instance_count(s: Scene) -> u64 {
+    let count = 0u64
+    for part in s.parts { count += part.nodes.len() }
+    count
+}
+pub fn Scene.node_count(s: Scene) -> u64 { s.names.len() }
+pub fn Scene.node_name(s: Scene, index: u64) -> str requires index < s.node_count() { s.names[index].clone() }
+/// World transforms in the file's node order. Useful for attaching a prop or a light to a joint.
+pub fn Scene.pose(s: Scene, p: Playback) -> Vec<math.Transform> fails { BadModel } { s.rig.pose(p)? }
+
+/// Collect uploads separately, so a bad file leaves the caller's assets unchanged.
+priv struct Upload {
+    first_mesh: u64, first_texture: u64
+    surfaces: Vec<Option<Surface>>, materials: Vec<Material> = [], meshes: Vec<Mesh> = []
+}
+
+priv fn Upload.surface(mut u: Upload, doc: Doc, bin: [u8], index: Option<u64>) -> Surface fails { BadModel } {
+    if index is .Some(i) && i >= doc.materials.len() { fail bad("a material is missing") }
+    let key = index ?? doc.materials.len()
+    if u.surfaces[key] is .Some(s) { return s }
+    let m = Model { positions: [], normals: [], uvs: [], order: [] }
+    let tint = m.appearance(doc, bin, index)?
+    let (blend, two_sided) = (false, false)
+    if index is .Some(i) {
+        let mode = doc.materials[i].alpha_mode
+        if mode != "OPAQUE" && mode != "BLEND" { fail bad("expected OPAQUE or BLEND material") }
+        blend = mode == "BLEND"
+        two_sided = doc.materials[i].double_sided
+    }
+    let texture = TextureId { at: u.first_texture + u.materials.len() }
+    u.materials.push(m.material()?)
+    let s = Surface { texture, tint, blend, two_sided }
+    u.surfaces[key] = .Some(s)
+    s
+}
+
+/// Keep both windings, with the correct normal on the back of a sheet.
+priv fn back_faces(mut m: Model, mut deformation: Option<Deform>) {
+    let count = m.positions.len()
+    for i in 0..count {
+        let (p, n, uv) = (m.positions[i], m.normals[i].neg(), m.uvs[i])
+        m.positions.push(p); m.normals.push(n); m.uvs.push(uv)
+    }
+    let triangles = m.order.len() / 3
+    for i in 0..triangles {
+        for k in [0u64, 2, 1] { let j = m.order[i * 3 + k] + count.to_u32(); m.order.push(j) }
+    }
+    if deformation is .Some(d) {
+        let copy = d.clone()
+        for v in d.vertices {
+            let back = v
+            back.n = back.n.neg()
+            back.hand = -back.hand
+            copy.vertices.push(back)
+        }
+        deformation = .Some(move copy)
+    }
+}
+
+/// Load the default scene or the selected scene from a self-contained binary glTF file.
+/// Every reachable mesh primitive is uploaded once, regardless of how many nodes reference it.
+pub fn Assets.add_glb(mut a: Assets, file: [u8], which: Option<u64> = .None) -> Scene fails { BadModel } {
+    let (doc, start, end) = unpack_glb(file)?
+    let bin = file[start..end]
+    let rig = doc.rig()?
+    let active = doc.active(rig, which)?
+    rig.clips = doc.clips(bin)?
+    let skins: Vec<Skin> = []
+    let mapped: Vec<Option<u64>> = Vec.filled(doc.skins.len(), .None)
+    let groups: Vec<Vec<Attachment>> = Vec.filled(doc.meshes.len(), [])
+    for i in rig.order {
+        if !active[i] { continue }
+        let node = doc.nodes[i]
+        let skin: Option<u64> = .None
+        if node.skin is .Some(n) {
+            if node.mesh is .None || n >= mapped.len() { fail bad("a skinned node needs a mesh and a skin") }
+            if mapped[n] is .None {
+                mapped[n] = .Some(skins.len())
+                skins.push(doc.skin(bin, n, active)?)
+            }
+            skin = mapped[n]
+        }
+        if node.mesh is .Some(index) {
+            if index >= groups.len() || doc.meshes[index].primitives.len() == 0 { fail bad("a mesh is missing or empty") }
+            groups[index].push(Attachment { node: i, skin })
+        }
+    }
+    let u = Upload { first_mesh: a.meshes.len(), first_texture: a.textures.len(), surfaces: Vec.filled(doc.materials.len() + 1, .None) }
+    let parts: Vec<Part> = []
+    for i in 0..groups.len() {
+        if groups[i].len() == 0 { continue }
+        // A mesh can be reused by multiple skins. All of them must contain every joint the vertices refer to.
+        let count: u64 = 0
+        for ref_ in groups[i] {
+            if ref_.skin is .Some(n) { count = if count == 0 { skins[n].joints.len() } else { std.num.min(count, skins[n].joints.len()) } }
+        }
+        for primitive in doc.meshes[i].primitives {
+            let m = geometry(doc, bin, primitive)?
+            let deform: Option<Deform> = if count == 0 { .None } else { .Some(bind_mesh(doc, bin, m, primitive.attributes, count)?) }
+            let surface = u.surface(doc, bin, primitive.material)?
+            if surface.two_sided { back_faces(mut m, mut deform) }
+            let mesh = MeshId { at: u.first_mesh + u.meshes.len() }
+            parts.push(Part { mesh, surface, nodes: groups[i].clone(), bounds: m.bounds(), deform: move deform })
+            u.meshes.push(Mesh { corners: m.corners(), order: m.order.clone() })
+        }
+    }
+    if parts.len() == 0 { fail bad("the selected scene has no visible meshes") }
+    for m in move u.meshes { a.meshes.push(move m) }
+    for t in move u.materials { a.textures.push(move t) }
+    Scene { rig: move rig, skins: move skins, parts: move parts, names: [n.name.clone() for n in doc.nodes] }
+}
+
+/// Counts individual primitives, not triangles.
+@derive(Copy) pub struct Visible { pub total: u64 = 0, pub camera: u64 = 0, pub shadow: u64 = 0, pub skipped: u64 = 0 }
+
+/// Append one actor. Pose streams are independent, so the same mesh can play different clips in one picture.
+pub fn Scene.draw(s: Scene, mut shown: Shown, place: math.Transform, playback: Playback = Playback {}, tint: math.Vec3 = math.Vec3.ONE, cull: bool = true, material: Option<TextureId> = .None) -> Visible fails { BadModel } {
+    let pose = s.pose(playback)?
+    let palettes = [skin.palette(pose) for skin in s.skins]
+    let counts = Visible {}
+    for part in s.parts {
+        let look = part.surface
+        let texture = material ?? look.texture
+        for item in part.nodes {
+            counts.total += 1
+            let (m, bounds) = if item.skin is .Some(k) && part.deform is .Some(d) {
+                (place, d.bounds(palettes[k]))
+            } else { (place.mul(pose[item.node]), part.bounds) }
+            let matrix = m.to_mat4()
+            let camera = !cull || bounds.visible(shown.frame.view_proj.mul(matrix))
+            let shadow = !look.blend && (!cull || bounds.visible(shown.frame.light_proj.mul(matrix)))
+            if !camera && !shadow { counts.skipped += 1; continue }
+            if camera { counts.camera += 1 }
+            if shadow { counts.shadow += 1 }
+            let posed: Option<u64> = .None
+            if item.skin is .Some(k) && part.deform is .Some(d) {
+                posed = .Some(shown.posed.len())
+                d.write(palettes[k], mut shown.posed)
+            }
+            let first = shown.instances.len() / INSTANCE_SIZE
+            push_mat4(mut shown.instances, matrix)
+            push_vec4(mut shown.instances, look.tint.truncate().mul(tint), if look.blend { look.tint.w } else { 1.0 })
+            let depth = m.transform_point3(bounds.center()).sub(shown.frame.eye).dot(shown.frame.ahead)
+            // Adjacent rigid instances sharing a primitive and visibility need just one draw.
+            if posed is .None && !look.blend && shown.draws.len() > 0 {
+                let last = shown.draws.len() - 1
+                let prev = shown.draws[last]
+                if prev.mesh.at == part.mesh.at && prev.texture.at == texture.at && prev.camera == camera && prev.shadow == shadow && prev.posed is .None && prev.first + prev.count == first {
+                    shown.draws[last].count += 1
+                    continue
+                }
+            }
+            shown.draws.push(Draw { mesh: part.mesh, texture, first, count: 1, posed, camera, shadow, blend: look.blend, depth })
+        }
+    }
+    counts
+}

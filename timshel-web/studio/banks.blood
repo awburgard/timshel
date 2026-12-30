@@ -1,0 +1,147 @@
+namespace studio
+
+fn Sheet.cut(mut out: Sheet, x: f64, y: f64, dx: f64, dy: f64, w: f64, color: str) {
+    let scale = w/std.num.max(0.001,length(dx,dy))
+    let u = -dy*scale
+    let v = dx*scale
+    out.poly([(x,y),(x+dx*0.21+u*0.53,y+dy*0.21+v*0.53),(x+dx*0.73+u*0.22,y+dy*0.73+v*0.22),
+        (x+dx,y+dy),(x+dx*0.32-u*0.48,y+dy*0.32-v*0.48)],color)
+}
+
+fn ridge(mut g: Grain, p: Vec<(f64,f64)>, amount: f64) -> Vec<(f64,f64)> {
+    let points = Vec.new<(f64,f64)>()
+    for j in 1..p.len() {
+        let (x,y) = p[j-1]
+        let (a,b) = p[j]
+        let n = std.num.max(1u64,(length(a-x,b-y)/4.0).to_u64())
+        for i in 0..n {
+            points.push((x+i.to_f64()*(a-x)/n.to_f64()+g.r(-amount,amount),y+i.to_f64()*(b-y)/n.to_f64()+g.r(-amount,amount)))
+        }
+    }
+    points.push(p[p.len()-1])
+    points
+}
+
+fn hatch(mut out: Sheet, mut g: Grain, p: Vec<(f64,f64)>, spacing: f64, slant: f64, weight: f64, color: str) {
+    if p.len() < 3 { return }
+    let (l,t,r,b) = bounds(p)
+    let x = l-slant.abs()*(b-t)
+    while x < r+slant.abs()*(b-t) {
+        let dx = (b-t+2.0)*slant
+        let w = weight*g.r(0.35,1.4)
+        let line: Vec<(f64,f64)> = [(x,t-1.0),(x+w,t-1.0),(x+dx*0.73+w*0.54,t-1.0+(b-t+2.0)*0.73),(x+dx,b+1.0)]
+        out.poly(clip(line,p,0.0),color)
+        x += g.r(0.69,1.32)*spacing
+    }
+}
+
+fn pine(mut out: Sheet, mut g: Grain, x: f64, y: f64, h: f64) {
+    let lean = g.r(-0.045,0.045)*h
+    out.poly([(x-h*0.016,y),(x+lean,y-h),(x+h*0.017,y)],INK)
+    for i in 0..13 {
+        let t = 0.14+i.to_f64()*0.063
+        let a = y-h*(1.0-t)
+        for s in SIDES {
+            let b = x+(1.0-t)*lean
+            let dx = s*h*(t+0.09)*g.r(0.085,0.184)
+            out.poly([(b-s*1.2,a-h*0.118),(b+dx,a),(b+dx*0.54,a-h*0.012),
+                (b+dx*1.12,a+h*0.044),(b+dx*0.32,a+h*0.012),(b-s,a+h*0.026)],INK)
+        }
+    }
+}
+
+fn gorge(mut out: Sheet, mut g: Grain) {
+    out.layer("gorge",0.0,0.0,"up",0.0)
+    let trees: Vec<(f64,f64)> = [(402.0,142.0),(454.0,198.0),(475.0,164.0),(581.0,207.0),(684.0,233.0),(774.0,248.0)]
+    let lip: Vec<(f64,f64)> = [(825.0,152.0),(710.0,202.0),(620.0,187.0),(528.0,227.0),(496.0,204.0),(408.0,224.0),(343.0,216.0),(298.0,231.0),
+         (273.0,261.0),(289.0,305.0),(253.0,353.0),(270.0,385.0),(217.0,412.0),(247.0,421.0),
+         (191.0,450.0),(255.0,458.0),(300.0,483.0),(416.0,462.0),(535.0,495.0),(666.0,459.0),(820.0,480.0)]
+    for s in SIDES {
+        for _ in 0..54 {
+            let x = g.r(357.0,805.0)
+            let y = g.r(211.0,265.0)
+            let h = g.r(34.0,123.0)+0.13*(x-360.0)
+            pine(mut out,mut g,800.0+s*x,y,h)
+        }
+        for (x,h) in trees {
+            let a = x+g.r(-14.0,14.0)
+            let size = h*g.r(0.81,1.09)
+            pine(mut out,mut g,800.0+s*a,241.0,size)
+        }
+        let bank = [(800.0+s*x,y+g.r(-12.0,12.0)) for (x,y) in lip]
+        out.poly(ridge(mut g,bank,2.8),INK)
+        for _ in 0..140 {
+            out.cut(800.0+s*g.r(345.0,850.0),g.r(231.0,438.0),-s*g.r(22.0,103.0),g.r(8.0,31.0),g.r(0.7,3.4),PAPER)
+        }
+        for _ in 0..37 {
+            let a = 800.0+s*g.r(290.0,840.0)
+            let y = g.r(251.0,451.0)
+            let w = g.r(32.0,146.0)
+            let h = g.r(9.0,46.0)
+            let facet: Vec<(f64,f64)> = [(a,y),(a+s*w*0.46,y-h*0.6),(a+s*w,y-h*0.9),(a+s*w*0.74,y+2.0),(a+s*w*0.29,y+h*0.53)]
+            let pitch = g.r(3.2,6.1)
+            let slant = s*g.r(-1.75,-0.68)
+            let weight = g.r(0.9,3.2)
+            hatch(mut out,mut g,facet,pitch,slant,weight,PAPER)
+            out.cut(a,y,s*w*0.6,-h*0.79,g.r(1.4,4.3),PAPER)
+        }
+        for j in 0..280 {
+            let x = g.r(214.0,848.0)
+            let y = 445.0+23.0*(x*0.018+s).sin()+g.r(-10.0,34.0)
+            out.cut(800.0+s*x,y,s*g.r(14.0,159.0),g.r(-6.0,7.0),g.r(0.6,3.2),if j%3 == 0 { PAPER } else { INK })
+        }
+        for _ in 0..240 {
+            out.cut(800.0+s*g.r(245.0,841.0),g.r(450.0,521.0),s*g.r(34.0,172.0),g.r(-8.0,5.0),g.r(1.0,5.2),PAPER)
+        }
+        for _ in 0..190 {
+            let x = g.r(248.0,812.0)
+            let y = 468.0+14.0*(x*0.016+s).sin()+g.r(-10.0,34.0)
+            out.cut(800.0+s*x,y,s*g.r(11.0,114.0),g.r(-4.0,4.0),g.r(0.6,2.1),INK)
+        }
+    }
+}
+
+fn shores(mut out: Sheet, mut g: Grain) {
+    out.layer("shores",0.0,0.0,"up",0.0)
+    let face: Vec<(f64,f64)> = [(382.0,201.0),(347.0,225.0),(321.0,233.0),(330.0,247.0),(284.0,256.0),(302.0,277.0),
+          (273.0,307.0),(288.0,318.0),(266.0,340.0),(284.0,354.0),(245.0,381.0),(256.0,397.0),
+          (230.0,416.0),(192.0,425.0),(260.0,454.0),(363.0,451.0),(475.0,319.0)]
+    let grass: Vec<(f64,f64)> = [(318.0,234.0),(291.0,268.0),(260.0,335.0),(234.0,392.0),(189.0,435.0)]
+    for s in SIDES {
+        for _ in 0..110 {
+            out.cut(800.0+s*g.r(326.0,487.0),g.r(204.0,257.0),s*g.r(-23.0,21.0),-g.r(13.0,57.0),g.r(1.6,5.1),INK)
+        }
+        for _ in 0..39 {
+            let x = 800.0+s*g.r(304.0,522.0)
+            let y = g.r(220.0,254.0)
+            out.poly([(x,y),(x+s*21.0,y-22.0),(x+s*75.0,y-17.0),(x+s*98.0,y+24.0),(x+s*52.0,y+31.0)],INK)
+            out.cut(x,y,s*44.0,-20.0,g.r(1.0,3.0),PAPER)
+        }
+        let bank = [(800.0+s*(x+g.r(-9.0,8.0)),y+g.r(-8.0,8.0)) for (x,y) in face]
+        out.poly(ridge(mut g,bank,2.0),INK)
+        for _ in 0..95 {
+            let y = g.r(258.0,421.0)
+            let x = 800.0+s*(308.0-(y-258.0)*0.31+g.r(3.0,97.0))
+            out.cut(x,y,s*g.r(18.0,95.0),-g.r(3.0,38.0),g.r(0.6,2.7),PAPER)
+        }
+        for (x,y) in grass {
+            for _ in 0..29 { out.cut(800.0+s*(x+g.r(-7.0,28.0)),y+g.r(-3.0,11.0),s*g.r(-17.0,8.0),-g.r(7.0,33.0),g.r(1.0,2.8),INK) }
+        }
+        for _ in 0..24 {
+            let d = g.r(174.0,338.0)
+            let x = 800.0+s*d
+            let y = 434.0+(d-174.0)*0.19+g.r(-9.0,15.0)
+            let w = g.r(15.0,64.0)
+            out.poly([(x,y),(x+s*w*0.24,y-w*0.32),(x+s*w*0.72,y-w*0.44),(x+s*w,y),(x+s*w*0.34,y+4.0)],INK)
+            out.cut(x,y-1.0,s*w*0.66,-w*0.4,g.r(1.5,4.0),PAPER)
+            for _ in 0..4 { out.cut(x+s*g.r(-31.0,20.0),y+g.r(3.0,19.0),s*g.r(14.0,87.0),g.r(-1.0,1.0),g.r(0.8,2.4),INK) }
+        }
+    }
+    out.layer("reflection",13.83,1.06,"down",0.0)
+    for _ in 0..126 {
+        let x = g.r(-209.0,209.0)
+        let y = 428.0+g.r(0.0,46.0)*(1.0-x.abs()/260.0)
+        if x.abs() < 118.0 && g.r(0.0,1.0) < 0.78 { continue }
+        out.cut(800.0+x,y,g.r(6.0,39.0),g.r(-1.0,2.0),g.r(0.65,2.6),INK)
+    }
+}

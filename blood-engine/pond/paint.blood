@@ -1,0 +1,72 @@
+/// The fish's skin is an atlas. Upper rows wrap around the body. The band below paints fin rays.
+/// The last strip holds the eyes, lips and barbels. All coordinates here are in sRGB.
+namespace pond
+
+const TAU: f32 = 6.2831853
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn sin(x: f32) -> f32 { std.f32.sin(x) }
+fn cos(x: f32) -> f32 { std.f32.cos(x) }
+fn unit(x: f32) -> f32 { std.num.clamp(x, 0.0, 1.0) }
+fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+fn smooth(x: f32) -> f32 { let t = unit(x); t * t * (3.0 - 2.0 * t) }
+fn square(x: f32) -> f32 { x * x }
+fn pixel(mut bytes: Vec<u8>, c: math.Vec3, alpha: f32 = 1.0) {
+    for x in [c.x, c.y, c.z, alpha] { bytes.push((unit(x) * 255.0 + 0.5).to_u8()) }
+}
+@overflow(wrap) pub fn grain(x: u64, y: u64, seed: u64 = 0) -> f32 {
+    let a = (x * 374761393 + y * 668265263 + seed * 2147483647) & 0xFFFF_FFFF
+    let b = ((a ^ a >> 13) * 1274126177) & 0xFFFF_FFFF
+    ((b ^ b >> 16) & 0xFFFF).to_f32() / 65535.0
+}
+
+priv fn spot(u: f32, v_: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    smooth((1.0 - square((u - x) / w) - square((v_ - y) / h)) * 11.0)
+}
+
+priv fn markings(u: f32, t: f32, style: u64) -> math.Vec3 {
+    let ivory = v(1.0, 0.972, 0.895)
+    let ink = v(0.064, 0.092, 0.13)
+    let red = v(1.0, 0.185, 0.052)
+    let (x, y) = (u + 0.016 * sin(33.0 * t + u * 17.0) + 0.008 * sin(79.0 * t - u * 41.0) + 0.003 * cos(151.0 * t + u * 90.0),
+        t + 0.022 * sin(u * 27.0 - 4.0 * t) + 0.013 * sin(u * 70.0 + t * 38.0) + 0.005 * cos(u * 163.0 - t * 56.0))
+    let top = unit(0.5 - 0.5 * cos(t * TAU))
+    let mask = unit(spot(x, y, 0.13, 0.51, 0.10, 0.16) + spot(x, y, 0.32, 0.36, 0.113, 0.20)
+        + spot(x, y, 0.39, 0.55, 0.124, 0.25) + spot(x, y, 0.60, 0.485, 0.071, 0.21)
+        + spot(x, y, 0.735, 0.60, 0.114, 0.22) + spot(x, y, 0.87, 0.36, 0.066, 0.136))
+    let dark = unit(spot(x, y, 0.385, 0.42, 0.058, 0.10) + spot(x, y, 0.54, 0.68, 0.043, 0.135)
+        + spot(x, y, 0.68, 0.32, 0.052, 0.104) + spot(x, y, 0.835, 0.55, 0.046, 0.097))
+    let paint = if style == 1 {
+        ivory.lerp(v(1.0, 0.595, 0.055), unit(top * 1.3 + 0.1)).lerp(v(1.0, 0.355, 0.025), dark * 0.45)
+    } else if style == 2 {
+        ink.lerp(ivory, unit(dark + (1.0 - mask) * (1.0 - top * 0.87))).lerp(red, spot(x, y, 0.142, 0.50, 0.087, 0.13))
+    } else { ivory.lerp(red.lerp(v(1.0, 0.43, 0.08), 1.0 - top), mask).lerp(ink, dark) }
+
+    // Offset neighboring rows to interlock the small crescents of the scales.
+    let r = t * 30.0
+    let s = u * 34.0 + std.f32.floor(r) * 0.5 + 0.35 * sin(t * TAU)
+    let edge = fract(s + 1.2 * square(fract(r) - 0.5))
+    let scale = 0.956 + 0.09 * edge - 0.15 * smooth((edge - 0.84) / 0.15)
+    let scales = 1.0 + (scale - 1.0) * smooth((u - 0.19) * 20.0)
+    let gill = (u - 0.203 - 0.014 * cos((t - 0.26) * TAU * 2.0)).abs()
+    let arc = unit(1.0 - gill * 175.0) * smooth((0.42 - top) * 7.0)
+    paint.scale(scales * (1.0 - arc * 0.4) * (0.89 + 0.11 * top))
+}
+
+fn fish_paint(style: u64) -> engine.Picture {
+    let (width, height) = (1024u64, 768u64)
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    let colors = [v(0.035, 0.038, 0.047), v(0.95, 0.62, 0.14), v(1.0, 1.0, 1.0), v(0.90, 0.49, 0.32), v(0.41, 0.136, 0.084), v(1.0, 0.86, 0.62)]
+    for j in 0..height { for i in 0..width {
+        let (u, t) = ((i.to_f32() + 0.5) / width.to_f32(), (j.to_f32() + 0.5) / height.to_f32())
+        let c = if t < 0.685 {
+            markings(unit((u - 0.02) / 0.96), unit((t - 0.02) / 0.645), style)
+        } else if t < 0.91 {
+            let across = (t - 0.70) / 0.19
+            let rays = std.f32.pow((cos((across * 20.0 + sin(u * 3.0) * 0.12) * TAU) + 1.0) * 0.5, 5.0)
+            let warm = if style == 2 { v(0.10, 0.16, 0.22) } else if style == 1 { v(1.0, 0.66, 0.11) } else { v(1.0, 0.39, 0.105) }
+            warm.lerp(v(1.0, 0.945, 0.81), smooth((u - 0.14) * 1.38)).scale(0.875 + 0.125 * rays)
+        } else { colors[i * 6 / width] }
+        pixel(mut pixels, c.scale(0.982 + 0.036 * grain(i, j)))
+    } }
+    engine.Picture { width, height, pixels }
+}

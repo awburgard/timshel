@@ -1,0 +1,5 @@
+Package {
+    name: "site"
+    deps: [Dep { name: "flight" }, Dep { name: "delivery" }]
+    entry: "site.main"
+}

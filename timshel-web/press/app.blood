@@ -1,0 +1,162 @@
+namespace press
+
+struct Page {
+    bridge: Crossing, river: Water, study: Throw, print: Print, crystal: Crystal, koi: Koi
+    arcade: Arcade = Arcade {}
+    retried: bool = false
+    visible: bool = false, paused: bool = false
+    previous: f64 = 0.0, seconds: f64 = 0.0
+}
+
+fn control(button: i32, label: str, path: str) needs { Web } {
+    set(button,"?hidden","0")
+    set(button,"title",label)
+    set(button,"aria-label",label)
+    set(find(button,"path"),"d",path)
+}
+
+@export("web_start")
+pub fn start(now: f64) -> u64 needs { Web } {
+    let span = crossing()
+    let _ = bridge(mut span,now)
+    let river = water(span)
+    reveal(river,span)
+    bind(1,"scroll",1)
+    bind(1,"resize",3)
+    for node in [span.track,span.land,el(".painting"),el(".study svg")] { bind(node,"resize-box",3) }
+    bind(river.canvas,"visible:0",4)
+    bind(0,"visibilitychange",5)
+    bind(2,"change",6)
+    bind(el("#water-toggle"),"click",7)
+    set(el("#water-toggle"),"?hidden","0")
+    set(el(".invitation"),".textContent",if reduced() { "See the bridge" } else { "Scroll to build" })
+    bind(el("#reprint"),"click",20)
+    let index: i32 = 0
+    while at(0,".reel",index) != 0 {
+        bind(at(0,".reel",index),"link",80)
+        index += 1
+    }
+    bind(el("#screen"),"error",81)
+    games()
+    let printing = Print { glyphs: [],layers: [],horizon: 0,sun: 0 }
+    if el("html.inking") != 0 { replay(mut printing) } else { finish(mut printing) }
+    instruments()
+    if printing.active { stamp(el("header svg")) }
+    let page = Page { bridge: move span, river: move river, study: study(), print: move printing, crystal: Crystal {}, koi: watch_koi() }
+    std.hot.box_new(move page)
+}
+
+@export("web_event")
+pub fn event(raw: u64, code: i32, id: i32, value: f64, dy: f64, now: f64) needs { Web } {
+    let page = std.hot.box_take<Page>(raw)
+    dispatch(mut page,code,id,value,dy,now)
+    std.hot.box_put(raw,move page)
+}
+
+fn dispatch(mut p: Page, code: i32, id: i32, value: f64, dy: f64, now: f64) needs { Web } {
+    if code>=90 || code==5 {
+        if code==92 && p.arcade.watch { p.retried = false }
+        arcade(mut p.arcade,code,value,dy,now)
+        if code==92 { swim(mut p.koi,5,0.0,now) }
+        if code>=90 { return }
+    }
+    if code == 80 { p.retried = false; show_film(get(id,"data-index").to_i32()); return }
+    if code == 81 {
+        // Fall back to a regular Blob once, without a second download.
+        if !p.retried && value>0.0 && !p.arcade.open {
+            p.retried = true
+            Web.play(id,el(".program a[aria-current]"),1)
+        } else { set(el("#film-error"),"?hidden","0") }
+        return
+    }
+    if code >= 60 { swim(mut p.koi,code,value,now); return }
+    if code == 5 || code == 6 { swim(mut p.koi,code,value,now) }
+    if code == 33 { project(mut p.crystal,now); return }
+    if code >= 30 && code < 40 {
+        if code != 32 || value > 0.0 { instrument(mut p.crystal,id,code,now) }
+        return
+    }
+    if code == 20 {
+        replay(mut p.print)
+        if p.print.active { instrument(mut p.crystal,el("header .brand"),30,now) }
+        return
+    }
+    if code == 21 { impression(mut p.print,now); return }
+    if code == 6 || code == 5 && get(0,"hidden") > 0.0 { finish(mut p.print) }
+    if code == 3 && p.print.active { fit_print(mut p.print) }
+    if code >= 40 { aim(mut p.study,code,value,dy,now); return }
+    if code == 5 && get(0,"hidden") > 0.0 && p.study.dragging { aim(mut p.study,43,0.0,0.0,now) }
+    if code >= 10 {
+        playback(mut p.study,code,now)
+        if p.study.plunge {
+            p.study.plunge = false
+            swim(mut p.koi,68,0.0,now)
+        }
+        return
+    }
+    if code == 1 { Web.frame(2); return }
+    if code == 4 { p.visible = value > 0.0 }
+    if code == 5 && get(0,"hidden") > 0.0 { playback(mut p.study,11,now) }
+    if code == 6 {
+        if reduced() { set(el("body"),"cancel","") }
+        set(el(".invitation"),".textContent",if reduced() { "See the bridge" } else { "Scroll to build" })
+    }
+    if code == 7 {
+        p.paused = !p.paused
+        if p.paused { control(id,"Resume river motion","M7 4L20 12L7 20Z") }
+        else { control(id,"Pause river motion","M6 5H10V19H6ZM14 5H18V19H14Z") }
+    }
+    if code == 3 || code == 6 {
+        Web.release(p.river.rocks)
+        p.river = water(p.bridge)
+    }
+    let redraw = code != 8
+    if code == 2 || code == 3 || code == 6 {
+        reveal(p.river,p.bridge)
+        let changed = bridge(mut p.bridge,now)
+        if code == 2 { redraw = changed }
+    }
+    if !p.visible || get(0,"hidden") > 0.0 { return }
+    if code != 2 && code != 8 { p.previous = now }
+    if !p.paused && !reduced() {
+        if now-p.previous >= 32.0 {
+            p.seconds += std.num.min(0.07,(now-p.previous)/1000.0)
+            p.previous = now
+            redraw = true
+        }
+        Web.frame(8)
+    }
+    if redraw { flow(p.river,p.bridge.mirror,p.seconds) }
+}
+
+// Playing a game also selects its notes and poster, without fetching the
+// recording. Keep the playback position when returning to the same title.
+fn select_example(index: i32) needs { Web } {
+    let link = at(0,".program a",index)
+    let screen = el("#screen")
+    // A game can interrupt the first request before a film is ready.
+    // Leave the clickable poster in that case, even for the same title.
+    if Web.matches(link,"[aria-current]") && (get(screen,"hidden")>0.0 || get(screen,"canResume")>0.0) { return }
+    for i in 0..4 {
+        let active = i.to_i32() == index
+        set(at(0,".program a",i.to_i32()),"aria-current",if active { "true" } else { "" })
+        set(at(0,".description",i.to_i32()),"?hidden",if active { "0" } else { "1" })
+    }
+    set(screen,"?hidden","1")
+    set(el("#film-error"),"?hidden","1")
+    let cover = el("#cover")
+    Web.cover(cover,link)
+    set(cover,"?hidden","0")
+}
+
+fn show_film(index: i32) needs { Web } {
+    if index < 0 || index >= 4 { return }
+    select_example(index)
+    let screen = el("#screen")
+    set(el("#cover"),"?hidden","1")
+    set(el("#film-error"),"?hidden","1")
+    set(screen,"?hidden","0")
+    set(screen,"aria-labelledby","title-$index")
+    set(screen,"aria-describedby","description-$index")
+    Web.play(screen,at(0,".program a",index),0)
+}

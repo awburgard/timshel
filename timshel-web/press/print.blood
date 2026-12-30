@@ -1,0 +1,257 @@
+namespace press
+
+struct Brush {
+    start: f64, duration: f64, width: f64, length: f64, hairs: Vec<(i32,f64)>
+}
+struct Letter { outline: i32, strokes: Vec<Brush> }
+struct Print {
+    glyphs: Vec<Letter>, layers: Vec<i32>, horizon: i32, sun: i32
+    active: bool = false, type_done: bool = false
+    start: f64 = 0.0, previous: f64 = 0.0, advance: f64 = 0.0, origin: f64 = 0.0
+    view: i32 = 0, word: i32 = 0
+}
+
+fn nib(start: f64, duration: f64, width: f64, d: str) -> Brush needs { Web } {
+    let path = Web.node(0,"path")
+    set(path,"d",d)
+    let length = get(path,"length")
+    let samples = Vec.new<(f64,f64,f64,f64)>()
+    for i in 0..97 {
+        let a = length*i.to_f64()/96.0
+        let b = a+if i == 96 { -1.0 } else { 1.0 }
+        let x = Web.point(path,a,false)
+        let y = Web.point(path,a,true)
+        let dx = Web.point(path,b,false)-x
+        let dy = Web.point(path,b,true)-y
+        let norm = (dx*dx+dy*dy).sqrt()*(b-a)
+        samples.push((x,y,-dy/norm,dx/norm))
+    }
+    Web.release(path)
+    let hairs = Vec.new<(i32,f64)>()
+    for k in 0..42 {
+        let i = k.to_f64()
+        let offset = (i/41.0-0.5)*width
+        let lag = 4.0+6.0*(i*37.61).sin()+offset*0.28+offset.abs()*0.29
+        let hair = Web.path(0,"")
+        for (x,y,nx,ny) in samples { Web.line(hair,x+nx*offset,y+ny*offset) }
+        hairs.push((hair,lag))
+    }
+    Brush { start,duration,width,hairs: move hairs,length }
+}
+
+fn lettering() -> Vec<Letter> needs { Web } {
+    let word = find(el("h1 img"),"@vector")
+    let glyphs = Vec.new<Letter>()
+    let strokes: Vec<(i32,f64,f64,f64,str)> = [
+        (0,0.0,210.0,56.0,"M82 18 L308 18"),
+        (0,140.0,280.0,78.0,"M197 23 L197 286"),
+        (1,310.0,230.0,77.0,"M345 -13 L345 285"),
+        (2,476.0,245.0,61.0,"M427 -10 L427 280"),
+        (2,572.0,220.0,78.0,"M421 -12 L520 190"),
+        (2,744.0,165.0,71.0,"M520 190 L603 -10"),
+        (2,858.0,222.0,73.0,"M607 -7 L607 283"),
+        (3,962.0,415.0,79.0,"M830 43 C671 -19 642 77 748 131 C865 194 788 282 648 225"),
+        (4,1260.0,220.0,72.0,"M878 -9 L878 280"),
+        (4,1355.0,150.0,54.0,"M895 133 L1023 133"),
+        (4,1440.0,223.0,73.0,"M1018 -11 L1018 283"),
+        (5,1575.0,232.0,75.0,"M1104 -12 L1104 278"),
+        (5,1660.0,147.0,54.0,"M1116 20 L1245 20"),
+        (5,1778.0,118.0,54.0,"M1114 132 L1222 132"),
+        (5,1865.0,149.0,54.0,"M1114 246 L1249 246"),
+        (6,1922.0,243.0,73.0,"M1289 -12 L1289 281"),
+        (6,2110.0,190.0,54.0,"M1290 245 L1844 245")
+    ]
+    for (i,start,duration,width,d) in strokes {
+        if glyphs.len() == i.to_u64() {
+            glyphs.push(Letter { outline: Web.path(at(word,"path",i),""), strokes: [] })
+        }
+        glyphs[i.to_u64()].strokes.push(nib(start,duration,width,d))
+    }
+    glyphs
+}
+
+fn letters(ctx: i32, glyphs: Vec<Letter>, t: f64) needs { Web } {
+    draw(ctx,"clearRect",[0.0,0.0,1510.0,266.0])
+    set(ctx,".fillStyle",INK)
+    set(ctx,".strokeStyle",INK)
+    for g in glyphs {
+        if t < g.strokes[0].start { continue }
+        let last = g.strokes[g.strokes.len()-1]
+        let finish = t-last.start-last.duration
+        if finish >= 65.0 { apply(ctx,"fill",g.outline); continue }
+        op(ctx,"save")
+        apply(ctx,"clip",g.outline)
+        for brush in g.strokes {
+            let u = clamp((t-brush.start)/brush.duration)
+            if u == 0.0 { continue }
+            let distance = brush.length*(u*0.52+ease(u)*0.48)*1.15
+            set(ctx,".lineWidth","${brush.width/19.0}")
+            for (hair,lag) in brush.hairs {
+                draw(ctx,"setLineDash",[std.num.max(0.01,distance-lag),2000.0])
+                apply(ctx,"stroke",hair)
+            }
+        }
+        if finish > 0.0 {
+            set(ctx,".globalAlpha","${finish/65.0}")
+            draw(ctx,"fillRect",[0.0,0.0,1510.0,266.0])
+        }
+        op(ctx,"restore")
+    }
+}
+
+// The six full-width contours delimit printing plates in Valley.vectorcraft.
+fn plates(mut p: Print) needs { Web } {
+    let valley = find(el("img.valley"),"@vector")
+    let group = find(valley,"g")
+    let ctx = 0i32
+    for i in 0..get(group,"childElementCount").to_i32() {
+        let node = at(group,"",i)
+        if !Web.matches(node,"polygon") { continue }
+        let path = Web.path(node,"")
+        let border = get(node,"points") > 200.0 && p.layers.len() < 6
+        if border {
+            if ctx != 0 {
+                set(ctx,".globalCompositeOperation","destination-out")
+                draw(ctx,"translate",[0.0,1.0])
+                apply(ctx,"fill",path)
+            } else { p.horizon = path }
+            ctx = Web.surface(0,3200.0,if p.layers.len() == 5 { 1680.0 } else { 840.0 })
+            draw(ctx,"scale",[2.0,2.0])
+            p.layers.push(ctx)
+        }
+        set(ctx,".fillStyle",if Web.matches(node,"[fill='#201f1b']") { INK } else { PAPER })
+        apply(ctx,"fill",path)
+        if path != p.horizon { Web.release(path) }
+        Web.release(node)
+    }
+    p.sun = Web.path(find(valley,"path[fill='#c5311a']"),"")
+}
+
+fn ridge(ctx: i32, plate: i32, i: u64, t: f64) needs { Web } {
+    let u = clamp((t-i.to_f64()*232.0)/1480.0)
+    if u == 0.0 { return }
+    op(ctx,"save")
+    if u < 1.0 {
+        let end = (u*0.45+ease(u)*0.55)*2020.0-210.0
+        let right = i%2 == 1
+        let edge: f64 = if right { 1600.0 } else { 0.0 }
+        op(ctx,"beginPath")
+        draw(ctx,"moveTo",[edge,0.0])
+        for j in 0..423 {
+            let y = j.to_f64()*2.0
+            let tooth = 21.0*(y*34.12).sin()+12.0*(y*3.34).cos()+7.0*(y*0.63).sin()
+            let x = end+(std.num.min(y,420.0)-210.0)*0.66+tooth
+            Web.line(ctx,if right { 1600.0-x } else { x },y)
+        }
+        Web.line(ctx,edge,844.0)
+        op(ctx,"clip")
+    }
+    Web.call(ctx,"drawImage",plate,[0.0,0.0,1600.0,if i == 5 { 840.0 } else { 420.0 }])
+    op(ctx,"restore")
+}
+
+fn birds(ctx: i32, t: f64) needs { Web } {
+    let u = clamp((t-1910.0)/2950.0)
+    if u == 0.0 || u == 1.0 { return }
+    let flock: Vec<(f64,f64,f64,f64)> = [(0.0,0.0,1.0,0.0),(-39.0,15.0,0.82,2.0),(-63.0,-7.0,0.62,4.0),(-96.0,16.0,0.54,1.0),(-129.0,8.0,0.47,3.0)]
+    for (dx,dy,size,phase) in flock {
+        let v = u+dx/1200.0
+        let x = 670.0+717.0*u+dx
+        let y = 87.0-58.0*(v*3.34).sin()+dy+7.0*(9.0*v+phase*0.48).sin()
+        let k = size*ease(u*7.0)*ease((1.0-u)*6.0)
+        let glide = 0.5+0.5*(t*0.006+phase).cos()
+        let wing = 5.0+6.0*(t*0.014+phase).sin()*glide*glide
+        op(ctx,"save")
+        draw(ctx,"translate",[x,y])
+        draw(ctx,"scale",[k,k])
+        draw(ctx,"rotate",[0.16*(phase+u*7.0).sin()])
+        op(ctx,"beginPath")
+        draw(ctx,"moveTo",[-13.0,-wing])
+        draw(ctx,"quadraticCurveTo",[-5.0,-wing-2.0,0.0,0.0])
+        draw(ctx,"quadraticCurveTo",[3.0,-wing-1.0,12.0,-wing+1.0])
+        draw(ctx,"quadraticCurveTo",[5.0,-wing+2.0,0.0,3.0])
+        draw(ctx,"quadraticCurveTo",[-6.0,-wing+1.0,-13.0,-wing])
+        set(ctx,".fillStyle",INK)
+        op(ctx,"fill")
+        op(ctx,"restore")
+    }
+}
+
+fn fit(node: i32, w: f64, h: f64) -> i32 needs { Web } {
+    let width = get(node,"rect.width")
+    let ratio = std.num.min(3000.0/width,std.num.min(get(1,"devicePixelRatio"),2.0))
+    let x = (width*ratio).round()
+    let y = (get(node,"rect.height")*ratio).round()
+    let ctx = Web.surface(node,x,y)
+    let s = std.num.max(x/w,y/h)
+    draw(ctx,"setTransform",[s,0.0,0.0,s,(x-w*s)*get(node,"css.objectPosition")/100.0,y-h*s])
+    ctx
+}
+
+fn fit_print(mut p: Print) needs { Web } {
+    p.type_done = false
+    p.word = fit(el("h1 canvas"),1510.0,266.0)
+    p.view = fit(el("canvas.valley"),1600.0,840.0)
+}
+
+fn finish(mut p: Print) needs { Web } {
+    p.active = false
+    set(el("html"),"class.inking","0")
+    set(el(".hero"),"class.printing","0")
+    set(el(".hero"),"style.--signature","")
+    set(el(".hero"),"style.--near-ink","")
+    control(el("#reprint"),"Replay the woodcut","M4 10a8.2 8.2 0 1 1 1 6 M4 4v6h6")
+    for layer in p.layers { Web.release(layer) }
+    p.layers.clear()
+    if p.view != 0 {
+        Web.release(p.horizon)
+        Web.release(p.sun)
+        let _ = Web.surface(p.view,1.0,1.0)
+        let _ = Web.surface(p.word,1.0,1.0)
+        p.view = 0
+    }
+}
+
+fn replay(mut p: Print) needs { Web } {
+    if p.active || reduced() { finish(mut p); return }
+    if p.glyphs.is_empty() { p.glyphs = lettering() }
+    plates(mut p)
+    set(el(".hero"),"class.printing","1")
+    set(el("html"),"class.inking","0")
+    control(el("#reprint"),"Skip animation","M6 6H18V18H6Z")
+    fit_print(mut p)
+    p.active = true
+    p.start = get(1,"now")
+    p.previous = p.start
+    p.advance = 0.0
+    p.origin = get(1,"scrollY")
+    Web.frame(21)
+}
+
+fn impression(mut p: Print, now: f64) needs { Web } {
+    if !p.active { return }
+    let distance = get(1,"scrollY")-p.origin
+    p.advance = std.num.max(p.advance,std.num.min(p.advance+(now-p.previous)*10.0,std.num.min(3150.0,distance*11.0)))
+    p.previous = now
+    let t = now-p.start+p.advance
+    if t >= 4880.0 || distance > get(1,"innerHeight")*0.45 { finish(mut p); return }
+    if !p.type_done { letters(p.word,p.glyphs,t) }
+    p.type_done = t >= 2470.0
+    let ctx = p.view
+    draw(ctx,"clearRect",[0.0,0.0,1600.0,840.0])
+    let rise = ease((t-1540.0)/1860.0)
+    if rise > 0.0 {
+        op(ctx,"save")
+        set(ctx,".fillStyle",RED)
+        draw(ctx,"translate",[0.0,158.0*(1.0-rise)])
+        apply(ctx,"fill",p.sun)
+        op(ctx,"restore")
+        set(ctx,".fillStyle",PAPER)
+        apply(ctx,"fill",p.horizon)
+    }
+    for i in 0..p.layers.len() { ridge(ctx,p.layers[i],i,t) }
+    set(el(".hero"),"style.--near-ink","${ease((t-2030.0)/790.0)}")
+    birds(ctx,t)
+    set(el(".hero"),"style.--signature","${ease((t-2530.0)/650.0)}")
+    Web.frame(21)
+}

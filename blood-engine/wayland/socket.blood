@@ -1,0 +1,146 @@
+/// The connection: bytes and open files over a Unix socket.
+namespace wayland
+
+/// `struct msghdr` of 64-bit Linux.
+@repr(C) @derive(Copy)
+pub struct Header { name: u64 = 0, name_size: u32 = 0, pad: u32 = 0, parts: u64 = 0, part_count: u64 = 1, control: u64 = 0, control_size: u64 = 0, flags: i32 = 0, pad_2: i32 = 0 }
+/// `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct Waiting { file: i32, events: i16, found: i16 = 0 }
+
+/// What the client asks of the kernel.
+pub extern service Kernel {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(file: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn sendmsg(file: i32, message: Header, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(file: i32, mut message: Header, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn poll(mut files: Waiting, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn close(file: i32) -> i32 = "close"
+    fn map(at: u64, bytes: u64, protection: i32, flags: i32, file: i32, offset: i64) -> u64 = "mmap"
+    fn unmap(at: u64, bytes: u64) -> i32 = "munmap"
+    fn load(@ptr mut to: [u8], from_: u64, bytes: u64) -> u64 = "memcpy"
+    fn store(to: u64, @ptr from_: [u8], bytes: u64) -> u64 = "memcpy"
+    fn memory_file(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn set_size(file: i32, bytes: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+}
+
+const MAP_FAILED: u64 = std.u64.MAX
+const READ_WRITE: i32 = 3
+const SHARED: i32 = 1
+const PRIVATE_ANONYMOUS: i32 = 0x22
+
+// The kernel wants addresses, so messages go through pages of our own: the list of parts, the files, then the bytes.
+const PAGES: u64 = 65536
+const CONTROL_AT: u64 = 64
+const CONTROL_SIZE: u64 = 128
+const DATA_AT: u64 = 4096
+const DATA_SIZE: u64 = PAGES - DATA_AT
+/// How many files fit beside one message, which is also libwayland's limit.
+const MOST_FILES: u64 = 28
+const CONTROL_HEAD: u64 = 16
+
+const AGAIN: i32 = 11
+const INTERRUPTED: i32 = 4
+const NO_SIGNAL: i32 = 0x4000
+const DONT_WAIT_AND_CLOSE_ON_EXEC: i32 = 0x4000_0040
+
+struct Socket { file: i32, pages: u64, incoming: Vec<u8> = [], files: Vec<i32> = [], out: Outgoing = Outgoing {} }
+
+fn Socket.open(path: str) -> Socket needs { Kernel } fails { Error } {
+    // `struct sockaddr_un`: AF_UNIX, and a path that ends with a zero.
+    if path.len() > 107 { fail error("the path of the compositor's socket is too long") }
+    let address: Vec<u8> = [1, 0]
+    for b in std.bytes.of_str(path) { address.push(b) }
+    address.push(0)
+    let pages = Kernel.map(0, PAGES, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if pages == MAP_FAILED { fail error("there is no memory for the connection") }
+    let file = try { Kernel.socket(1, 0x80001, 0)? } catch { std.os.Errno { .. } => { let _ = Kernel.unmap(pages, PAGES); fail error("can't make a socket") } }
+    try { let _ = Kernel.connect(file, address, address.len().to_u32())? } catch { std.os.Errno { .. } => {
+        let _ = Kernel.close(file)
+        let _ = Kernel.unmap(pages, PAGES)
+        fail error("no compositor listens at $path")
+    } }
+    Socket { file, pages }
+}
+
+fn Socket.close(mut s: Socket) needs { Kernel } {
+    for f in s.files { let _ = Kernel.close(f) }
+    for f in s.out.files { let _ = Kernel.close(f) }
+    s.files = []
+    s.out = Outgoing {}
+    let _ = Kernel.close(s.file)
+    let _ = Kernel.unmap(s.pages, PAGES)
+}
+
+/// Sends everything that was requested. Files that were sent are closed here, for the compositor has its own then.
+fn Socket.flush(mut s: Socket) needs { Kernel } fails { Error } {
+    let done: u64 = 0
+    while done < s.out.bytes.len() {
+        let size = std.num.min(s.out.bytes.len() - done, DATA_SIZE)
+        let _ = Kernel.store(s.pages + DATA_AT, s.out.bytes[done..done + size], size)
+        s.describe(size)
+        let h = Header { parts: s.pages }
+        let count = std.num.min(s.out.files.len(), MOST_FILES)
+        if count > 0 {
+            let control: Vec<u8> = []
+            control.push_u64_le(CONTROL_HEAD + count * 4)
+            // SOL_SOCKET and SCM_RIGHTS.
+            control.push_u32_le(1)
+            control.push_u32_le(1)
+            for i in 0..count { control.push_u32_le(s.out.files[i].to_u32()) }
+            while control.len() % 8 != 0 { control.push(0) }
+            let _ = Kernel.store(s.pages + CONTROL_AT, control, control.len())
+            h.control = s.pages + CONTROL_AT
+            h.control_size = control.len()
+        }
+        let sent = try { Kernel.sendmsg(s.file, h, NO_SIGNAL)? } catch { std.os.Errno { code } => { if code == INTERRUPTED { continue }; fail error("the compositor hung up") } }
+        for i in 0..count { let _ = Kernel.close(s.out.files[i]) }
+        s.out.files = s.out.files[count..].to_vec()
+        done += sent.to_u64()
+    }
+    s.out.bytes.clear()
+}
+
+/// Tells the kernel where the bytes are, as the only `struct iovec`.
+fn Socket.describe(s: Socket, size: u64) needs { Kernel } {
+    let part: Vec<u8> = []
+    part.push_u64_le(s.pages + DATA_AT)
+    part.push_u64_le(size)
+    let _ = Kernel.store(s.pages, part, 16)
+}
+
+/// Takes in what has arrived, without waiting.
+fn Socket.receive(mut s: Socket) needs { Kernel } fails { Error } {
+    loop {
+        s.describe(DATA_SIZE)
+        let h = Header { parts: s.pages, control: s.pages + CONTROL_AT, control_size: CONTROL_SIZE }
+        let got = try { Kernel.recvmsg(s.file, mut h, DONT_WAIT_AND_CLOSE_ON_EXEC)?.to_u64() } catch { std.os.Errno { code } => {
+            if code == AGAIN { return }
+            if code == INTERRUPTED { continue }
+            fail error("the compositor hung up")
+        } }
+        if got == 0 { fail error("the compositor closed the connection") }
+        if h.control_size >= CONTROL_HEAD {
+            let control: Vec<u8> = Vec.filled(CONTROL_SIZE, 0u8)
+            let _ = Kernel.load(mut control, s.pages + CONTROL_AT, CONTROL_SIZE)
+            let end = std.num.min(std.bytes.load_u64_le(control, 0), h.control_size)
+            let at = CONTROL_HEAD
+            while at + 4 <= end { s.files.push(std.bytes.load_u32_le(control, at).to_i32()); at += 4 }
+        }
+        let part: Vec<u8> = Vec.filled(got, 0u8)
+        let _ = Kernel.load(mut part, s.pages + DATA_AT, got)
+        s.incoming.append_move(move part)
+    }
+}
+
+/// Waits until something arrives, but no longer than this.
+fn Socket.wait(s: Socket, milliseconds: i32) needs { Kernel } {
+    let w = Waiting { file: s.file, events: 1 }
+    let _ = try Kernel.poll(mut w, 1, milliseconds)
+}
+
+fn Socket.next(mut s: Socket) -> Option<Message> fails { Error } {
+    let .Some((m, size)) = first_message(s.incoming)? else { return .None }
+    s.incoming = s.incoming[size..].to_vec()
+    .Some(m)
+}

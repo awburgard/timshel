@@ -1,0 +1,67 @@
+/// Puts all sounds that are playing into one. Everything has 48000 moments a second, and the outcome has two numbers for each: left and right.
+namespace sound
+
+pub const RATE: u64 = 48000
+/// More than this can't be told apart.
+priv const MOST_VOICES: u64 = 48
+
+@derive(Copy) priv struct Voice { sound: u64, at: f64, speed: f64, left: f32, right: f32 }
+pub struct Mixer { sounds: Vec<Vec<f32>> = [], voices: Vec<Voice> = [] }
+
+/// `sounds` have one number for each moment, from -1 to 1.
+pub fn Mixer.new(sounds: Vec<Vec<f32>>) -> Mixer { Mixer { sounds: sounds.clone() } }
+
+/// Begins a sound, so loud on each side. With twice the `speed` it is twice as high and half as long.
+pub fn Mixer.start(mut m: Mixer, sound: u64, left: f32, right: f32, speed: f32 = 1.0) requires speed > 0.0 {
+    if sound >= m.sounds.len() || left + right < 0.001 { return }
+    let v = Voice { sound, at: 0.0, speed: speed.to_f64(), left, right }
+    if m.voices.len() < MOST_VOICES { m.voices.push(v); return }
+    // Instead of the quietest, if that is quieter.
+    let low: u64 = 0
+    for i in 0..m.voices.len() { if m.voices[i].left + m.voices[i].right < m.voices[low].left + m.voices[low].right { low = i } }
+    if m.voices[low].left + m.voices[low].right < left + right { m.voices[low] = v }
+}
+
+/// The next moments of everything together.
+pub fn Mixer.next(mut m: Mixer, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
+    for n in 0..m.voices.len() {
+        let v = m.voices[n]
+        let long = m.sounds[v.sound].len()
+        for i in 0..frames {
+            let whole = v.at.to_u64()
+            if whole + 1 >= long { break }
+            let part = (v.at - whole.to_f64()).to_f32()
+            let x = m.sounds[v.sound][whole] * (1.0 - part) + m.sounds[v.sound][whole + 1] * part
+            out[i * 2] += x * v.left
+            out[i * 2 + 1] += x * v.right
+            v.at += v.speed
+        }
+        m.voices[n] = v
+    }
+    let kept: Vec<Voice> = []
+    for v in m.voices { if v.at.to_u64() + 1 < m.sounds[v.sound].len() { kept.push(v) } }
+    m.voices = move kept
+    // Many at once get softer instead of being cut off.
+    for i in 0..out.len() { out[i] = out[i] / (1.0 + out[i].abs() * 0.4) }
+    out
+}
+
+test "sounds are added, each on its side, and end" {
+    let m = Mixer.new([Vec.filled(100, 0.5f32), Vec.filled(50, 0.5f32)])
+    m.start(0, 1.0, 0.0)
+    m.start(1, 0.0, 1.0)
+    let a = m.next(60)
+    assert a.len() == 120 && a[0] > 0.4 && a[0] == a[118]
+    assert a[1] == a[0] && a[119] == 0.0
+    assert m.voices.len() == 1
+    let _ = m.next(60)
+    assert m.voices.len() == 0 && m.next(5)[0] == 0.0
+}
+
+test "however many there are, none is cut off" {
+    let m = Mixer.new([Vec.filled(1000, 1.0f32)])
+    for i in 0..200u64 { m.start(0, 0.1 + (i % 10).to_f32() * 0.1, 1.0) }
+    assert m.voices.len() == MOST_VOICES
+    for x in m.next(100) { assert x > 0.0 && x < 2.6 }
+}

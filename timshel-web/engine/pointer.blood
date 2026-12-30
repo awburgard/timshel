@@ -1,0 +1,57 @@
+/// Adapt browser coordinates to the same 1080-unit pointer as the native editor.
+namespace engine
+
+const HIGH: f32 = 1080.0
+pub const MOST_INSTANCES: u64 = 128
+
+@derive(Copy) pub struct Frame {
+    pub view_proj: math.Mat4, pub light_proj: math.Mat4, pub sun: math.Vec3
+    pub eye: math.Vec3, pub ahead: math.Vec3, pub right: math.Vec3, pub up: math.Vec3
+}
+
+pub fn Editor.history(e: Editor) -> i32 { e.undo.len().to_i32() }
+pub fn Editor.future(e: Editor) -> i32 { e.redo.len().to_i32() }
+pub fn Editor.grabbing(e: Editor) -> bool { e.dragging }
+
+/// Opening a file is one edit. An invalid file must leave the level, selection
+/// and both history stacks intact.
+pub fn Editor.replace_level(mut e: Editor, mut level: Level, move next: Level) {
+    e.record(level)
+    e.index = 0
+    e.walking = false
+    e.dragging = false
+    level = move next
+}
+
+pub fn Editor.pointer(mut e: Editor, mut level: Level, frame: Frame, input: Input, x: f32, y: f32) -> bool {
+    let turn = Turn { input, elapsed: 0, width: 960, height: 540 }
+    // Editor.change converts physical pixel deltas to 1080-unit coordinates.
+    turn.input.moved = [x-e.pointer[0]*0.5, y-e.pointer[1]*0.5]
+    if input.delete {
+        // A miss must never remove the item that happened to be selected.
+        e.pointer = [x*2.0,y*2.0]
+        turn.input.moved = [0.0,0.0]
+        if !e.pick(level,frame,1920.0) { return false }
+    }
+    e.change(mut level,turn,frame)
+}
+
+test "picking an empty place cannot erase a previous selection" {
+    let f = Camera { eye: math.Vec3.new(0.0,5.0,2.0),pitch: -1.19029 }.frame(16.0/9.0)
+    let editor = Editor.new([Object { asset: "pad",x: 0.0,z: 0.0 }])
+    let level = Level { objects: [] }
+    assert editor.pointer(mut level,f,Input { place: .Some(0) },390.0,270.0)
+    let at = f.view_proj.mul_vec4(level.objects[0].transform().translation.extend(1.0))
+    assert (480.0*(1.0+at.x/at.w)-390.0).abs()<0.01
+    assert !editor.pointer(mut level,f,Input { delete: true },10.0,20.0)
+    assert level.objects.len()==1
+    assert editor.pointer(mut level,f,Input { delete: true },390.0,270.0)
+    assert level.objects.is_empty()
+    assert editor.pointer(mut level,f,Input { undo: true },0.0,0.0)
+    let old = level.objects[0].x
+    let _ = editor.pointer(mut level,f,Input { fire: true,held: true },390.0,270.0)
+    for i in 1..9u64 { assert editor.pointer(mut level,f,Input { held: true },390.0+i.to_f32()*12.0,270.0) }
+    assert editor.history()==2 && level.objects[0].x>old
+    assert editor.pointer(mut level,f,Input { undo: true },0.0,0.0)
+    assert level.objects[0].x==old
+}

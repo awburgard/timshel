@@ -1,0 +1,39 @@
+namespace pond
+
+test "the exported koi imports with two looping clips and a ten-joint bind pose" {
+    let pixel = image.png_encode(image.Image { w: 1, h: 1, pixels: [255, 255, 255, 255] })?
+    let a = engine.Assets {}
+    let s = a.add_glb(fish_file(pixel))?
+    assert s.node_count() == 11 && s.clip_count() == 2 && s.primitive_count() == 1
+    assert s.clip_name(0) == "Swim" && s.clip_name(1) == "Dart"
+    let rest = s.pose(engine.Playback {})?
+    for i in 0..10u64 { assert rest[i + 1].translation.sub(joint_origin(i)).length() < 0.00001 }
+    for dart in [0.0f32, 0.45, 1.0] {
+        let start = s.pose(swim(0.0, dart))?
+        let end = s.pose(swim(12.0, dart))?
+        let later = s.pose(swim(0.22, dart))?
+        assert later[8].translation.sub(start[8].translation).length() > 0.02
+        for i in 1..11u64 {
+            assert start[i].translation.sub(end[i].translation).length() < 0.00001
+            assert start[i].x_axis.sub(end[i].x_axis).length() < 0.00001
+            assert later[i].is_finite()
+        }
+    }
+    let portrait = engine.Shown { frame: engine.Camera { eye: math.Vec3.Z.scale(5.0) }.frame(1.0) }
+    let visible = s.draw(mut portrait, math.Transform.IDENTITY, swim(0.22, 0.5))?
+    assert visible.camera == 1 && visible.shadow == 1 && portrait.posed.len() == koi().points.len() * 48
+}
+
+test "each school path loops in twelve seconds with its nose facing the direction of travel" {
+    for i in 0..SCHOOL {
+        let (a, b) = (path(i, 0.0), path(i, 12.0))
+        assert a.translation.sub(b.translation).length() < 0.00001
+        assert a.x_axis.sub(b.x_axis).length() < 0.00001
+        for k in 0..MOVIE {
+            let seconds = k.to_f32() / 60.0
+            let p = path(i, seconds)
+            let velocity = path(i, seconds + 0.01).translation.sub(p.translation)
+            assert p.x_axis.dot(velocity) > 0.0
+        }
+    }
+}

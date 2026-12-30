@@ -1,0 +1,97 @@
+/// How messages look on the wire: the object, then size and opcode in one word, then the arguments, each filled up to 4 bytes.
+/// Files travel beside the bytes, so they are kept in a list of their own.
+namespace wayland
+
+/// Something went wrong between this program and the compositor.
+pub struct Error { pub message: str }
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// An argument of a request. New ids and objects are `U`.
+pub enum Arg { U(u32), I(i32), Text(str), File(i32) }
+
+const HEAD: u64 = 8
+
+struct Outgoing { bytes: Vec<u8> = [], files: Vec<i32> = [] }
+
+fn Outgoing.request(mut o: Outgoing, object: u32, opcode: u32, args: [Arg]) {
+    let start = o.bytes.len()
+    o.bytes.push_u32_le(object)
+    o.bytes.push_u32_le(0)
+    for a in args {
+        match a {
+            .U(x) => o.bytes.push_u32_le(x)
+            .I(x) => o.bytes.push_u32_le(x.to_u32())
+            .File(f) => o.files.push(f)
+            .Text(s) => {
+                // The length counts the zero at the end, but not what fills it up.
+                o.bytes.push_u32_le(s.len().to_u32() + 1)
+                for b in std.bytes.of_str(s) { o.bytes.push(b) }
+                o.bytes.push(0)
+                while o.bytes.len() % 4 != 0 { o.bytes.push(0) }
+            }
+        }
+    }
+    let head = (o.bytes.len() - start).to_u32() << 16 | opcode
+    for k in 0..4u64 { o.bytes[start + 4 + k] = (head >> (k * 8).to_u32()).to_u8() }
+}
+
+/// An event, with its arguments not read yet.
+struct Message { object: u32, opcode: u32, body: Vec<u8>, at: u64 = 0 }
+
+/// The first message of `bytes` and its size, or nothing if not all of it is there.
+fn first_message(bytes: [u8]) -> Option<(Message, u64)> fails { Error } {
+    if bytes.len() < HEAD { return .None }
+    let head = std.bytes.load_u32_le(bytes, 4)
+    let size = (head >> 16).to_u64()
+    if size < HEAD || size % 4 != 0 { fail error("the compositor sent a damaged message") }
+    if bytes.len() < size { return .None }
+    .Some((Message { object: std.bytes.load_u32_le(bytes, 0), opcode: head & 0xffff, body: bytes[HEAD..size].to_vec() }, size))
+}
+
+fn Message.u32(mut m: Message) -> u32 fails { Error } {
+    if m.at + 4 > m.body.len() { fail error("the compositor sent a message that is too short") }
+    m.at += 4
+    std.bytes.load_u32_le(m.body, m.at - 4)
+}
+fn Message.i32(mut m: Message) -> i32 fails { Error } { m.u32()?.to_i32() }
+/// A number with 8 bits behind the point.
+fn Message.fixed(mut m: Message) -> f32 fails { Error } { m.i32()?.to_f32() / 256.0 }
+fn Message.text(mut m: Message) -> str fails { Error } {
+    let size = m.u32()?.to_u64()
+    if size > m.body.len() - m.at { fail error("the compositor sent a text that is too short") }
+    let start = m.at
+    m.at = std.num.min(start + (size + 3) / 4 * 4, m.body.len())
+    if size == 0 { "" } else { std.text.from_utf8_lossy(m.body[start..start + size - 1]) }
+}
+
+test "a request reads back as it was written" {
+    let o = Outgoing {}
+    o.request(7, 3, [.U(9), .Text("wl_shm"), .I(-2), .File(5)])
+    o.request(1, 0, [])
+    let .Some((m, size)) = first_message(o.bytes)? else { assert false; return }
+    assert m.object == 7 && m.opcode == 3 && size == 28 && size % 4 == 0
+    assert m.u32()? == 9
+    assert m.text()? == "wl_shm"
+    assert m.i32()? == -2
+    assert (try m.u32()).is_err()
+    assert o.files == [5]
+    let .Some((n, rest)) = first_message(o.bytes[size..])? else { assert false; return }
+    assert n.object == 1 && rest == 8
+}
+
+test "half a message waits, and a damaged one is refused" {
+    let o = Outgoing {}
+    o.request(7, 3, [.U(9)])
+    for n in 0..o.bytes.len() { assert first_message(o.bytes[0..n])? is .None }
+    assert (try first_message([1u8, 0, 0, 0, 0, 0, 4, 0])).is_err()
+}
+
+test "a text can't reach past its message" {
+    let m = Message { object: 1, opcode: 0, body: [255u8, 255, 255, 255, 65, 0, 0, 0] }
+    assert (try m.text()).is_err()
+}
+
+test "numbers with a point keep their sign" {
+    let m = Message { object: 1, opcode: 0, body: [0x80u8, 0xFE, 0xFF, 0xFF] }
+    assert m.fixed()? == -1.5
+}

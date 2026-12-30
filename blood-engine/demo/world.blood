@@ -1,0 +1,64 @@
+/// The physics of the demo: a model that never moves, and boxes dropped on it.
+namespace demo
+
+pub const BOX_HALF: f32 = 0.22
+pub const MODEL_SCALE: f32 = 60.0
+/// Small solver steps in each tick. More makes piles steadier and slower.
+pub const SUB_STEPS: i32 = 4
+
+@derive(Copy) pub struct Pose { pub at: math.Vec3, pub turn: math.Quat }
+
+pub struct World {
+    priv sim: bbox3d.World
+    priv boxes: Vec<bbox3d.BodyId> = []
+    /// Every box before and after the latest step.
+    priv before: Vec<Pose> = []
+    priv after: Vec<Pose> = []
+}
+
+priv fn vec(v: math.Vec3) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v.x, y: v.y, z: v.z } }
+
+pub fn World.new(model: engine.Model, count: u64) -> World fails { bbox3d.WorldError } {
+    let sim = bbox3d.World.new(bbox3d.WorldDef { gravity: bbox3d.Vec3 { x: 0.0, y: -9.81, z: 0.0 } })?
+    let floor = sim.create_body(bbox3d.BodyDef { position: bbox3d.Pos.new(0.0, -0.5, 0.0) })?
+    let _ = sim.create_hull(floor, bbox3d.ShapeDef {}, bbox3d.Hull.from_box(60.0, 0.5, 60.0))?
+    let corners = [vec(p) for p in model.positions]
+    if bbox3d.Mesh.from_triangles(corners, model.order, bbox3d.MeshOptions { weld_tolerance: 0.0001, identify_edges: true }) is .Some(mesh) {
+        let still = sim.create_body(bbox3d.BodyDef {})?
+        let _ = sim.create_mesh(still, bbox3d.ShapeDef {}, mesh, bbox3d.Vec3.ONE)?
+    }
+    let w = World { sim: move sim }
+    for i in 0..count {
+        let x = (i % 6).to_f32() * 0.6 - 1.5 + (i % 5).to_f32() * 0.03
+        let z = ((i / 6) % 6).to_f32() * 0.6 - 1.5 + (i % 7).to_f32() * 0.02
+        w.add_box(math.Vec3.new(x, 5.0 + (i / 36).to_f32() * 0.7, z), math.Vec3.ZERO)?
+    }
+    w
+}
+
+pub fn World.add_box(mut w: World, at: math.Vec3, velocity: math.Vec3) fails { bbox3d.WorldError } {
+    let id = w.sim.create_body(bbox3d.BodyDef { body_type: .Dynamic, position: bbox3d.Pos.new(at.x, at.y, at.z), linear_velocity: vec(velocity) })?
+    let _ = w.sim.create_hull(id, bbox3d.ShapeDef { density: 60.0, enable_hit_events: true }, bbox3d.Hull.from_cube(BOX_HALF))?
+    w.boxes.push(id)
+    let pose = Pose { at, turn: math.Quat.IDENTITY }
+    w.before.push(pose)
+    w.after.push(pose)
+}
+
+pub fn World.step(mut w: World, sub_steps: i32 = SUB_STEPS) fails { bbox3d.WorldError } {
+    w.sim.step(1.0 / 60.0, sub_steps)?
+    for i in 0..w.boxes.len() {
+        w.before[i] = w.after[i]
+        let t = w.sim.body_transform(w.boxes[i])?
+        w.after[i] = Pose { at: math.Vec3.new(t.p.x, t.p.y, t.p.z), turn: math.Quat { x: t.q.v.x, y: t.q.v.y, z: t.q.v.z, w: t.q.s } }
+    }
+}
+
+pub fn World.count(w: World) -> u64 { w.boxes.len() }
+pub fn World.awake(w: World) -> i32 { w.sim.awake_body_count() }
+
+/// Box `i`, `blend` of the way through the latest step.
+pub fn World.pose(w: World, i: u64, blend: f32) -> Pose {
+    let (a, b) = (w.before[i], w.after[i])
+    Pose { at: a.at.add(b.at.sub(a.at).scale(blend)), turn: a.turn.slerp(b.turn, blend) }
+}

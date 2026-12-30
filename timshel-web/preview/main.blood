@@ -1,0 +1,123 @@
+namespace preview
+
+// Loopback preview only. Do not expose the source tree or follow user paths.
+fn mime(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".webp") { return "image/webp" }
+    if path.ends_with(".mp4") { return "video/mp4" }
+    if path.ends_with(".glb") { return "model/gltf-binary" }
+    if path.ends_with(".css") { return "text/css" }
+    if path.ends_with(".js") { return "text/javascript" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    "text/plain"
+}
+
+/// Browsers seek in MP4s with single byte ranges. Use half-open offsets
+/// internally. Ignore malformed ranges, multipart requests and validators.
+@derive(Copy, Eq) enum Portion { All, Part(u64,u64), Outside }
+
+fn portion(header: str, size: u64) -> Portion {
+    let range = ""
+    for line in header.split("\r\n") {
+        if line=="" { break }
+        let lower = std.text.lower(line)
+        if lower.starts_with("if-range:") { return .All }
+        if lower.starts_with("range:") {
+            if !range.is_empty() { return .All }
+            range = lower[6..].trim().clone()
+        }
+    }
+    if !range.starts_with("bytes=") { return .All }
+    let spec = range[6..].clone()
+    let sides = spec.split("-")
+    if sides.len()!=2 || sides[0].is_empty() && sides[1].is_empty() { return .All }
+    for part in sides { for c in part.chars() { if c<48 || c>57 { return .All } } }
+    if sides[0].is_empty() {
+        let n = std.num.parse_u64(sides[1]) ?? 0
+        if n==0 || size==0 { return .Outside }
+        return .Part(size-std.num.min(n,size),size)
+    }
+    let first = std.num.parse_u64(sides[0]) ?? size
+    if first>=size { return .Outside }
+    let last = if sides[1].is_empty() { size-1 } else { std.num.parse_u64(sides[1]) ?? size-1 }
+    if last<first { return .All }
+    .Part(first,std.num.min(last,size-1)+1)
+}
+
+fn serve(client: std.os.Fd, port: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Browsers may preconnect idle sockets before sending an actual request.
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..150 {
+        let n = std.sys.Net.readable(client)?
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        let _ = std.sys.Net.recv_upto(client, mut bytes, std.num.min(n, 16384))?
+        if bytes.len() > 16384 { return }
+        let header = bytes.to_str() ?? ""
+        if !header.contains("\r\n\r\n") { continue }
+        let fields = header.split("\r\n")[0].split(" ")
+        if fields.len() != 3 { return }
+        let name = file(fields[1])
+        let allowed = !name.is_empty() && local_host(header,port) && (fields[0]=="GET" || fields[0]=="HEAD")
+        let data: Vec<u8> = []
+        if allowed { data = try { read_public(name)? } catch { _ => [] } }
+        let found = !data.is_empty()
+        if !found { data = std.bytes.of_str("Not found") }
+        let status = if found { "200 OK" } else { "404 Not Found" }
+        let (first,end) = (0u64,data.len())
+        let range = ""
+        if found && fields[0]=="GET" {
+            match portion(header,data.len()) {
+                .All => {}
+                .Part(a,b) => {
+                    first = a; end = b
+                    status = "206 Partial Content"
+                    range = "Content-Range: bytes $a-${b-1}/${data.len()}\r\n"
+                }
+                .Outside => {
+                    status = "416 Range Not Satisfiable"
+                    end = 0
+                    range = "Content-Range: bytes */${data.len()}\r\n"
+                }
+            }
+        }
+        let response = "HTTP/1.1 $status\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Type: ${mime(name)}\r\nContent-Length: ${end-first}\r\nAccept-Ranges: bytes\r\n${range}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(client, std.bytes.of_str(response))?
+        if fields[0] != "HEAD" && first<end { std.sys.Net.send(client, data[first..end])? }
+        return
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4173") ?? 0
+    assert port > 0 && port < 65536
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }, std.sys.ListenOptions {})?
+    defer { let _ = try std.sys.Net.close(move listener) }
+    std.sys.Stdio.eprintln("Timshel at http://127.0.0.1:$port/")
+    while true {
+        let client = std.sys.Net.accept(listener)?
+        let _ = try serve(client,port)
+        let _ = try std.sys.Net.close(move client)
+    }
+}
+
+test "preview paths stay in dist" {
+    assert file("/assets/site.css?v=10") == "assets/site.css"
+    assert file("/assets/../../dev") == "" && file("/assets/%00") == ""
+    assert mime("press.wasm") == "application/wasm"
+}
+
+test "single ranges support video seeking at either end of the film" {
+    assert portion("GET / HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n",9)==.Part(2,6)
+    assert portion("range: bytes=3-",9)==.Part(3,9)
+    assert portion("RANGE: BYTES=-2",9)==.Part(7,9)
+    assert portion("Range: bytes=0-50",9)==.Part(0,9)
+    assert portion("Range: bytes=9-",9)==.Outside
+    assert portion("Range: bytes=-0",9)==.Outside
+    assert portion("Range: bytes=0-",0)==.Outside
+    for value in ["n/a","bytes=0-1,3-4","bytes=two-","bytes=4-1","bytes=-","bytes=0-\r\nIf-Range: old"] {
+        assert portion("Range: $value",9)==.All
+    }
+}

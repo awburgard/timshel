@@ -1,0 +1,7 @@
+/// Compiles WGSL compute, vertex and fragment shaders for GFX 11.5.
+/// Supports buffers and texture sampling. Atomics and shared workgroup memory are unsupported.
+Package {
+    name: "shade"
+    caps: []
+    deps: [Dep { name: "bnaga" }, Dep { name: "amdgpu", allow_ffi: true }]
+}

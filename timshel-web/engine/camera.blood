@@ -1,0 +1,32 @@
+/// Where the player looks from, and the sun.
+namespace engine
+
+@derive(Copy) pub struct Camera { pub eye: math.Vec3, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0 }
+
+pub fn Camera.forward(c: Camera) -> math.Vec3 {
+    let flat = std.f32.cos(c.pitch)
+    math.Vec3.new(std.f32.sin(c.yaw) * flat, std.f32.sin(c.pitch), -std.f32.cos(c.yaw) * flat)
+}
+pub fn Camera.right(c: Camera) -> math.Vec3 { math.Vec3.new(std.f32.cos(c.yaw), 0.0, std.f32.sin(c.yaw)) }
+/// Turned by this much, in radians, but never over the top.
+pub fn Camera.turned(c: Camera, look: [f32; 2]) -> Camera { Camera { eye: c.eye, yaw: c.yaw + look[0], pitch: std.num.clamp(c.pitch - look[1], -1.5, 1.5) } }
+
+/// How much is seen from top to bottom, in radians.
+priv const FIELD: f32 = 1.0
+
+/// The shadow map may follow the action. Defaults keep the original 24-meter square at the origin.
+pub fn Camera.frame(c: Camera, aspect: f32, focus: math.Vec3 = math.Vec3.ZERO, radius: f32 = 12.0) -> Frame requires radius > 0.0 {
+    let sun = math.Vec3.new(0.45, 0.8, 0.4).normalize_or_zero()
+    let ahead = c.forward()
+    let high = std.f32.tan(FIELD * 0.5)
+    let reach = radius * 2.5
+    let light = math.Mat4.look_at_rh(focus.add(sun.scale(reach)), focus, math.Vec3.Y)
+    Frame {
+        view_proj: math.Mat4.perspective_rh_zo(FIELD, aspect, 0.05, 200.0).mul(math.Mat4.look_to_rh(c.eye, c.forward(), math.Vec3.Y))
+        light_proj: math.Mat4.orthographic_rh_zo(-radius, radius, -radius, radius, std.f32.min(1.0, radius * 0.1), reach * 2.0).mul(light)
+        sun, eye: c.eye, ahead, right: c.right().scale(high * aspect), up: c.right().cross(ahead).scale(high)
+    }
+}
+
+/// Adds an instance to a frame's data.
+pub fn push_instance(mut out: Vec<u8>, place: math.Mat4, tint: math.Vec3) { push_mat4(mut out, place); push_vec4(mut out, tint, 1.0) }

@@ -1,0 +1,101 @@
+/// The window loop with nothing but Blood between it and the kernel: our own driver draws, and our own Wayland client shows it.
+/// For Linux with Wayland and an AMD GPU of the generation GFX 11.5; [[play]] is for everything else.
+namespace engine
+
+pub bundle Direct = { wayland.Kernel, sound.Kernel, amdgpu.Kernel, systole_pad.Drivers, std.sys.Env, std.sys.Fs, std.sys.Clock }
+
+/// One on the screen, one waiting for it, and one to draw in.
+priv const PICTURES: u64 = 3
+
+/// The longest wait for the compositor, in milliseconds. The speakers want more before it is over.
+priv const PATIENCE: i32 = 12
+
+/// Why there is no window.
+pub struct NoWindow { pub message: str }
+
+/// The same memory as the GPU and as the compositor see it.
+@derive(Copy) priv struct Shared { memory: amdgpu.Memory, address: u64, buffer: wayland.BufferId }
+
+priv fn shared(gpu: amdgpu.Gpu, mut w: wayland.Window, number: u64, width: u32, height: u32) -> Shared needs { wayland.Kernel, amdgpu.Kernel } fails { amdgpu.Error } {
+    let memory = gpu.allocate(picture_size(width, height), amdgpu.BLOCK)?
+    let address = PICTURES_AT + number * PICTURE_ROOM
+    gpu.place(memory, address)?
+    Shared { memory, address, buffer: w.add_gpu_buffer(gpu.share(memory)?, width, height, row(width) * 4) }
+}
+
+/// What the key is called at this place of an American keyboard.
+priv fn key_at(code: u32) -> bgpu_window.Key {
+    if code >= 2 && code <= 10 { return .Char((code + 47).to_u8()) }
+    match code {
+        1 => .Escape, 17 => .Char(87), 30 => .Char(65), 31 => .Char(83), 32 => .Char(68), 19 => .Char(82), 33 => .Char(70)
+        57 => .Space, 103 => .Up, 108 => .Down, 28 => .Enter, 42 | 54 => .Shift
+        15 => .Tab, 105 => .Left, 106 => .Right, 25 => .Char(80), 49 => .Char(78), 14 => .Backspace
+        16 => .Char(81), 18 => .Char(69), 44 => .Char(90), 21 => .Char(89), _ => .Other(code)
+    }
+}
+
+priv fn Controls.hear_direct(mut c: Controls, e: wayland.Event) {
+    match e {
+        .Key { code, pressed } => c.hear(.Key { key: key_at(code), pressed })
+        .Button { code: _, pressed } => c.hear(.MouseButton { button: .Left, pressed })
+        .Turned { x, y } => c.hear(.MouseTurned { x, y })
+        .Resized { width: _, height: _ } => {}
+    }
+}
+
+/// Like [[play]], but without Vulkan or any library.
+pub fn play_direct<S: std.Storable>(title: str, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) needs { Direct } fails { wayland.Error, amdgpu.Error, NoWindow, NotDrawn, E } {
+    let path = wayland.socket_path(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", std.sys.Env.var("WAYLAND_DISPLAY") ?? "")
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let b = Bare.open(Plan.new(assets)?)?
+    defer b.close()
+    let pads = systole_pad.Reader.open()
+    defer pads.close()
+    let audio = Audio.open(title, assets)
+    let lines = audio.lines()
+    defer hang_up(lines)
+    let w = wayland.Window.open(path, title, 1600, 900)?
+    defer w.close()
+    if !w.takes_linear_buffers() { fail NoWindow { message: "the compositor doesn't take plain GPU memory" } }
+    w.hold_mouse()
+    let controls = Controls {}
+    let pictures: Vec<Shared> = []
+    let made_for: (u32, u32) = (0, 0)
+    let last = std.perf.now_ns()
+    while w.is_open() {
+        w.pump()?
+        audio.feed()
+        for e in w.take_events() { controls.hear_direct(e) }
+        if w.size() != made_for {
+            b.drain()?
+            // Whoever still shows one of them keeps its memory.
+            for p in pictures { w.drop_buffer(p.buffer); b.gpu.displace(p.memory, p.address); b.gpu.free(p.memory) }
+            pictures = []
+            made_for = w.size()
+            if made_for.0 > MOST_SIZE || made_for.1 > MOST_SIZE { fail NoWindow { message: "the window is too large" } }
+            for i in 0..PICTURES { let made = shared(b.gpu, mut w, i, made_for.0, made_for.1)?; pictures.push(made) }
+        }
+        let free: Option<Shared> = .None
+        for p in pictures { if !w.is_busy(p.buffer) { free = .Some(p) } }
+        let .Some(p) = free else { w.wait(PATIENCE)?; continue }
+        if !w.wants_picture() { w.wait(PATIENCE)?; continue }
+        let input = controls.take(pads.read(std.sys.Clock.now()))
+        if input.quit { return }
+        let now = std.perf.now_ns()
+        let elapsed = now - last
+        last = now
+        let .Some(shown) = turn(mut state, Turn { input, elapsed, width: made_for.0, height: made_for.1 })? else { return }
+        // Nothing tells the compositor when the GPU is done, but this waits for it.
+        audio.start(shown)
+        b.paint(shown, Target { address: p.address, width: made_for.0, height: made_for.1 }, p.memory)?
+        w.show(p.buffer)?
+    }
+}
+
+test "the keys that the game uses are at their places" {
+    assert key_at(17) == .Char(87)
+    assert key_at(1) == .Escape
+    assert key_at(2) == .Char(49) && key_at(10) == .Char(57)
+    assert key_at(99) == .Other(99)
+}

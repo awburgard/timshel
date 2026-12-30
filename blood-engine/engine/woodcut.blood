@@ -1,0 +1,192 @@
+/// Decorative cuts are generated once, when the scene loads. The GPU reads
+/// their filtered coverage in the same pass as the mesh's ordinary albedo.
+namespace engine
+
+pub fn Material.print(move pigment: Picture, shade: f32, shadow: f32, rim: f32, frequency: f32 = 32.0, slope: f32 = 0.41) -> Material {
+    let size: u64 = if shade == 0.0 && shadow == 0.0 { 1 } else { 512 }
+    let cut = Picture { width: size, height: size, pixels: Vec.with_capacity(size*size*4) }
+    let (g,b,a) = ((shade*255.0).to_u8(),(shadow*255.0).to_u8(),(rim*255.0).to_u8())
+    for j in 0..size { for i in 0..size {
+        let (u,v) = (i.to_f32()/512.0,j.to_f32()/512.0)
+        let l = (u + slope*v)*frequency + 0.088*std.f32.sin(24.0*v+7.0*u) + 0.028*std.f32.cos(123.0*u-88.0*v)
+        let scratch = (l - l.floor() - 0.5).abs()*2.0 + (fiber(i,j,41)-0.5)*0.089
+        cut.pixels.push((std.num.clamp(scratch,0.0,1.0)*255.0).to_u8())
+        cut.pixels.push(g)
+        cut.pixels.push(b)
+        cut.pixels.push(a)
+    } }
+    Material { color: move pigment, surface: move cut }
+}
+
+/// The unwrapped skin, seed and cut face occupy distinct regions of the
+/// original Avocado model's UV atlas. Keep the grain of the original seed.
+pub fn Material.linocut(move m: Material) -> Material {
+    let p = m.color
+    for y in 0..p.height { for x in 0..p.width {
+        let i = (y*p.width+x)*4
+        let r = p.pixels[i].to_f32()
+        let g = p.pixels[i+1].to_f32()
+        let (u,v) = (x.to_f32()/p.width.to_f32(),y.to_f32()/p.height.to_f32())
+        let tooth = fiber(x/4,y/8,31)
+        let edge = u*97.0+v*39.0+std.f32.sin(34.0*v+15.0*u)*0.31 + tooth*0.13
+        let line = edge-edge.floor()
+        let seed = u>0.69 && v<0.344
+        let c: [u8;3] = if seed {
+            if line < std.num.clamp((146.0-r)*0.008,0.0,0.6) { [32,31,27] }
+            else if r>194.0 && line>0.65 { [248,247,242] }
+            else { [197,49,26] }
+        } else if g < 170.0 {
+            if line < (g-80.0)*0.0038 && tooth>0.17 { [248,247,242] } else { [32,31,27] }
+        } else if g<216.0 && r>g+20.0 {
+            if line<0.92 { [32,31,27] } else { [197,49,26] }
+        } else if line < std.num.clamp((233.0-g)*0.005,0.0,0.63) { [32,31,27] }
+        else { [248,247,242] }
+        for n in 0..3u64 { p.pixels[i+n] = c[n] }
+    } }
+    Material.print(move p,0.46,0.68,1.0,99.0,-0.55)
+}
+
+/// Sapwood, mitred corners, pins, and ragged plank edges. An instance tint
+/// dyes the paper still showing through the black linework.
+pub fn block_print() -> Material {
+    let size: u64 = 384
+    let bytes: Vec<u8> = Vec.with_capacity(size*size*4)
+    for y in 0..size { for x in 0..size {
+        let (dx,dy) = (std.num.min(x,size-1-x),std.num.min(y,size-1-y))
+        let edge = std.num.min(dx,dy)
+        let frame = edge < 50
+        let (a,b) = if frame && edge == dy { (x,y) } else { (y,x) }
+        let scar = fiber(b/2,a/80,21)
+        let wood = fiber(b/5,a/117,34)
+        let pin = (dx.to_f32()-25.0)*(dx.to_f32()-25.0) + (dy.to_f32()-25.0)*(dy.to_f32()-25.0)
+        let join = frame && (dx.to_f32()-dy.to_f32()).abs()<3.0
+        let gap = edge<10 || edge>=43 && edge<56 || !frame && x%96<7
+        let black = join || gap || pin < 52.0 || scar>0.939 || wood>0.96
+        let pale = pin<12.0 || scar<0.035 || edge==16 || edge==17 || edge==18
+        let c = if pale { 255u8 } else if black { 23u8 } else { (227.0+21.0*wood+7.0*scar).to_u8() }
+        for v in [c,c,c,255u8] { bytes.push(v) }
+    } }
+    Material.print(Picture { width: size, height: size, pixels: bytes },0.53,0.72,0.85,19.0,-0.53)
+}
+
+/// One copy of the print per tile on the top face. Interpolating a single
+/// UV over two triangles 120 metres across can move a fine line by a whole
+/// texel after clipping. Preserve the sides and bottom for the flying camera.
+pub fn river_floor() -> Model {
+    let floor = Model.cuboid(math.Vec3.new(60.0,0.5,60.0))
+    let count = 13u64
+    for i in 0..floor.uvs.len() { floor.uvs[i] = [floor.uvs[i][1]*count.to_f32(),floor.uvs[i][0]*count.to_f32()] }
+    let order = floor.order
+    floor.order = []
+    for t in 0..order.len()/3 {
+        if floor.normals[order[t*3].to_u64()].y < 0.5 {
+            for j in 0..3u64 { floor.order.push(order[t*3+j]) }
+        }
+    }
+    for i in 0..count { for j in 0..count {
+        let base = floor.positions.len().to_u32()
+        for (u,v) in [(0u64,0u64),(0,1),(1,1),(1,0)] {
+            let x = (i+u).to_f32()/count.to_f32()*120.0 - 60.0
+            let z = (j+v).to_f32()/count.to_f32()*120.0 - 60.0
+            floor.positions.push(math.Vec3.new(x,0.5,z))
+            floor.normals.push(math.Vec3.Y)
+            floor.uvs.push([u.to_f32(),v.to_f32()])
+        }
+        for k in [0u32,1,2,0,2,3] { floor.order.push(base+k) }
+    } }
+    floor
+}
+
+test "the printed ground keeps five outside faces and a continuous tiled top" {
+    let m = river_floor()
+    assert m.order.len() == (5+13*13)*6
+    let area: f32 = 0.0
+    for t in 10..m.order.len()/3 {
+        let a = m.positions[m.order[t*3].to_u64()]
+        let b = m.positions[m.order[t*3+1].to_u64()]
+        let c = m.positions[m.order[t*3+2].to_u64()]
+        let up = b.sub(a).cross(c.sub(a)).y
+        assert up > 0.0 && a.y == 0.5 && b.y == 0.5 && c.y == 0.5
+        area += up*0.5
+    }
+    assert (area-14400.0).abs() < 0.1
+}
+
+/// Long dry strokes interrupted by small flecks break up the river. The
+/// pattern is seamless in both directions and the shadow still follows boxes.
+pub fn river_print() -> Material {
+    let n = 1024u64
+    let pixels: Vec<u8> = Vec.with_capacity(n*n*4)
+    for y in 0..n { for x in 0..n {
+        let (u,v) = (x.to_f32()/n.to_f32(), y.to_f32()/n.to_f32())
+        let line = v*91.0 + 0.24*std.f32.sin(6.2831853*(u*3.0+v*2.0)) + 0.115*std.f32.sin(6.2831853*(u*7.0-v*3.0))
+        let k = line.floor().to_i64()
+        let row = ((k+91)%91).to_u64()
+        let f = line-line.floor()
+        let strength = fiber(row,4,811)
+        let local = (u*7.0+fiber(row,1,35))%1.0
+        let dx = (local-0.5).abs()
+        let power = 0.5-dx*1.3
+        let left = fiber((u*7.0+fiber(row,1,35)).floor().to_u64()%7,row,7)
+        let a = (f-0.5+0.025*fiber(x,y,2)).abs()
+        let mark = a<power*(0.048+0.24*strength) && left>0.52 && (strength>0.48 || left>0.88)
+        let c: [u8;3] = if mark { [32,31,27] } else { [248,247,242] }
+        for k in c { pixels.push(k) }
+        pixels.push(255)
+    } }
+    Material.print(Picture { width: n, height: n, pixels },0.0,0.96,0.0,82.0,0.42)
+}
+
+/// A curved horizon sits behind the playable space. The front and back
+/// halves of the sheet carry the same mountains, with exactly one red sun.
+@derive(Copy) pub struct Valley { mesh: MeshId, map: TextureId }
+
+pub fn Valley.load(mut a: Assets) -> Valley needs { std.sys.Fs } fails { BadModel } {
+    let picture = artwork("assets/timshel/valley.png")?
+    let (w,h) = (picture.width,picture.height)
+    let pixels: Vec<u8> = Vec.with_capacity(w*h*8)
+    for pass in 0..2 { for y in 0..h { for x in 0..w {
+        let i = (y*w+x)*4
+        let (r,g) = (picture.pixels[i].to_f32(),picture.pixels[i+1].to_f32())
+        let sun = (r-g)>10.0
+        let (u,v) = (x.to_f32()/w.to_f32(), y.to_f32()/h.to_f32())
+        // Taper the banks into broken, nearly horizontal slivers of ink.
+        // Vary each row's reach continuously so there are no tile edges.
+        let foot = 0.584 + 0.10*(u-0.5).abs() + 0.022*std.f32.cos(22.0*u)
+        let line = v*85.0 + 0.14*std.f32.sin(u*60.0+v*11.0)
+        let k = (line+1.0).floor().to_u64()
+        let grain = 0.095*fiber(k,3,4) + 0.038*std.f32.sin(u*70.0+61.0*fiber(k,6,9))
+        let breakup = (line-line.floor()-0.5).abs()*0.31
+        let fade = std.num.clamp((v-foot-grain+breakup)*28.0,0.0,1.0)
+        let pressure = if sun { if pass==0 { 1.0f32 } else { 0.0f32 } } else { 1.0-fade }
+        for k in 0..3u64 {
+            let paper = [248.0f32,247.0,242.0][k]
+            pixels.push((paper + pressure*(picture.pixels[i+k].to_f32()-paper)+0.5).to_u8())
+        }
+        pixels.push(255)
+    } } }
+    let mesh = Model { positions: [], normals: [], uvs: [], order: [] }
+    for j in 0..4u64 {
+        for i in 0..49u64 {
+            let u = i.to_f32()/48.0
+            let angle = (j.to_f32()+u-0.5)*1.5707963
+            let (x,z) = (std.f32.sin(angle), -std.f32.cos(angle))
+            let uv = 0.002 + 0.996*(if j%2==0 { u } else { 1.0-u })
+            let top: f32 = if j==0 { 0.0 } else { 0.5 }
+            let base = mesh.positions.len().to_u32()
+            for (y,t) in [(-2.0f32,0.497f32),(28.0f32,0.003f32)] {
+                mesh.positions.push(math.Vec3.new(90.0*x,y,90.0*z))
+                mesh.normals.push(math.Vec3.new(-x,0.0,-z))
+                mesh.uvs.push([uv,top+t])
+            }
+            if i<48 { for k in [0u32,2,3,0,3,1] { mesh.order.push(base+k) } }
+        }
+    }
+    Valley { mesh: a.add_model(mesh), map: a.add_material(Material.print(Picture { width: w, height: h*2, pixels },0.0,0.0,0.0)) }
+}
+
+pub fn Valley.draw(v: Valley, mut s: Shown) {
+    s.draws.push(Draw { mesh: v.mesh, texture: v.map, first: s.instances.len()/INSTANCE_SIZE, count: 1, shadow: false })
+    let eye = s.frame.eye
+    push_instance(mut s.instances,math.Mat4.from_translation(math.Vec3.new(eye.x,0.0,eye.z)),math.Vec3.ONE)
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Record 60 frames per second with stereo audio. Leave any previous export intact on failure.
+set -euo pipefail
+program=$1
+frames=$2
+out=$3
+if ! [[ $frames =~ ^[1-9][0-9]*$ ]]; then
+    echo "Choose a positive whole number of frames." >&2
+    exit 2
+fi
+stage=$(mktemp -d "$(dirname "$out")/.film.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+"$program" --film "$frames" 3>"$stage/audio.f32" | ffmpeg -v error -y \
+    -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 60 -i - \
+    -c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p "$stage/silent.mp4"
+# 800 stereo pairs of floats accompany every picture.
+[[ $(stat -c %s "$stage/audio.f32") == "$((frames * 800 * 2 * 4))" ]] || {
+    echo "Unexpected audio length for $out" >&2
+    exit 1
+}
+ffmpeg -v error -y -i "$stage/silent.mp4" -f f32le -ar 48000 -ac 2 -i "$stage/audio.f32" \
+    -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart "$stage/movie.mp4"
+[[ $(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$stage/movie.mp4") == "$frames" ]] || {
+    echo "Unexpected frame count for $out" >&2
+    exit 1
+}
+if [[ ${4:-} == --check-counter ]]; then
+    "$(dirname "$0")/check-counter" "$stage/movie.mp4" "$frames"
+fi
+mv -- "$stage/movie.mp4" "$out"

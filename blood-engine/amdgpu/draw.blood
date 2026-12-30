@@ -1,0 +1,409 @@
+/// Drawing triangles with the graphics engine, into memory whose rows follow each other.
+namespace amdgpu
+
+/// One of the two shaders of a drawing. `words` is how long its code is, for the hardware to read all of it early. It can be 0.
+pub struct Stage { pub program: u64, pub vectors: u32, pub data: Vec<u32>, pub words: u64 = 0 }
+/// In steps of 128 bytes, up to `most`.
+priv fn Stage.early(s: Stage, most: u32) -> u32 { std.num.min(((s.words * 4 + 127) / 128).to_u32(), most) }
+
+/// Which numbers a pixel shader wants to have in its first registers. Each has its place there, whether the others are wanted or not: `i`
+/// and `j` for the parameters in the first two, and the place of the pixel from [[PLACE_AT]] on. Each takes time to bring there.
+@derive(Copy, Eq, Show) pub struct Wants { pub parameters: bool = false, pub x: bool = false, pub y: bool = false, pub z: bool = false, pub w: bool = false }
+pub const PLACE_AT: u32 = 3
+priv fn Wants.place(w: Wants) -> u32 { (if w.x { 1u32 << 8 } else { 0 }) | (if w.y { 1u32 << 9 } else { 0 }) | (if w.z { 1u32 << 10 } else { 0 }) | (if w.w { 1u32 << 11 } else { 0 }) }
+fn Wants.bits(w: Wants) -> u32 {
+    // The hardware hangs if a pixel shader wants nothing before its place. What is least is one number about lines (7), as Mesa has it.
+    if w.parameters || w.w || w.place() == 0 { w.place() | 1 << 1 } else { w.place() | 1 << 7 }
+}
+/// What has a place, wanted or not.
+fn Wants.layout(w: Wants) -> u32 { if w.place() == 0 { 1 << 1 } else { 0xF82 } }
+
+/// The memory that is drawn to, 4 bytes for each pixel with blue first, and rows of a multiple of 256 bytes. If it `is_bright`, colors
+/// are kept as sRGB. If it `is_smooth`, each pixel has four samples, and the hardware lays it out in blocks of its own: it has
+/// [[smooth_size]] and starts at a multiple of [[BLOCK]]. A shader reads that with `textureLoad`.
+///
+/// If a smooth one has a `table`, colors are kept in fewer bytes where they are alike (DCC). It has [[table_size]] and starts at a multiple
+/// of [[BLOCK]]. Filling it with 0 makes all colors clear black.
+///
+/// If only a part of each row is `shown`, corners are placed on that part, and nothing is drawn next to it.
+@derive(Copy) pub struct Picture { pub address: u64, pub width: u32, pub height: u32, pub is_bright: bool = false, pub is_smooth: bool = false, pub table: u64 = 0, pub shown: u32 = 0 }
+/// How many pixels of a row are drawn to.
+fn Picture.across(p: Picture) -> u32 { if p.shown == 0 { p.width } else { std.num.min(p.shown, p.width) } }
+
+/// Describes a picture with four samples to a shader: `T#`.
+pub fn Picture.description(p: Picture) -> [u32; 8] requires p.is_smooth && p.is_bright && p.width > 0 && p.height > 0 && p.address % BLOCK == 0 && p.table % BLOCK == 0 {
+    let (w, h) = (p.width - 1, p.height - 1)
+    // Where levels are otherwise, it says how many samples there are (2: four of them). Blue first, and two directions with samples (14).
+    [(p.address >> 8).to_u32(), (p.address >> 40).to_u32() | 2 << 16 | SRGB8 << 20 | (w & 3) << 30, w >> 2 | h << 14, 0xF2E | 2 << 16 | SMOOTH_BLOCKS << 20 | 4 << 25 | 14 << 28, 0, 0x0040_0000
+        // How colors are put together, and where the table is.
+        if p.table == 0 { 0 } else { 0x002D_0000 }, (p.table >> 16).to_u32()]
+}
+/// `64KB_R_X`
+const SMOOTH_BLOCKS: u32 = 27
+/// Both colors and depths with four samples have blocks of 64 pixels across and down.
+pub fn smooth_size(width: u32, height: u32) -> u64 { ((width + 63) / 64).to_u64() * ((height + 63) / 64).to_u64() * BLOCK }
+/// Where the four samples are, in 16ths of a pixel from its middle.
+const SAMPLES: [(i32, i32); 4] = [(-2, -6), (6, -2), (-6, 2), (2, 6)]
+
+/// Memory for how far away each pixel is, as numbers with a point from 0 to 1. The hardware lays it out in blocks of 64 KiB, so it
+/// has [[depth_size]], or [[smooth_size]] for a picture with samples, and starts at a multiple of [[BLOCK]]. To clear it, all of it is filled with 1.
+///
+/// If it has a `table`, that says for each square of 8 pixels how near it can be, so that the hardware can skip what is behind (HTILE).
+/// It has [[table_size]], starts at a multiple of [[BLOCK]], and to clear the depth, only the table is filled, with [[FAR_AWAY]].
+@derive(Copy) pub struct Depth { pub address: u64, pub table: u64 = 0 }
+/// Everything is at 1.
+pub const FAR_AWAY: u32 = 0xFFFF_FFF0
+/// At least what the hardware needs, in whole blocks: 4 bytes for 64 pixels of a depth, or for 64 of a smooth picture.
+pub fn table_size(width: u32, height: u32) -> u64 { ((width + 1023) / 1024).to_u64() * ((height + 1023) / 1024).to_u64() * BLOCK }
+pub const BLOCK: u64 = 65536
+/// A block is 128 pixels across and down.
+pub fn depth_size(width: u32, height: u32) -> u64 { ((width + 127) / 128).to_u64() * ((height + 127) / 128).to_u64() * BLOCK }
+
+/// Describes a depth to a shader, which can only compare with it: `T#`.
+pub fn Depth.description(z: Depth, width: u32, height: u32) -> [u32; 8] requires width > 0 && height > 0 && z.address % BLOCK == 0 && z.table % BLOCK == 0 {
+    let (w, h) = (width - 1, height - 1)
+    // That the table has to be asked, and where it is.
+    let (asks, table) = if z.table == 0 { (0u32, 0u32) } else { (1u32 << 19 | 1 << 21, (z.table >> 16).to_u32()) }
+    // One number with a point, in the blocks that the depth hardware writes. Bit 25 is about borders, which nothing here has.
+    [(z.address >> 8).to_u32(), (z.address >> 40).to_u32() | DEPTH32 << 20 | (w & 3) << 30, w >> 2 | h << 14, 0x204 | DEPTH_BLOCKS << 20 | 1 << 25 | 9 << 28, 0, 0x0040_0000, asks, table]
+}
+const DEPTH32: u32 = 0x16
+const DEPTH_BLOCKS: u32 = 24
+/// Has a shader compare with the four nearest pixels of a depth, and mix the results: 1 for each that isn't nearer. `S#`.
+pub fn compare_description() -> [u32; 4] { [0x0800_3092, 0x00F0_0000, 0x0450_0000, 0] }
+
+/// Moves triangles away by `constant` of the smallest steps there are, and by `slope` times how steep they are, so that they don't
+/// darken themselves.
+@derive(Copy) pub struct Bias { pub constant: f32, pub slope: f32 }
+
+pub struct Drawing {
+    pub vertex: Stage
+    pub pixel: Stage
+    pub picture: Picture
+    pub corners: u32
+    /// Address of a triangle list of 32-bit indices, with one spare word as in Mesa.
+    /// Leave empty for consecutive vertex IDs (fullscreen triangles and text).
+    pub indices: Option<u64> = .None
+    /// How many links of four numbers go from corners to pixels.
+    pub links: u32 = 0
+    pub wants: Wants = Wants {}
+    pub uses_instance: bool = false
+    /// Memory of [[RING_SIZE]] for the links. Only without any it can be 0.
+    pub ring: u64 = 0
+    /// Only nearer samples pass. Blended surfaces test this depth but leave it unchanged.
+    pub depth: Option<Depth> = .None
+    pub bias: Option<Bias> = .None
+    /// Draws no colors, but only how far away things are. The pixel shader then has to be [[no_pixels]].
+    pub only_depth: bool = false
+    /// Leaves out triangles whose corners go around clockwise.
+    pub hides_backs: bool = false
+    /// Colors are already multiplied with how much they cover (alpha), and what is there shows through the rest.
+    pub blends: bool = false
+    /// How many copies are drawn. The vertex shader is told which one it is at.
+    pub copies: u32 = 1
+}
+
+/// A pixel shader for drawings without colors, which does nothing.
+pub fn no_pixels() -> Code { let c = Code {}; c.end(); c }
+
+/// Memory for the links, 1408 KiB for each of the two shader engines. It starts at a multiple of 64 KiB.
+pub const RING_SIZE: u64 = 0x2C_0000
+
+/// Describes the ring to the vertex shader: `V#`, as in `ac_build_attr_ring_descriptor` of Mesa.
+pub fn ring_description(address: u64, links: u32) -> [u32; 4] requires links > 0 && links < 32 && address >> 48 == 0 {
+    // Elements of 16 bytes, turned for 32 threads (3), and as large as all links of a corner.
+    [address.to_u32(), (address >> 32).to_u32() | 3 << 30 | links * 16 << 16, RING_SIZE.to_u32(), 0x0043_FFAC]
+}
+
+/// `VGT_PRIMITIVE_TYPE`, which has to be set with a packet of its own.
+priv const PRIMITIVE_TYPE: u32 = 0x242
+priv const INDEX_TYPE: u32 = 0x243
+priv const SET_WITH_INDEX: u32 = 0x7A
+
+fn set_registers(mut words: Vec<u32>, g: Group, register: u32, values: [u32]) {
+    let index = if g is .User && register == PRIMITIVE_TYPE { 1u32 } else if g is .User && register == INDEX_TYPE { 2 } else { 0 }
+    words.push(packet3(if index > 0 { SET_WITH_INDEX } else { g.packet() }, values.len().to_u32()))
+    words.push(register | index << 28)
+    for v in values { words.push(v) }
+}
+
+/// Drops what the caches have. It has to come first in commands, and [[draw]] does it itself if nothing came before.
+pub fn start(mut words: Vec<u32>) {
+    // Load nothing, and keep no shadow of what is set (`CONTEXT_CONTROL`).
+    words.push(packet3(0x28, 1)); words.push(1 << 31); words.push(1 << 31)
+    // Wait until what came before is done, and drop what the caches have (`ACQUIRE_MEM`).
+    words.push(packet3(0x58, 6))
+    for w in [0u32, std.u32.MAX, 0xFF_FFFF, 0, 0, 10, 0xC3B1] { words.push(w) }
+}
+
+/// What was drawn to before is needed next, so the caches have to be emptied into memory, and what is drawing has to end.
+@derive(Copy, Eq) pub enum After { Depth, Color }
+/// Waits within commands until everything before is drawn, as Mesa does it between passes.
+pub fn finish(mut words: Vec<u32>, a: After) {
+    // Tables of depths have a cache of their own (`FLUSH_AND_INV_DB_META`).
+    if a is .Depth { words.push(packet3(0x46, 0)); words.push(0x2C) }
+    // `RELEASE_MEM` counts up when it is done, and `ACQUIRE_MEM` waits for that.
+    words.push(packet3(0x49, 6))
+    for w in [if a is .Depth { 0x8040_F52Bu32 } else { 0x8040_F514 }, 0, 0, 0, 0, 0, 0] { words.push(w) }
+    words.push(packet3(0x58, 6))
+    for w in [0x0002_2800u32, std.u32.MAX, 0x01FF_FFFF, 0, 0, 0x8000_0000, 0] { words.push(w) }
+}
+
+/// Draws one thing after the other onto the same picture and depth. Within a pipeline
+/// only the input data changes. Finish the old pass before restarting the attribute
+/// ring on a switch, including the switch from the resolve shader to the text overlay.
+/// Starting a blended pipeline in place can intermittently lose its entire layer.
+pub fn draw(mut words: Vec<u32>, all: [Drawing]) requires are_alike(all) {
+    if all.len() == 0 { return }
+    if words.len() == 0 { start(mut words) }
+    for i in 0..all.len() {
+        let change = i == 0 || all[i].blends != all[i - 1].blends || all[i].vertex.program != all[i - 1].vertex.program || all[i].pixel.program != all[i - 1].pixel.program
+        if change {
+            if i > 0 { finish(mut words, if all[i - 1].only_depth { .Depth } else { .Color }) }
+            begin(mut words)
+            set_registers(mut words, .User, 0x446, [(all[i].ring >> 16).to_u32(), 0x0002_0015])
+            prepare(mut words, all[i])
+        }
+        if all[i].indices is .Some(_) && (change || all[i - 1].indices.is_none()) {
+            set_registers(mut words, .User, INDEX_TYPE, [1])
+        }
+        one(mut words, all[i])
+    }
+}
+
+priv fn are_alike(all: [Drawing]) -> bool {
+    for d in all {
+        if d.picture.address != all[0].picture.address || d.only_depth != all[0].only_depth || d.ring != all[0].ring { return false }
+        if d.indices is .Some(at) && (at == 0 || at % 4 != 0 || d.corners == 0 || d.corners == std.u32.MAX) { return false }
+    }
+    true
+}
+
+/// Everything that is the same for all drawings.
+priv fn begin(mut words: Vec<u32>) {
+    // Consecutive registers in one group share a packet. The indexed primitive type stays alone.
+    let i: u64 = 0
+    while i < SETUP.len() {
+        let (g, r, v) = SETUP[i]
+        if g is .User && r == PRIMITIVE_TYPE { set_registers(mut words, g, r, [v]); i += 1; continue }
+        let start = i
+        i += 1
+        while i < SETUP.len() && SETUP[i].0 == g && SETUP[i].1 == SETUP[i - 1].1 + 1 { i += 1 }
+        words.push(packet3(g.packet(), (i - start).to_u32()))
+        words.push(r)
+        for j in start..i { words.push(SETUP[j].2) }
+    }
+}
+
+test "combining consecutive registers preserves the order and value of the recorded setup" {
+    let words: Vec<u32> = []
+    begin(mut words)
+    assert words.len() < SETUP.len() * 2
+    assert words[0] == packet3(SET_WITH_INDEX, 1) && words[1] == (PRIMITIVE_TYPE | 1 << 28)
+    let actual = registers_after(words)
+    assert actual.len() == SETUP.len()
+    for i in 0..actual.len() { assert actual[i] == SETUP[i] }
+}
+
+/// The hardware reaches this far from the middle of its screen, in pixels.
+priv const REACH: f32 = 32768.0
+/// Where the middle of its screen is put, near that of the picture. It has to be a multiple of 32.
+priv fn screen_middle(size: u32) -> u32 { std.num.min(size / 2 / 32 * 32, 8160) }
+/// How many times the picture fits into what the hardware reaches. Triangles that go further are cut.
+priv fn guard(size: u32) -> f32 { let half_ = size.to_f32() * 0.5; (REACH - (half_ - screen_middle(size).to_f32())) / half_ }
+
+priv fn prepare(mut words: Vec<u32>, d: Drawing) requires d.picture.address % (if d.picture.is_smooth { BLOCK } else { 256 }) == 0 && (d.picture.width % 64 == 0 || d.picture.is_smooth || d.only_depth) && d.picture.width > 0 && d.picture.height > 0 && d.picture.width <= 8192 && d.picture.height <= 8192 && d.vertex.data.len() <= 16 && d.pixel.data.len() <= 16 && d.links < 32 && (match d.depth { .Some(z) => z.address % BLOCK == 0 && z.table % BLOCK == 0, .None => !d.picture.is_smooth }) && !(d.only_depth && d.picture.is_smooth) {
+    let p = d.picture
+
+    let across = p.across()
+    let size = across | p.height << 16
+    set_registers(mut words, .Context, 0x00D, [size])
+    set_registers(mut words, .Context, 0x082, [size])
+    set_registers(mut words, .Context, 0x095, [size])
+    let (half_x, half_y) = (across.to_f32() * 0.5, p.height.to_f32() * 0.5)
+    // In steps of 16 pixels.
+    set_registers(mut words, .Context, 0x08D, [screen_middle(across) / 16 | screen_middle(p.height) / 16 << 16])
+    set_registers(mut words, .Context, 0x2FA, [guard(p.height).to_bits(), 1.0f32.to_bits(), guard(across).to_bits(), 1.0f32.to_bits()])
+    set_registers(mut words, .Context, 0x10F, [half_x.to_bits(), half_x.to_bits(), (-half_y).to_bits(), half_y.to_bits()])
+    set_registers(mut words, .Context, 0x318, [(p.address >> 8).to_u32()])
+    set_registers(mut words, .Context, 0x390, [(p.address >> 40).to_u32()])
+    set_registers(mut words, .Context, 0x3B0, [p.height - 1 | (p.width - 1) << 14])
+
+    if p.is_bright {
+        set_registers(mut words, .Context, 0x1D6, [0])
+        set_registers(mut words, .Context, 0x31C, [0x0002_8E0A])
+    }
+    // Colors as they are, and one minus alpha of what is there (`SX_MRT0_BLEND_OPT` and `CB_BLEND0_CONTROL`), as in `recorded-blend.txt`.
+    set_registers(mut words, .Context, 0x1D8, [if d.blends { 0x0151_0151 } else { 0x0600_0600 }])
+    set_registers(mut words, .Context, 0x1E0, [if d.blends { 0x4000_0501 } else { 0 }])
+    if p.is_smooth {
+        // Four samples, where [[SAMPLES]] has them, for all four pixels of a square.
+        set_registers(mut words, .Context, 0x201, [0x0013_2202])
+        set_registers(mut words, .Context, 0x292, [0x23])
+        set_registers(mut words, .Context, 0x2F5, [0x3210_3210, 0x3210_3210])
+        set_registers(mut words, .Context, 0x2F8, [0x2020_C002])
+        for i in 0..4u32 { set_registers(mut words, .Context, 0x2FE + i * 4, [sample_places()]) }
+        set_registers(mut words, .Context, 0x31D, [2])
+        set_registers(mut words, .Context, 0x3B8, [0x0100_0000 | SMOOTH_BLOCKS << 14 | (if p.table != 0 { 1 << 30 } else { 0 })])
+        if p.table != 0 {
+            set_registers(mut words, .Context, 0x31E, [0x0C44_0448])
+            set_registers(mut words, .Context, 0x325, [(p.table >> 8).to_u32()])
+            set_registers(mut words, .Context, 0x3A8, [(p.table >> 40).to_u32()])
+        }
+    }
+
+    if d.depth is .Some(z) {
+        let (low, high) = ((z.address >> 8).to_u32(), (z.address >> 40).to_u32())
+        // Without a table, nothing is compressed. With one, a shader can only read a depth without samples.
+        let has_table = z.table != 0
+        let kind: u32 = match (has_table, p.is_smooth) { (false, false) => 0x8010_0183, (false, true) => 0x8010_018B, (true, false) => 0xA290_0983, (true, true) => 0xA010_018B }
+        set_registers(mut words, .Context, 0x000, [(if p.is_smooth { 0x00F0_0000 } else { 0 }) | (if has_table { 0x20 } else { 0x60 })])
+        if p.is_smooth { set_registers(mut words, .Context, 0x004, [0x0800_0100]) }
+        set_registers(mut words, .Context, 0x002, [0x0200_0000, 0])
+        set_registers(mut words, .Context, 0x005, [(z.table >> 8).to_u32()])
+        if has_table { set_registers(mut words, .Context, 0x00B, [1.0f32.to_bits()]) }
+        set_registers(mut words, .Context, 0x007, [p.width - 1 | (p.height - 1) << 16])
+        // 32 bits with a point, in blocks of 64 KiB (`64KB_Z_X`).
+        set_registers(mut words, .Context, 0x010, [kind, if has_table { 0x2010_0000 } else { 0x0010_0000 }, low, low, low, low])
+        set_registers(mut words, .Context, 0x01A, [high, high, high, high, (z.table >> 40).to_u32()])
+        set_registers(mut words, .Context, 0x2AF, [if has_table { 0x0004_0002 } else { 0 }])
+        // Test Less. Transparent layers leave depth alone, as in recorded-glass.txt.
+        set_registers(mut words, .Context, 0x200, [if d.blends { 0x0070_0712 } else { 0x0070_0716 }])
+        set_registers(mut words, .Context, 0x2DE, [0x1E9])
+    }
+
+    if d.only_depth {
+        // No target takes any color, and none is sent (`CB_DISABLE`, and `32_R` as Mesa has it for its empty shader).
+        set_registers(mut words, .Context, 0x08E, [0, 0])
+        set_registers(mut words, .Context, 0x1C5, [1])
+        set_registers(mut words, .Context, 0x1D5, [1, 0])
+        set_registers(mut words, .Context, 0x202, [0x00CC_0000])
+        set_registers(mut words, .Context, 0x31C, [0])
+    }
+    let hidden: u32 = if d.hides_backs { 2 } else { 0 }
+    set_registers(mut words, .Context, 0x205, [(if d.bias is .Some(_) { 0x3A40 } else { 0x240 }) | hidden])
+    if d.bias is .Some(b) {
+        let (slope, constant) = ((b.slope * 16.0).to_bits(), b.constant.to_bits())
+        set_registers(mut words, .Context, 0x2E0, [slope, constant, slope, constant])
+    }
+
+    for i in 0..d.links { set_registers(mut words, .Context, 0x191 + i, [i]) }
+    // How many links leave corners, or that none do.
+    set_registers(mut words, .Context, 0x1B1, [if d.links == 0 { 0x80 } else { (d.links - 1) << 1 }])
+    set_registers(mut words, .Context, 0x1B3, if d.only_depth { [0, 0x80] } else { [d.wants.bits(), d.wants.layout()] })
+    set_registers(mut words, .Context, 0x1B6, [d.links | 1 << 15])
+
+    set_registers(mut words, .Shader, 0x0C8, [(d.vertex.program >> 8).to_u32(), (d.vertex.program >> 40).to_u32()])
+    set_registers(mut words, .Shader, 0x08A, [0x002C_0000 | (d.vertex.vectors - 1) / 8, d.vertex.data.len().to_u32() << 1 | (if d.uses_instance { 3 << 16 } else { 0 })])
+    set_registers(mut words, .Shader, 0x081, [0x003F_0001 | d.vertex.early(63) << 23])
+    set_registers(mut words, .Shader, 0x008, [(d.pixel.program >> 8).to_u32(), (d.pixel.program >> 40).to_u32(), 0x002C_C000 | (d.pixel.vectors - 1) / 8, d.pixel.data.len().to_u32() << 1])
+    set_registers(mut words, .Shader, 0x001, [d.pixel.early(63) << 16])
+}
+
+/// What differs from one drawing to the next.
+priv fn one(mut words: Vec<u32>, d: Drawing) {
+    if d.vertex.data.len() > 0 { set_registers(mut words, .Shader, 0x08C, d.vertex.data) }
+    if d.pixel.data.len() > 0 { set_registers(mut words, .Shader, 0x00C, d.pixel.data) }
+    words.push(packet3(0x2F, 0)); words.push(d.copies)
+    if d.indices is .Some(at) {
+        // DRAW_INDEX_2, in words. MAX_SIZE includes the padding, INDEX_COUNT does not.
+        words.push(packet3(0x27, 4)); words.push(d.corners + 1)
+        words.push(at.to_u32()); words.push((at >> 32).to_u32())
+        words.push(d.corners); words.push(0)
+    } else {
+        words.push(packet3(0x2D, 1)); words.push(d.corners); words.push(2)
+    }
+}
+
+/// [[SAMPLES]] in a word, 4 bits for each direction.
+priv fn sample_places() -> u32 {
+    let out: u32 = 0
+    for i in 0..4u32 { let (x, y) = SAMPLES[i.to_u64()]; out = out | (x.to_u32() & 15 | (y.to_u32() & 15) << 4) << (i * 8) }
+    out
+}
+
+/// The registers that commands set, in the end. For comparing them with those of another driver.
+pub fn registers_after(words: Vec<u32>) -> Vec<(Group, u32, u32)> {
+    let out: Vec<(Group, u32, u32)> = []
+    let at: u64 = 0
+    while at < words.len() {
+        let head = words[at]
+        let count = (head >> 16 & 0x3FFF).to_u64() + 1
+        for g in [Group.User, .Context, .Shader] {
+            if head >> 30 != 3 || head >> 8 & 0xFF != g.packet() && !(g is .User && head >> 8 & 0xFF == SET_WITH_INDEX) { continue }
+            for i in 1..count {
+                let register = (words[at + 1] & 0xFFFF) + i.to_u32() - 1
+                out.retain { x => x.0 != g || x.1 != register }
+                out.push((g, register, words[at + 1 + i]))
+            }
+        }
+        at += 1 + count
+    }
+    out
+}
+
+test "the ring is described as Mesa does it" {
+    assert ring_description(0x8000_0040_0000, 1) == [0x0040_0000, 0xC010_8000, 0x002C_0000, 0x0043_FFAC]
+}
+
+test "a depth is described as Mesa does it" {
+    assert Depth { address: 0x8001_0069_0000 }.description(256, 256) == [0x0100_6900, 0xC160_0080, 0x003F_C03F, 0x9380_0204, 0, 0x0040_0000, 0, 0]
+}
+
+test "a depth with a table is described as Mesa does it" {
+    assert Depth { address: 0x8001_00F1_0000, table: 0x8001_01F1_0000 }.description(2048, 2048) == [0x0100_F100, 0xC160_0080, 0x01FF_C1FF, 0x9380_0204, 0, 0x0040_0000, 0x0028_0000, 0x8001_01F1]
+    assert table_size(2048, 2048) == 4 * BLOCK && table_size(1920, 1080) == 4 * BLOCK
+}
+
+test "a picture with samples is described as Mesa does it" {
+    assert Picture { address: 0x8001_0069_0000, width: 256, height: 256, is_bright: true, is_smooth: true }.description() == [0x0100_6900, 0xC422_0080, 0x003F_C03F, 0xE9B2_0F2E, 0, 0x0040_0000, 0, 0]
+    assert Picture { address: 0x8001_0069_0000, width: 256, height: 256, is_bright: true, is_smooth: true, table: 0x8001_0079_0000 }.description() == [0x0100_6900, 0xC422_0080, 0x003F_C03F, 0xE9B2_0F2E, 0, 0x0040_0000, 0x002D_0000, 0x8001_0079]
+    assert sample_places() == 0x622A_E6AE && smooth_size(1920, 1080) == 510 * BLOCK
+}
+
+test "how far the hardware reaches is as Mesa has it" {
+    for (size, middle, times) in [(256u32, 128u32, 0x4380_0000u32), (2048, 1024, 0x4200_0000), (1080, 512, 0x4272_84BE), (1920, 960, 0x4208_8889), (16, 0, 0x457F_F000)] { assert screen_middle(size) == middle && guard(size).to_bits() == times }
+}
+
+test "depth takes whole blocks" {
+    assert depth_size(256, 256) == 4 * BLOCK && depth_size(257, 1) == 3 * BLOCK
+}
+
+test "only what shaders are given is set between drawings" {
+    let stage = Stage { program: 4096, vectors: 8, data: [1, 2, 3] }
+    let d = Drawing { vertex: stage.clone(), pixel: stage, picture: Picture { address: 65536, width: 64, height: 64 }, corners: 3, links: 1, ring: 65536 }
+    let (once, twice): (Vec<u32>, Vec<u32>) = ([], [])
+    draw(mut once, [d.clone()])
+    draw(mut twice, [d.clone(), d])
+    // Twice three numbers after a head and a register, how many copies, and the drawing itself.
+    assert twice.len() - once.len() == 2 * 5 + 2 + 3
+}
+
+test "indexed draws match the captured Mesa packets for 300 cubes" {
+    let stage = Stage { program: 4096, vectors: 8, data: [] }
+    let d = Drawing { vertex: stage.clone(), pixel: stage, picture: Picture { address: 65536, width: 64, height: 64 }, corners: 36, indices: .Some(0xFFFF_8001_01F9_A5F0), copies: 300 }
+    let words: Vec<u32> = []
+    draw(mut words, [d])
+    let expected = [0xC001_7A00u32, 0x2000_0243, 1, 0xC000_2F00, 300, 0xC004_2700, 37, 0x01F9_A5F0, 0xFFFF_8001, 36, 0]
+    for i in 0..expected.len() { assert words[words.len() - expected.len() + i] == expected[i] }
+}
+
+test "a blend transition is identical to two complete draws with a color barrier" {
+    let stage = Stage { program: 4096, vectors: 8, data: [1, 2, 3] }
+    let solid = Drawing { vertex: stage.clone(), pixel: stage, picture: Picture { address: 65536, width: 64, height: 64 }, corners: 3, ring: 65536 }
+    let overlay = solid.clone()
+    overlay.blends = true
+    let (explicit, combined): (Vec<u32>, Vec<u32>) = ([], [])
+    draw(mut explicit, [solid.clone()])
+    finish(mut explicit, .Color)
+    draw(mut explicit, [overlay.clone()])
+    draw(mut combined, [solid, overlay])
+    assert explicit == combined
+}
+
+test "a pixel shader never wants nothing" {
+    assert Wants {}.bits() == 2
+    assert Wants { parameters: true }.bits() == 2
+    assert Wants { x: true, y: true }.bits() == 0x380 && Wants { x: true, y: true }.layout() == 0xF82
+    assert Wants { parameters: true, x: true }.bits() == 0x102
+}

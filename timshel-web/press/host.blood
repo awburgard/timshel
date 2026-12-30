@@ -1,0 +1,45 @@
+namespace press
+
+// Integer handles reference DOM nodes, paths and drawing contexts in browser.js.
+// All strings and coordinate slices are borrowed only for the import call.
+extern service Web {
+    fn find(root: i32, selector: [u8], index: i32) -> i32 = "web_find"
+    fn node(root: i32, tag: [u8]) -> i32 = "web_node"
+    fn set(id: i32, key: [u8], value: [u8]) = "web_set"
+    fn get(id: i32, key: [u8]) -> f64 = "web_get"
+    fn matches(id: i32, selector: [u8]) -> bool = "web_matches"
+    fn listen(id: i32, event: [u8], code: i32) = "web_listen"
+    fn frame(code: i32) = "web_frame"
+    fn animate(id: i32, frames: [u8], duration: f64, delay: f64, repeat: i32) = "web_animate"
+    fn surface(id: i32, w: f64, h: f64) -> i32 = "web_surface"
+    fn path(node: i32, d: [u8]) -> i32 = "web_path"
+    fn line(path: i32, x: f64, y: f64) = "web_line"
+    fn cut(ctx: i32, points: [f64]) = "web_cut"
+    fn call(id: i32, method: [u8], obj: i32, args: [f64]) = "web_call"
+    fn point(path: i32, distance: f64, vertical: bool) -> f64 = "web_point"
+    fn release(id: i32) = "web_release"
+    fn worker(canvas: i32, ready: i32, drawn: i32, failed: i32, mode: i32) = "web_worker"
+    fn pose(canvas: i32, time: f64, blend: f64, joints: bool) = "web_pose"
+    fn tick(canvas: i32, time: f64, action: i32, x: f64, y: f64) = "web_tick"
+    fn speaker(canvas: i32, mode: i32, failed: i32) = "web_speaker"
+    fn choose(canvas: i32, code: i32, limit: i32) = "web_choose"
+    fn end(canvas: i32) = "web_end"
+    fn cover(anchor: i32, link: i32) = "web_cover"
+    fn play(video: i32, link: i32, retry: i32) = "web_play"
+}
+
+fn at(root: i32, selector: str, i: i32) -> i32 needs { Web } { Web.find(root, selector, i) }
+fn find(root: i32, selector: str) -> i32 needs { Web } { at(root,selector,0) }
+fn el(selector: str) -> i32 needs { Web } { find(0,selector) }
+fn get(id: i32, key: str) -> f64 needs { Web } { Web.get(id,key) }
+fn set(id: i32, key: str, value: str) needs { Web } { Web.set(id,key,value) }
+fn bind(id: i32, event: str, code: i32) needs { Web } { Web.listen(id,event,code) }
+fn draw(ctx: i32, method: str, args: Vec<f64>) needs { Web } { Web.call(ctx,method,0,args) }
+fn op(ctx: i32, method: str) needs { Web } { Web.call(ctx,method,0,[]) }
+fn apply(ctx: i32, method: str, path: i32) needs { Web } { Web.call(ctx,method,path,[]) }
+fn reduced() -> bool needs { Web } { get(0,"reduced") > 0.0 }
+fn clamp(t: f64) -> f64 { std.num.clamp(t,0.0,1.0) }
+fn ease(t: f64) -> f64 { let u = clamp(t); u*u*(3.0-2.0*u) }
+const INK: str = "#201f1b"
+const PAPER: str = "#f8f7f2"
+const RED: str = "#c5311a"

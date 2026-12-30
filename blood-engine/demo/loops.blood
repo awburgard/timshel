@@ -1,0 +1,106 @@
+/// Loops on the GPU, compared with the emulator: `loops emulate | gpu`, and
+/// `loops endless ROUNDS [gpu]` for a loop that only the limit ends. All loops of a shader share a limit, so that none runs forever.
+namespace demo.loops
+
+priv const COMMANDS_AT: u64 = 0x1_0000_0000
+priv const PROGRAM_AT: u64 = 0x1_0010_0000
+priv const OUT_AT: u64 = 0x1_0100_0000
+priv const THREADS: u32 = 1024
+
+/// How many steps each number takes to 1, if each even one is halved and each odd one tripled plus one.
+priv const SOURCE: str = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id: vec3u) {
+    var x = id.x + 1u;
+    var count = 0u;
+    while (x > 1u) {
+        if (x % 2u == 0u) { x = x / 2u; } else { x = x * 3u + 1u; }
+        count++;
+    }
+    out[id.x] = count;
+}
+"""
+
+/// Counts, and never stops by itself.
+priv const ENDLESS: str = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id: vec3u) {
+    var count = 0u;
+    loop { count++; if (count == 0u) { break; } }
+    out[id.x] = count;
+}
+"""
+
+/// Runs a shader on the GPU, once. Answers what it wrote, or what went wrong.
+priv fn on_gpu(p: shade.Program, data: Vec<u32>, groups: u32) -> Result<(Vec<u32>, u64), str> needs { amdgpu.Kernel } fails { amdgpu.Error } {
+    let gpu = amdgpu.Gpu.open()?
+    defer gpu.close()
+    if gpu.engine_facts(.Compute)?.major != 11 || gpu.facts()?.family != 150 { return .Err("this GPU is of another generation") }
+    let commands = gpu.allocate_both(4096, COMMANDS_AT)?
+    defer gpu.free_both(commands)
+    let code = gpu.allocate_both(8192, PROGRAM_AT)?
+    defer gpu.free_both(code)
+    let out = gpu.allocate_both(4096, OUT_AT)?
+    defer gpu.free_both(out)
+    out.write(Vec.filled(THREADS.to_u64(), 0u32))
+    code.load_program(p.code)
+    let q = gpu.open_queue()?
+    defer q.close()
+    let words: Vec<u32> = []
+    amdgpu.dispatch(mut words, amdgpu.Launch { program: code, threads: p.threads, groups: (groups, 1), vectors: p.vectors, data: data.clone() })
+    let began = std.perf.now_ns()
+    let outcome = q.run(.Compute, words, commands, [code.memory, out.memory])?
+    let took = (std.perf.now_ns() - began) / 1000
+    if q.was_reset()? { return .Err("the GPU was reset") }
+    if outcome is .TimedOut { return .Err("the GPU did not finish in time") }
+    .Ok((out.read(), took))
+}
+
+priv fn endless(rounds: u32, with_gpu: bool) -> str needs { amdgpu.Kernel } fails { amdgpu.Error, shade.Error, amdgpu.Fault } {
+    let p = shade.compile(ENDLESS, rounds)?
+    let regions: Vec<amdgpu.Region> = [amdgpu.Region { address: OUT_AT, words: Vec.filled(THREADS.to_u64(), 0u32) }]
+    let data = p.data([(OUT_AT, THREADS * 4)])
+    let steps = amdgpu.emulate(amdgpu.Trial { code: p.code.words.clone(), threads: p.threads, groups: (1, 1), data: data.clone(), most_steps: 100_000_000 }, mut regions)?
+    // The round in which the limit is found to be used up counts too.
+    for i in 0..32u64 { if regions[0].words[i] != rounds + 1 { return "WRONG: the limit does not end it in the emulator" } }
+    if !with_gpu { return "ok: ended after $rounds rounds and $steps steps in the emulator" }
+    match on_gpu(p, data, 1)? {
+        .Err(why) => "WRONG: $why"
+        .Ok((words, took)) => if words == regions[0].words { "ok: ended after $rounds rounds on the GPU too, in $took us" } else { "WRONG: the GPU has other results than the emulator" }
+    }
+}
+
+priv fn go(step: str) -> str needs { amdgpu.Kernel } fails { amdgpu.Error, shade.Error, amdgpu.Fault } {
+    let p = shade.compile(SOURCE)?
+    let regions: Vec<amdgpu.Region> = [amdgpu.Region { address: OUT_AT, words: Vec.filled(THREADS.to_u64(), 0u32) }]
+    let data = p.data([(OUT_AT, THREADS * 4)])
+    let steps = amdgpu.emulate(amdgpu.Trial { code: p.code.words.clone(), threads: p.threads, groups: (THREADS / 32, 1), data: data.clone() }, mut regions)?
+    for i in 0..THREADS {
+        let (x, count) = (i + 1, 0u32)
+        while x > 1 { x = if x % 2 == 0 { x / 2 } else { x * 3 + 1 }; count += 1 }
+        if regions[0].words[i.to_u64()] != count { return "WRONG: the emulator has another result for ${i + 1}" }
+    }
+    if step == "emulate" { return "ok: ${p.loops} loop, ${p.code.words.len()} words of code, at most $steps steps for a wave, all $THREADS results right in the emulator" }
+    if step != "gpu" { return "usage: loops emulate | gpu | endless ROUNDS [gpu]" }
+    match on_gpu(p, data, THREADS / 32)? {
+        .Err(why) => "WRONG: $why"
+        .Ok((words, took)) => if words == regions[0].words { "ok: all $THREADS results are the same on the GPU and in the emulator, in $took us" } else { "WRONG: the GPU has other results than the emulator" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    provide { amdgpu.Kernel } {
+        let said = try {
+            let n: u64 = if args.len() >= 2 && args[0] == "endless" { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+            if n > 0 && n <= shade.MOST_ROUNDS.to_u64() { endless(n.to_u32(), args.len() == 3 && args[2] == "gpu")? }
+            else { go(if args.len() == 1 { args[0] } else { "" })? }
+        } catch {
+            amdgpu.Error { message, code } => "WRONG: $message (error $code)"
+            shade.Error { message } => "WRONG: $message"
+            why => "WRONG: the shader does something that it must not"
+        }
+        std.sys.Stdio.eprintln(said)
+        if said.starts_with("WRONG") { 1 } else { 0 }
+    }
+}

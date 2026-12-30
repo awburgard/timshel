@@ -1,0 +1,131 @@
+/// A second set of materials for the same skinned koi, garden and particles.
+/// All patterns follow the meshes, including moving fin rays and flexing scales.
+namespace pond
+
+priv const PAPER: u32 = 0xFFF2F7F8
+priv const INK: u32 = 0xFF1B1F20
+priv const RED: u32 = 0xFF1528AC
+priv const SUN: u32 = 0xFF1A31C5
+
+fn fish_ink(style: u64) -> engine.Material {
+    let skin = fish_paint(style)
+    let pixels: Vec<u8> = Vec.with_capacity(skin.pixels.len())
+    for y in 0..skin.height { for x in 0..skin.width {
+        let i = (y*skin.width+x)*4
+        pixels.push_u32_le(engine.koi_ink(x.to_f32()/skin.width.to_f32(),y.to_f32()/skin.height.to_f32(),skin.pixels[i],skin.pixels[i+1],style))
+    } }
+    engine.Material.print(engine.Picture { width: skin.width, height: skin.height, pixels },0.53,0.53,1.0,63.0,-0.39)
+}
+
+priv fn blossom(u: f32,t: f32,grain_: f32) -> u32 {
+    if u>0.905 { return INK }
+    let y = (t-0.5).abs()*2.0
+    if y>0.881+0.035*grain_ || u>0.83 || u<0.14 { return INK }
+    let veins = fract(7.1*t+0.8*u*y+0.043*grain_)
+    if veins<0.14 && u<0.68 || u<0.25 && y>0.35 { return RED }
+    if veins<0.29 && u<0.72 || y>0.76 || u<0.32 { return PAPER }
+    SUN
+}
+
+priv fn leaf(x: f32,y: f32,rough: f32) -> u32 {
+    let (dx,dy) = (x-0.5,y-0.5)
+    let u = 0.02+2.0*(dx*dx+dy*dy).sqrt()
+    let t = (fract(std.f32.atan2(dy,dx)/TAU)-0.026)/0.948
+    if u>0.949 || u<0.06 || t<0.013 || t>0.987 { return INK }
+    let arc = fract(t*16.0 + 0.044*sin(13.0*u))
+    let rib = (arc-0.5).abs()
+    let cuts = fract(10.0*u-1.05*rib+0.13*sin(17.0*t)+rough*0.025)
+    if u<0.1 || u>0.917+0.01*sin(t*221.0) || rib<0.058-0.046*u { return PAPER }
+    if cuts<0.088 && rib<0.47 && u<0.83+0.075*sin(t*107.0) { return PAPER }
+    if u>0.37 && fract(t*99.0+0.119*sin(u*17.0))<0.149 && sin(t*82.0+7.0*u)>0.01 { return PAPER }
+    INK
+}
+
+fn print_garden(kind: u64) -> engine.Material {
+    let n: u64 = 512
+    let pixels: Vec<u8> = Vec.with_capacity(n*n*4)
+    for j in 0..n { for i in 0..n {
+        let (u,t,r) = (i.to_f32()/n.to_f32(),j.to_f32()/n.to_f32(),grain(i/2,j/2,6))
+        let ink = if kind==0 { blossom(u,t,r) } else if kind==1 { leaf(u,t,r) } else {
+            let d = sin(t*3.14159265)
+            let x = d*cos(u*TAU)
+            let z = d*sin(u*TAU)
+            let arc = 0.21*sin(x*4.0+z*3.3) + 0.09*cos(8.6*z-3.0*x)
+            let streak = fract(11.0*z - 3.7*x + 1.35*arc + 0.075*r)
+            if streak<0.60-1.11*t+0.37*arc || (t<0.11 && x<0.0) { PAPER } else { INK }
+        }
+        pixels.push_u32_le(ink)
+    } }
+    let m = engine.Material.print(engine.Picture { width: n,height: n,pixels },if kind==0 { 0.29 } else { 0.17 },0.41,1.0,31.0,-0.48)
+    m.anisotropic = false
+    m
+}
+
+/// Broken ribbons of ink around the banks, with open paper under the school.
+fn print_water(floor: bool) -> engine.Material {
+    let n: u64 = if floor { 1536 } else { 768 }
+    let pixels: Vec<u8> = Vec.with_capacity(n*n*4)
+    for j in 0..n { for i in 0..n {
+        let (x,y) = (i.to_f32()/n.to_f32(),j.to_f32()/n.to_f32())
+        let current = y + 0.011*sin(TAU*(2.0*x+y)) + 0.004*cos(TAU*(3.0*x-3.0*y)) + 0.0017*sin(TAU*(6.0*x+4.0*y))
+        let stroke = current*(if floor { 119.0f32 } else { 55.0f32 })
+        let row = (stroke+144.0).floor().to_u64()
+        let grain_ = grain(row,19,3)
+        let gap = (fract(stroke)-0.5 + 0.06*grain(i,j,32)).abs()
+        let along = x*7.0+grain(row,67,21)
+        let power = grain(along.floor().to_u64()%7,row,50)
+        let edge = (fract(along)-0.5).abs()*2.0
+        let mark = unit(1.12-1.55*edge)
+        if floor {
+            let coast = square(2.28*(x-0.5)) + square(3.35*(y-0.5)) + 0.11*sin(17.0*x+21.0*y) + 0.035*cos(x*51.0-7.0*y)
+            let shore = smooth((coast-0.51)*1.32)
+            let swell = 0.43+0.31*sin(TAU*(x*5.0+grain_))+0.21*cos(TAU*(x*9.0+grain(row,3)))
+            let width = if power+0.15*grain_>0.86 { (0.027+0.125*grain_)*mark } else { 0.0f32 }
+            let dash = gap<width+shore*(swell*0.32+0.26*grain_)
+            pixels.push_u32_le(if dash { INK } else { PAPER })
+        } else {
+            let ink = power>0.66 && grain_>0.45
+            let width = mark*(0.096+0.11*grain_)
+            let a = if gap<width && power>0.32 { 111u32 } else { 0u32 }
+            let color = if ink { INK } else { PAPER }
+            pixels.push_u32_le((color & 0xFFFFFF) | (a<<24))
+        }
+    } }
+    let sheet = engine.Material.print(engine.Picture { width: n,height: n,pixels },0.0,if floor { 0.71 } else { 0.0 },0.0,164.0,0.43)
+    sheet.anisotropic = false
+    sheet
+}
+
+fn print_sprite(ring: bool) -> engine.Material {
+    let n: u64 = 192
+    let pixels: Vec<u8> = Vec.with_capacity(n*n*4)
+    for j in 0..n { for i in 0..n {
+        let (x,y) = (i.to_f32()/96.0-1.0,j.to_f32()/96.0-1.0)
+        let r = (x*x+y*y).sqrt()+0.005*sin(x*36.0+y*11.0)
+        let ink = if ring { (r-0.91).abs()<0.023 && x<0.72 || (r-0.69).abs()<0.015 && x> -0.42 }
+            else { (r-0.71).abs() < 0.09+0.06*y }
+        let alpha: u32 = if ink || !ring && r<0.78 { 255 } else { 0 }
+        let color = if ink { INK } else { PAPER }
+        pixels.push_u32_le((color & 0xFFFFFF) | (alpha<<24))
+    } }
+    engine.Material.print(engine.Picture { width: n,height: n,pixels },0.0,0.0,0.0)
+}
+
+test "printed lily pads keep the original shape and put the centre at a single UV" {
+    let (classic,printed) = (pad(),pad(true))
+    assert classic.positions == printed.positions && classic.order == printed.order
+    for i in 0..97u64 { assert printed.uvs[i] == [0.5,0.5] }
+    for uv in printed.uvs { for x in uv { assert x >= 0.0 && x <= 1.0 } }
+    assert leaf(0.5,0.5,0.5) == INK
+}
+
+test "each koi skin uses the same four inks as the browser fish" {
+    for style in 0..3u64 {
+        for i in 0..32u64 { for j in 0..32u64 {
+            let ink = engine.koi_ink(i.to_f32()/32.0,j.to_f32()/32.0,(i*8).to_u8(),(j*8).to_u8(),style)
+            assert ink == RED || ink == SUN || ink == INK || ink == PAPER
+        } }
+    }
+    assert engine.koi_ink(0.15,0.34,240,230,1) == SUN
+    assert engine.koi_ink(0.15,0.34,240,230,0) == PAPER
+}

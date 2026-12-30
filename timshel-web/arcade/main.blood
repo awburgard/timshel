@@ -1,0 +1,65 @@
+/// WebAssembly host. Keep game logic, editing and the camera usable in native tests.
+namespace arcade
+
+extern service Canvas {
+    fn read(mut bytes: [u8], index: i32) = "web_read"
+    fn pixels(data: [u32], width: i32, height: i32, primary: i32, remaining: i32, count: i32, phase: i32, redo: i32, opened: i32) = "web_pixels"
+    fn save(text: [u8]) = "web_save"
+    fn audio(samples: [f32], rate: i32) = "web_audio"
+}
+
+enum Session { Crates(live.Play), Pond(live.Pool) }
+
+@export("web_open")
+pub fn open(size: i32, mode: i32, extra: i32) -> u64 needs { Canvas } {
+    if size<=0 || size>4*1024*1024 { return 0 }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(),0)
+    Canvas.read(mut bytes,0)
+    if mode>=2 {
+        if extra<=0 || extra>4*1024*1024 { return 0 }
+        let actor: Vec<u8> = Vec.filled(extra.to_u64(),0)
+        Canvas.read(mut actor,1)
+        let pond = try { live.pool(bytes,actor,mode==3)? } catch { _ => return 0 }
+        return std.hot.box_new(Session.Pond(move pond))
+    }
+    let run = try { live.game(bytes,mode!=0)? } catch { _ => return 0 }
+    std.hot.box_new(Session.Crates(move run))
+}
+
+@export("web_tick")
+pub fn tick(raw: u64, seconds: f32, action: i32, x: f32, y: f32, size: i32, listen: i32) -> i32 needs { Canvas } {
+    let state = std.hot.box_take<Session>(raw)
+    let (w,h) = (live.WIDTH.to_i32(),live.HEIGHT.to_i32())
+    match move state {
+        .Crates(p) => {
+            let ok = (try p.advance(seconds,action,x,y,listen!=0)).is_ok()
+            if ok && listen!=0 {
+                let samples = p.samples()
+                if !samples.is_empty() { Canvas.audio(samples,live.SAMPLE_RATE.to_i32()) }
+            }
+            if ok { Canvas.pixels(p.frame.pixels,w,h,p.level,p.throws,p.left,p.phase,0,0) }
+            let idle = p.idle()
+            std.hot.box_put(raw,Session.Crates(move p))
+            if !ok { 0 } else if idle { 2 } else { 1 }
+        }
+        .Pond(p) => {
+            let opened = 0i32
+            if action==17 {
+                opened = -1
+                if size>0 && size<=65536 {
+                    let bytes: Vec<u8> = Vec.filled(size.to_u64(),0)
+                    Canvas.read(mut bytes,2)
+                    if p.open_file(bytes) { opened = 1 }
+                }
+            }
+            let ok = (try p.advance(seconds,action,x,y)).is_ok()
+            let editing = p.editor.active
+            if ok {
+                if action==15 { Canvas.save(p.scene.encode()) }
+                Canvas.pixels(p.frame.pixels,w,h,if p.fast { 1 } else { 0 },p.editor.history(),p.scene.objects.len().to_i32(),if p.editor.grabbing() { 1 } else { 0 },p.editor.future(),opened)
+            }
+            std.hot.box_put(raw,Session.Pond(move p))
+            if !ok { 0 } else if editing { 2 } else { 1 }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+/// Mixes sounds, and speaks the PulseAudio protocol itself to have them heard, without a sound library. PipeWire speaks it, too. Linux only.
+Package {
+    name: "sound"
+    caps: []
+    ffi: Ffi { symbols: ["socket", "connect", "send", "recv", "poll", "close"] }
+}

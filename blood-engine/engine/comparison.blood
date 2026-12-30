@@ -1,0 +1,101 @@
+/// Common offscreen checks for the native driver and CPU emulator.
+namespace engine
+
+/// Quantiles of elapsed nanoseconds, in whole microseconds. Leave the frame order intact.
+pub fn times_text(times: [u64]) -> str {
+    let s = times.to_vec()
+    let n = s.len()
+    if n == 0 { return "" }
+    s.sort()
+    "p50=${s[n / 2] / 1000} p95=${s[n * 95 / 100] / 1000} max=${s[n - 1] / 1000} us"
+}
+
+/// Both renderers start from a fresh copy of the same deterministic scene. Skip the
+/// first half-second on both and verify that the last images agree before reporting.
+pub fn benchmark<S: std.Storable>(name: str, count: u64, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) -> str needs { Drawing, amdgpu.Kernel, std.sys.Env } fails { bgpu.Error, amdgpu.Error, NotDrawn, E } {
+    let warm = 30u64
+    if count == 0 || count > std.u64.MAX - warm { fail NotDrawn { message: "invalid benchmark frame count" } }
+    let total = warm + count
+    let (reference, vk) = play_unseen<S>(1920, 1080, total, load, turn)?
+    let (picture, direct, passes) = play_bare_unseen<S>(1920, 1080, total, load, turn)?
+    if vk.len() != total || direct.len() != total { fail NotDrawn { message: "the scene ended before the measurement was complete" } }
+    let check = picture.check_rgb(reference)?
+    let lines: Vec<str> = ["$name  1920x1080  $count frames after $warm warmup frames", "  Vulkan  ${times_text(vk[warm..])}", "  Native  ${times_text(direct[warm..])}"]
+    for (i, label) in [(0u64, "prepare"), (3, "shadows"), (4, "scene"), (5, "resolve and overlay")] {
+        lines.push("    $label  ${times_text([t[i] for t in passes[warm..]])}")
+    }
+    lines.push("  $check")
+    std.text.join(lines, "\n")
+}
+
+test "timing reports ignore warmup samples and preserve the frame order" {
+    let samples = [5000000u64, 2010, 1100, 7001]
+    assert times_text(samples[1..]) == "p50=2 p95=7 max=7 us"
+    assert samples[1] == 2010 && times_text([]) == ""
+}
+
+pub fn Picture.save_png(p: Picture, path: str) needs { std.sys.Fs } fails { NotDrawn, std.sys.IoError } {
+    let png = try { image.png_encode(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.pixels.clone() })? } catch { _ => fail NotDrawn { message: "PNG encoding failed" } }
+    std.sys.Fs.write(path, png)?
+}
+
+@derive(Copy) priv struct Difference {
+    pixels: u64, changed: u64 = 0, visible: u64 = 0, peak: u32 = 0, sum: u64 = 0
+}
+
+/// Measure the largest RGB difference in each pixel. Presentation ignores the alpha channel.
+priv fn difference(a: Picture, b: Picture) -> Difference fails { NotDrawn } {
+    let n = a.pixels.len() / 4
+    if a.width == 0 || a.height == 0 || a.width != b.width || a.height != b.height ||
+        a.pixels.len() != b.pixels.len() || a.pixels.len() % 4 != 0 || n / a.width != a.height || n % a.width != 0 {
+        fail NotDrawn { message: "Expected two equally sized RGBA images" }
+    }
+    let d = Difference { pixels: n }
+    for i in 0..n {
+        let diff = 0u32
+        for k in 0..3u64 {
+            let (x, y) = (a.pixels[i * 4 + k].to_u32(), b.pixels[i * 4 + k].to_u32())
+            diff = std.num.max(diff, std.num.max(x, y) - std.num.min(x, y))
+        }
+        if diff > 0 { d.changed += 1 }
+        if diff > 8 { d.visible += 1 }
+        d.sum += diff.to_u64()
+        d.peak = std.num.max(d.peak, diff)
+    }
+    d
+}
+
+/// Compare against Vulkan after saving both images, so a failed check still leaves evidence.
+/// The emulator approximates texture filtering. Give it a wider tolerance than real hardware.
+pub fn Picture.check_rgb(p: Picture, reference: Picture, emulated: bool = false) -> str fails { NotDrawn } {
+    let d = difference(p, reference)?
+    let mean = d.sum.to_f64() / d.pixels.to_f64()
+    let report = "${d.changed} of ${d.pixels} pixels differ from Vulkan, ${d.visible} by more than 8/255, max ${d.peak}, mean ${mean.to_f32()}"
+    let accepted = if emulated { d.visible <= d.pixels / 20 && mean <= 3.0 } else { d.visible <= d.pixels / 1000 && mean <= 0.25 }
+    if !accepted { fail NotDrawn { message: "Image exceeds the comparison tolerance. $report" } }
+    report
+}
+
+test "picture checks use the largest RGB difference and ignore alpha" {
+    let a = Picture { width: 3, height: 1, pixels: Vec.filled(12, 0u8) }
+    let b = Picture { width: 3, height: 1, pixels: [0, 0, 0, 255, 8, 0, 0, 0, 1, 9, 3, 0] }
+    let d = difference(a, b)?
+    assert d.pixels == 3 && d.changed == 2 && d.visible == 1 && d.peak == 9 && d.sum == 17
+    assert (try a.check_rgb(b)).is_err()
+    assert (try a.check_rgb(Picture.solid(0, 0, 0))).is_err()
+    b.height = 3; b.width = 1
+    assert (try a.check_rgb(b)).is_err()
+}
+
+test "comparison catches a missing layer and a widespread low contrast change" {
+    let a = Picture { width: 1000, height: 1, pixels: Vec.filled(4000, 0u8) }
+    let b = a.clone()
+    b.pixels[0] = 10
+    let _ = a.check_rgb(b)?
+    b.pixels[4] = 10
+    assert (try a.check_rgb(b)).is_err()
+    let _ = a.check_rgb(b, true)?
+    b.pixels = Vec.filled(4000, 4u8)
+    assert (try a.check_rgb(b)).is_err()
+    assert (try a.check_rgb(b, true)).is_err()
+}

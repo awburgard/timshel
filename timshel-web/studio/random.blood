@@ -1,0 +1,54 @@
+namespace studio
+
+// MT19937 with a one-word seed. Keep the old print edition's 53-bit
+// uniform samples, including the rejection sampling used to place trees.
+struct Grain { state: Vec<u32>, index: u64 = 624 }
+
+fn grain(seed: u32) -> Grain {
+    let a: Vec<u32> = [19650218u32]
+    for j in 1..624 {
+        let v = a[j-1]
+        a.push((v^(v>>30)).wrapping_mul(1812433253).wrapping_add(j.to_u32()))
+    }
+    let i = 1u64
+    for k in 0..1247 {
+        let v = a[i-1]
+        if k < 624 {
+            a[i] = (a[i]^((v^(v>>30)).wrapping_mul(1664525))).wrapping_add(seed)
+        } else {
+            a[i] = (a[i]^((v^(v>>30)).wrapping_mul(1566083941))).wrapping_sub(i.to_u32())
+        }
+        i += 1
+        if i == 624 { a[0] = a[623]; i = 1 }
+    }
+    a[0] = 0x80000000
+    Grain { state: move a }
+}
+
+fn Grain.word(mut g: Grain) -> u32 {
+    if g.index == 624 {
+        for i in 0..624 {
+            let v = (g.state[i]&0x80000000) | (g.state[(i+1)%624]&0x7fffffff)
+            let twist: u32 = if (v&1) == 1 { 0x9908b0df } else { 0 }
+            g.state[i] = g.state[(i+397)%624]^(v>>1)^twist
+        }
+        g.index = 0
+    }
+    let y = g.state[g.index]
+    g.index += 1
+    y = y^(y>>11)
+    y = y^((y<<7)&0x9d2c5680)
+    y = y^((y<<15)&0xefc60000)
+    y^(y>>18)
+}
+
+fn Grain.r(mut g: Grain, lo: f64, hi: f64) -> f64 {
+    let a = (g.word()>>5).to_f64()
+    let b = (g.word()>>6).to_f64()
+    lo+(hi-lo)*((a*67108864.0+b)/9007199254740992.0)
+}
+
+test "ledge starts at the registered tuft" {
+    let g = grain(120)
+    assert (g.r(21.0,76.0)*100.0).round() == 4932.0
+}

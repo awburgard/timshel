@@ -1,0 +1,333 @@
+/// Expressions.
+namespace shade
+
+/// A function while it is written down, which it is anew for every call.
+struct Frame {
+    /// The function, or `None` for the entry point.
+    which: Option<u32>
+    values: Vec<Option<Piece>>
+    arguments: Vec<Piece>
+    /// The first register of each local variable.
+    locals: Vec<u32> = []
+    /// Where the result goes.
+    result: Vec<u32> = []
+    /// The result itself, if there is only one place where the function ends.
+    answer: Vec<Val> = []
+    ends_once: bool = false
+    /// Which threads have not returned yet, if some may do so before the end.
+    running: Option<u32> = .None
+    scopes: Vec<Scope> = []
+}
+
+fn Source.function(s: Source, which: Option<u32>) -> view bnaga.Function from { s } { if which is .Some(n) { s.m.functions[n.to_u64()] } else { s.m.entry_points[s.entry].function } }
+fn Source.type_of(s: Source, which: Option<u32>, id: bnaga.ExprId) -> bnaga.TypeInner {
+    let r = if which is .Some(n) { s.i.functions[n.to_u64()].types[id.ix.to_u64()] } else { s.i.entry_points[s.entry].types[id.ix.to_u64()] }
+    s.resolved(r)
+}
+
+priv fn literal(l: bnaga.Literal) -> Val fails { Error } {
+    match l { .F32(x) => .C(x.to_bits()), .U32(x) => .C(x), .I32(x) => .C(x.to_u32()), .Bool(x) => .C(if x { 1 } else { 0 }), _ => fail error("only numbers of 32 bits are supported") }
+}
+priv fn zeros(n: u32) -> Vec<Val> { Vec.filled(n.to_u64(), Val.C(0)) }
+
+/// The value of a constant expression.
+fn Source.constant(s: Source, e: bnaga.Exprs, id: bnaga.ExprId) -> Vec<Val> fails { Error } {
+    match e.get(id) {
+        .Literal(l) => [literal(l)?]
+        .Constant(c) => s.constant(s.m.global_exprs, s.m.constants[c.ix.to_u64()].init)?
+        .ZeroValue(ty) => zeros(s.count(s.inner(ty))?)
+        .Compose { components, .. } => { let out: Vec<Val> = []; for i in 0..components.len { for v in s.constant(e, e.item(components, i))? { out.push(v) } }; out }
+        .Splat { size, value } => Vec.filled(size.count().to_u64(), s.constant(e, value)?[0])
+        _ => fail error("this kind of constant is not supported yet")
+    }
+}
+
+fn Maker.vals(mut k: Maker, s: Source, mut f: Frame, id: bnaga.ExprId) -> Vec<Val> fails { Error } {
+    if f.values[id.ix.to_u64()].is_none() { let p = k.calculate(s, mut f, id)?; f.values[id.ix.to_u64()] = .Some(move p) }
+    match f.values[id.ix.to_u64()] { .Some(.Vals(v)) => v.clone(), _ => fail error("a pointer where a value should be") }
+}
+fn Maker.val(mut k: Maker, s: Source, mut f: Frame, id: bnaga.ExprId) -> Val fails { Error } { k.vals(s, mut f, id)?[0] }
+fn Maker.pointer(mut k: Maker, s: Source, mut f: Frame, id: bnaga.ExprId) -> Option<Place> fails { Error } {
+    if f.values[id.ix.to_u64()].is_none() { let p = k.calculate(s, mut f, id)?; f.values[id.ix.to_u64()] = .Some(move p) }
+    if f.values[id.ix.to_u64()] is .Some(.At(p)) { .Some(p) } else { .None }
+}
+
+fn Maker.calculate(mut k: Maker, s: Source, mut f: Frame, id: bnaga.ExprId) -> Piece fails { Error } {
+    let e = s.function(f.which).exprs.get(id)
+    match e {
+        .Literal(_) | .Constant(_) | .ZeroValue(_) => .Vals(s.constant(s.function(f.which).exprs, id)?)
+        .Compose { components, .. } => { let out: Vec<Val> = []; for i in 0..components.len { for v in k.vals(s, mut f, s.function(f.which).exprs.item(components, i))? { out.push(v) } }; .Vals(out) }
+        .Splat { size, value } => .Vals(Vec.filled(size.count().to_u64(), k.val(s, mut f, value)?))
+        .Swizzle { size, vector, pattern } => {
+            let v = k.vals(s, mut f, vector)?
+            let all = [pattern.x, pattern.y, pattern.z, pattern.w]
+            .Vals([v[all[i].index().to_u64()] for i in 0..size.count().to_u64()])
+        }
+        .FunctionArgument(n) => match f.arguments[n.to_u64()] { .Vals(v) => .Vals(v.clone()), .At(p) => .At(p) }
+        .LocalVariable(l) => .At(Place { ty: s.inner(s.function(f.which).locals[l.ix.to_u64()].ty), slot: .None, base: f.locals[l.ix.to_u64()] })
+        .GlobalVariable(g) => .At(k.global(s, g)?)
+        .AccessIndex { base, index } => k.element(s, mut f, base, .C(index))?
+        .Access { base, index } => { let i = k.val(s, mut f, index)?; k.element(s, mut f, base, i)? }
+        .Load { pointer } => { let .Some(p) = k.pointer(s, mut f, pointer)? else { fail error("a value where a pointer should be") }; .Vals(k.load(s, p)?) }
+        .Unary { op, expr } => {
+            let kind = s.scalar_kind(f.which, expr)?
+            let is_bool = s.type_of(f.which, expr).scalar() is .Some(x) && x.kind is .Bool
+            let v = k.vals(s, mut f, expr)?
+            .Vals([match op {
+                .Negate => if kind is .Float { k.two(.Xor, .C(SIGN), x) } else { k.two(.SubInt, .C(0), x) }
+                .LogicalNot => k.two(.Xor, .C(1), x)
+                .BitwiseNot => if is_bool { k.two(.Xor, .C(1), x) } else { k.one(.Not, x) }
+            } for x in v])
+        }
+        .Binary { op, left, right } => {
+            let (a, b) = (k.vals(s, mut f, left)?, k.vals(s, mut f, right)?)
+            .Vals(k.binary(s, op, s.type_of(f.which, left), s.type_of(f.which, right), a, b)?)
+        }
+        .Select { condition, accept, reject } => {
+            let (c, a, b) = (k.vals(s, mut f, condition)?, k.vals(s, mut f, accept)?, k.vals(s, mut f, reject)?)
+            .Vals([k.pick(c[if c.len() == 1 { 0 } else { i }], a[i], b[i]) for i in 0..a.len()])
+        }
+        .Relational { fun, argument } => {
+            let v = k.vals(s, mut f, argument)?
+            match fun {
+                .All | .Any => { let sum = v[0]; for i in 1..v.len() { sum = k.two(if fun is .All { .And } else { .Or }, sum, v[i]) }; .Vals([sum]) }
+                .IsNan => .Vals([k.compare(.Float, .NotEqual, x, x) for x in v])
+                .IsInf => .Vals([{ let size = k.two(.And, .C(~SIGN), x); k.compare(.Uint, .Equal, size, .C(0x7F80_0000)) } for x in v])
+            }
+        }
+        .As { expr, target } => {
+            let from_ = s.type_of(f.which, expr).scalar()
+            let v = k.vals(s, mut f, expr)?
+            let was_bool = from_ is .Some(x) && x.kind is .Bool
+            let (kind, to) = (s.scalar_kind(f.which, expr)?, kind_of(target)?)
+            .Vals([if target.kind is .Bool { if was_bool { x } else { k.compare(kind, .NotEqual, x, .C(0)) } }
+                else if was_bool { if to is .Float { k.pick(x, .C(ONE), .C(0)) } else { x } }
+                else if kind == to || !(kind is .Float) && !(to is .Float) { x }
+                else if to is .Float { k.one(if kind is .Int { .IntToFloat } else { .UintToFloat }, x) }
+                else { k.one(if to is .Int { .FloatToInt } else { .FloatToUint }, x) } for x in v])
+        }
+        .Bitcast { expr, .. } => .Vals(k.vals(s, mut f, expr)?)
+        .Math { fun, arg, arg1, arg2, .. } => {
+            let kind = s.scalar_kind(f.which, arg)?
+            let a = k.vals(s, mut f, arg)?
+            let b = if arg1 is .Some(x) { k.vals(s, mut f, x)? } else { [] }
+            let c = if arg2 is .Some(x) { k.vals(s, mut f, x)? } else { [] }
+            .Vals(k.math(s, fun, kind, s.type_of(f.which, arg), a, b, c)?)
+        }
+        .ArrayLength(pointer) => {
+            let .Some(p) = k.pointer(s, mut f, pointer)? else { fail error("a value where a pointer should be") }
+            let .Array { stride, .. } = p.ty else { fail error("only arrays have a length") }
+            let room = k.two(.AddInt, .C((-p.base.to_i32()).to_u32()), k.size_of(p.slot ?? 0))
+            .Vals([k.divide(room, .C(stride)).0])
+        }
+        .ImageSample { image, sampler, gather, coordinate, array_index, offset, level, depth_ref, clamp_to_edge } => {
+            if gather is .Some(_) || array_index is .Some(_) || offset is .Some(_) || clamp_to_edge { fail error("this way of reading a texture is not supported yet") }
+            let largest = match level { .Auto => false, .Zero => true, _ => fail error("this way of choosing a level is not supported yet") }
+            let texture = described(k.textures, s.binding_of(f.which, image)?)?
+            let sampler = described(k.samplers, s.binding_of(f.which, sampler)?)?
+            let at = k.vals(s, mut f, coordinate)?
+            if at.len() != 2 { fail error("only textures with two directions are supported yet") }
+            let (x, y) = (k.held(at[0]), k.held(at[1]))
+            if depth_ref is .Some(id) {
+                if !largest { fail error("comparing with a depth is only supported on its largest level: textureSampleCompareLevel") }
+                let z = k.val(s, mut f, id)?
+                let depth = k.held(z)
+                let to = k.new_register()
+                k.steps.push(.CompareDepth { to, depth, x, y, texture, sampler })
+                return .Vals([.R(to)])
+            }
+            let to = k.registers
+            k.registers += 4
+            k.steps.push(.Sample { to, x, y, texture, sampler, largest })
+            .Vals([.R(to + i) for i in 0..4u32])
+        }
+        .ImageLoad { image, coordinate, array_index, sample, level } => {
+            let .Some(which) = sample else { fail error("textureLoad is only supported on textures with several samples yet") }
+            if array_index is .Some(_) || level is .Some(_) { fail error("this way of reading a texture is not supported yet") }
+            let texture = described(k.textures, s.binding_of(f.which, image)?)?
+            let at = k.vals(s, mut f, coordinate)?
+            let number = k.val(s, mut f, which)?
+            let (x, y, number) = (k.held(at[0]), k.held(at[1]), k.held(number))
+            let to = k.registers
+            k.registers += 4
+            k.steps.push(.LoadSample { to, x, y, sample: number, texture })
+            .Vals([.R(to + i) for i in 0..4u32])
+        }
+        .ImageQuery { image, query } => {
+            if !(query is .Size { level: .None }) { fail error("only the size of a texture can be asked for yet") }
+            // It is in the description: the width in two parts, and the height, both less 1.
+            let at = described(k.textures, s.binding_of(f.which, image)?)?
+            let low = k.two(.ShiftRight, .C(30), .S(at + 1))
+            let high = k.two(.And, .C(0xFFF), .S(at + 2))
+            let high = k.two(.ShiftLeft, .C(2), high)
+            let width = k.two(.Or, low, high)
+            let height = k.two(.ShiftRight, .C(14), .S(at + 2))
+            let height = k.two(.And, .C(0x3FFF), height)
+            .Vals([k.two(.AddInt, .C(1), width), k.two(.AddInt, .C(1), height)])
+        }
+        .Override(_) => fail error("overrides are not supported yet")
+        .Derivative { .. } => fail error("only fragment shaders have derivatives")
+        .CallResult(_) => fail error("a result before its call")
+        _ => fail error("textures, atomics and rays are not supported yet")
+    }
+}
+
+/// The binding of a texture or sampler.
+priv fn Source.binding_of(s: Source, which: Option<u32>, id: bnaga.ExprId) -> bnaga.ResourceBinding fails { Error } {
+    if s.function(which).exprs.get(id) is .GlobalVariable(g) && s.m.globals[g.ix.to_u64()].binding is .Some(b) { return b }
+    fail error("textures can't be given to functions yet")
+}
+priv fn described(all: Vec<(Slot, u32)>, b: bnaga.ResourceBinding) -> u32 fails { Error } {
+    for (slot, at) in all { if slot.group == b.group && slot.binding == b.binding { return at } }
+    fail error("only pixel shaders can read textures yet")
+}
+
+priv fn Source.scalar_kind(s: Source, which: Option<u32>, id: bnaga.ExprId) -> amdgpu.Kind fails { Error } {
+    let .Some(x) = s.type_of(which, id).scalar() else { fail error("a number was expected") }
+    kind_of(x)?
+}
+
+priv fn Maker.global(mut k: Maker, s: Source, g: bnaga.GlobalId) -> Place fails { Error } {
+    let v = s.m.globals[g.ix.to_u64()]
+    let ty = s.inner(v.ty)
+    match v.space {
+        .Private => { let .Some(base) = k.privates[g.ix.to_u64()] else { fail error("a private variable without a place") }; Place { ty, slot: .None, base } }
+        .Uniform | .Storage { .. } => {
+            let .Some(b) = v.binding else { fail error("a buffer without a binding") }
+            for i in 0..k.slots.len() { if k.slots[i].group == b.group && k.slots[i].binding == b.binding { return Place { ty, slot: .Some(i.to_u32()), base: 0 } } }
+            fail error("a buffer that was not found before")
+        }
+        .WorkGroup => fail error("shared workgroup memory is not supported yet")
+        _ => fail error("textures and samplers are not supported yet")
+    }
+}
+
+/// An element of a value, or where one is.
+priv fn Maker.element(mut k: Maker, s: Source, mut f: Frame, base: bnaga.ExprId, index: Val) -> Piece fails { Error } {
+    if k.pointer(s, mut f, base)? is .Some(p) { return .At(k.enter(s, p, index)?) }
+    let v = k.vals(s, mut f, base)?
+    let ty = s.type_of(f.which, base)
+    if ty is .Struct { members, .. } && index is .C(n) {
+        let start: u32 = 0
+        for i in 0..n { start += s.count(s.inner(s.m.types.member(members, i).ty))? }
+        let size = s.count(s.inner(s.m.types.member(members, n).ty))?
+        return .Vals(v[start.to_u64()..(start + size).to_u64()].to_vec())
+    }
+    let each: u64 = match ty { .Vector { .. } => 1, .Matrix { rows, .. } => rows.count().to_u64(), .Array { base: b, .. } => s.count(s.inner(b))?.to_u64(), _ => fail error("this can't be indexed") }
+    let last = v.len() / each - 1
+    if index is .C(n) { let at = std.num.min(n.to_u64(), last) * each; return .Vals(v[at..at + each].to_vec()) }
+    let index = k.two(.MinUint, .C(last.to_u32()), index)
+    let out = v[0..each].to_vec()
+    for n in 1..last + 1 {
+        let here = k.compare(.Uint, .Equal, index, .C(n.to_u32()))
+        for i in 0..each { out[i] = k.pick(here, v[n * each + i], out[i]) }
+    }
+    .Vals(out)
+}
+
+priv fn Maker.binary(mut k: Maker, s: Source, op: bnaga.BinaryOp, left: bnaga.TypeInner, right: bnaga.TypeInner, a: Vec<Val>, b: Vec<Val>) -> Vec<Val> fails { Error } {
+    let .Some(scalar) = left.scalar() else { fail error("a number was expected") }
+    let kind = kind_of(scalar)?
+    if op is .Multiply {
+        // Matrices are stored one column after the other.
+        if left is .Matrix { rows, .. } && !(right is .Scalar(_)) {
+            let (r, inside) = (rows.count().to_u64(), a.len() / rows.count().to_u64())
+            let out: Vec<Val> = []
+            for c in 0..b.len() / inside { for i in 0..r { out.push(k.dot([a[n * r + i] for n in 0..inside], b[c * inside..(c + 1) * inside].to_vec(), true)) } }
+            return out
+        }
+        if right is .Matrix { rows, .. } && left is .Vector { .. } {
+            let r = rows.count().to_u64()
+            return [k.dot(a, b[c * r..(c + 1) * r].to_vec(), true) for c in 0..b.len() / r]
+        }
+    }
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<Val> = []
+    for i in 0..n {
+        let (x, y) = (a[if a.len() == 1 { 0 } else { i }], b[if b.len() == 1 { 0 } else { i }])
+        let is_float = kind is .Float
+        out.push(match op {
+            .Add => k.two(if is_float { .AddFloat } else { .AddInt }, x, y)
+            .Subtract => k.two(if is_float { .SubFloat } else { .SubInt }, x, y)
+            .Multiply => if is_float { k.mul(x, y) } else { k.three(.MulLow, x, y) }
+            .Divide => match kind { .Float => k.div(x, y), .Int => k.divide_signed(x, y).0, .Uint => k.divide(x, y).0 }
+            .Modulo => match kind {
+                .Float => { let q = k.div(x, y); let whole = k.one(.Truncate, q); let less = k.two(.Xor, .C(SIGN), whole); k.mad(less, y, x) }
+                .Int => k.divide_signed(x, y).1
+                .Uint => k.divide(x, y).1
+            }
+            .Equal => k.compare(kind, .Equal, x, y), .NotEqual => k.compare(kind, .NotEqual, x, y), .Less => k.compare(kind, .Less, x, y)
+            .LessEqual => k.compare(kind, .LessEqual, x, y), .Greater => k.compare(kind, .Greater, x, y), .GreaterEqual => k.compare(kind, .GreaterEqual, x, y)
+            .And | .LogicalAnd => k.two(.And, x, y), .InclusiveOr | .LogicalOr => k.two(.Or, x, y), .ExclusiveOr => k.two(.Xor, x, y)
+            // The hardware counts only the lowest 5 bits, as WGSL wants it. It takes how far first.
+            .ShiftLeft => k.two(.ShiftLeft, y, x), .ShiftRight => k.two(if kind is .Int { .ShiftRightInt } else { .ShiftRight }, y, x)
+        })
+    }
+    out
+}
+
+/// Number `i`, or the only one.
+priv fn at(v: Vec<Val>, i: u64) -> Val { v[if v.len() == 1 { 0 } else { i }] }
+/// `x * y - z * w`
+priv fn Maker.cross(mut k: Maker, x: Val, y: Val, z: Val, w: Val) -> Val { let less = k.mul(z, w); let less = k.two(.Xor, .C(SIGN), less); k.mad(x, y, less) }
+
+priv fn Maker.math(mut k: Maker, s: Source, fun: bnaga.MathFunction, kind: amdgpu.Kind, ty: bnaga.TypeInner, a: Vec<Val>, b: Vec<Val>, c: Vec<Val>) -> Vec<Val> fails { Error } {
+    let is_float = kind is .Float
+    let (low, high): (amdgpu.VectorOp, amdgpu.VectorOp) = match kind { .Float => (.MinFloat, .MaxFloat), .Int => (.MinInt, .MaxInt), .Uint => (.MinUint, .MaxUint) }
+    match fun {
+        .Dot => { return [k.dot(a, b, is_float)] }
+        .Length => { let d = k.dot(a, a, true); return [k.one(.Root, d)] }
+        .Distance => { let way = [k.sub(a[i], b[i]) for i in 0..a.len()]; let d = k.dot(way, way, true); return [k.one(.Root, d)] }
+        .Normalize => { let d = k.dot(a, a, true); let by = k.one(.ReciprocalRoot, d); return [k.mul(x, by) for x in a] }
+        .Cross => {
+            return [k.cross(a[1], b[2], a[2], b[1]), k.cross(a[2], b[0], a[0], b[2]), k.cross(a[0], b[1], a[1], b[0])]
+        }
+        .Reflect => { let d = k.dot(b, a, true); let twice = k.mul(d, f(-2.0)); return [k.mad(twice, b[i], a[i]) for i in 0..a.len()] }
+        .Transpose => { let .Matrix { rows, .. } = ty else { fail error("only matrices can be transposed") }; let r = rows.count().to_u64(); let n = a.len() / r; return [a[i % n * r + i / n] for i in 0..a.len()] }
+        .Pack4x8unorm => {
+            let sum: Val = .C(0)
+            for i in 0..4u64 { let whole = k.clamp01(a[i]); let scaled = k.mad(whole, f(255.0), .C(HALF)); let byte = k.one(.FloatToUint, scaled); let moved = k.two(.ShiftLeft, .C(i.to_u32() * 8), byte); sum = k.two(.Or, sum, moved) }
+            return [sum]
+        }
+        .Unpack4x8unorm => { return [{ let moved = k.two(.ShiftRight, .C(i * 8), a[0]); let byte = k.two(.And, .C(255), moved); let x = k.one(.UintToFloat, byte); k.mul(x, f(1.0 / 255.0)) } for i in 0..4u32] }
+        _ => {}
+    }
+    let out: Vec<Val> = []
+    for i in 0..a.len() {
+        let x = a[i]
+        out.push(match fun {
+            .Abs => match kind { .Float => k.two(.And, .C(~SIGN), x), .Int => { let less = k.two(.SubInt, .C(0), x); k.two(.MaxInt, less, x) }, .Uint => x }
+            .Min => k.two(low, x, at(b, i))
+            .Max => k.two(high, x, at(b, i))
+            .Clamp => { let y = k.two(high, x, at(b, i)); k.two(low, y, at(c, i)) }
+            .Saturate => k.clamp01(x)
+            .Sin | .Cos => { let turns = k.mul(x, f(0.15915494)); k.one(if fun is .Sin { .Sin } else { .Cos }, turns) }
+            .Tan => { let turns = k.mul(x, f(0.15915494)); let (up, along) = (k.one(.Sin, turns), k.one(.Cos, turns)); k.div(up, along) }
+            .Floor => k.one(.Floor, x), .Ceil => k.one(.Ceiling, x), .Trunc => k.one(.Truncate, x), .Round => k.one(.Round, x), .Fract => k.one(.Fraction, x)
+            .Exp2 => k.one(.Exp2, x), .Log2 => k.one(.Log2, x)
+            .Exp => { let y = k.mul(x, f(1.442695)); k.one(.Exp2, y) }
+            .Log => { let y = k.one(.Log2, x); k.mul(y, f(0.6931472)) }
+            .Pow => { let y = k.one(.Log2, x); let z = k.mul(y, at(b, i)); k.one(.Exp2, z) }
+            .Sqrt => k.one(.Root, x), .InverseSqrt => k.one(.ReciprocalRoot, x)
+            .Fma => k.mad(x, b[i], c[i])
+            .Mix => { let way = k.sub(at(b, i), x); k.mad(way, at(c, i), x) }
+            .Step => { let is_far = k.compare(.Float, .LessEqual, x, at(b, i)); k.pick(is_far, .C(ONE), .C(0)) }
+            .SmoothStep => {
+                let (from_x, whole) = (k.sub(at(c, i), x), k.sub(at(b, i), x))
+                let part = k.div(from_x, whole)
+                let t = k.clamp01(part)
+                let square = k.mul(t, t)
+                let rest = k.mad(t, f(-2.0), f(3.0))
+                k.mul(square, rest)
+            }
+            .Sign => {
+                let (more, less) = (k.compare(kind, .Greater, x, .C(0)), k.compare(kind, .Less, x, .C(0)))
+                let below = k.pick(less, if is_float { f(-1.0) } else { .C(std.u32.MAX) }, .C(0))
+                k.pick(more, if is_float { .C(ONE) } else { .C(1) }, below)
+            }
+            .Radians => k.mul(x, f(0.017453292)), .Degrees => k.mul(x, f(57.29578))
+            _ => fail error("a function of WGSL that is not supported yet")
+        })
+    }
+    out
+}

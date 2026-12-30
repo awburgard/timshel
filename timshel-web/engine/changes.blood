@@ -1,0 +1,148 @@
+/// Editing and history are independent of storage and drawing. Both the
+/// desktop and the browser feed this controller a pointer and a camera.
+namespace engine
+
+priv struct Snapshot { level: Level, index: u64 }
+@derive(Copy, Eq) priv enum Pending { None, Reload, Quit }
+pub struct Editor {
+    pub active: bool = false
+    priv index: u64 = 0
+    priv pointer: [f32; 2] = [960.0, 540.0]
+    priv pointer_width: f32 = 1920.0
+    priv undo: Vec<Snapshot> = []
+    priv redo: Vec<Snapshot> = []
+    priv walking: bool = false
+    priv dragging: bool = false
+    priv templates: Vec<Object> = []
+    priv pending: Pending = .None
+}
+pub fn Editor.new(templates: [Object] = []) -> Editor { Editor { templates: templates.to_vec() } }
+
+pub fn Editor.selection(e: Editor, l: Level) -> Option<u64> {
+    if e.active && e.index < l.objects.len() { .Some(e.index) } else { .None }
+}
+
+fn projected(frame: Frame, p: math.Vec3, wide: f32) -> Option<[f32; 2]> {
+    let clip = frame.view_proj.mul_vec4(p.extend(1.0))
+    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w { return .None }
+    .Some([(1.0 + clip.x / clip.w) * wide * 0.5, (1.0 - clip.y / clip.w) * HIGH * 0.5])
+}
+
+/// Intersect the pointer ray with a horizontal plane. Avoid jumps near the horizon.
+fn ground_at(frame: Frame, at: [f32; 2], wide: f32, y: f32) -> Option<math.Vec3> {
+    let dir = frame.ahead.add(frame.right.scale(2.0 * at[0] / wide - 1.0)).add(frame.up.scale(1.0 - 2.0 * at[1] / HIGH))
+    if dir.y.abs() < 0.001 { return .None }
+    let d = (y - frame.eye.y) / dir.y
+    if d < 0.05 || d > 200.0 { return .None }
+    .Some(frame.eye.add(dir.scale(d)))
+}
+
+fn Editor.pick(mut e: Editor, l: Level, frame: Frame, wide: f32) -> bool {
+    let best: f32 = 140.0 * 140.0
+    let found = false
+    for i in 0..l.objects.len() {
+        let o = l.objects[i]
+        if projected(frame, math.Vec3.new(o.x, o.y, o.z), wide) is .Some(at) {
+            let (x, y) = (at[0] - e.pointer[0], at[1] - e.pointer[1])
+            let d = x * x + y * y
+            if d < best { best = d; e.index = i; found = true }
+        }
+    }
+    found
+}
+
+fn Editor.record(mut e: Editor, l: Level) {
+    if e.undo.len() >= 32 { e.undo = e.undo[1..].to_vec() }
+    e.undo.push(Snapshot { level: l.clone(), index: e.index })
+    e.redo = []
+}
+
+fn Editor.restore(mut e: Editor, mut l: Level, redo: bool) -> bool {
+    let old = if redo {
+        let snap = try { e.redo.pop()? } catch { _ => return false }
+        e.undo.push(Snapshot { level: l.clone(), index: e.index })
+        snap
+    } else {
+        let snap = try { e.undo.pop()? } catch { _ => return false }
+        e.redo.push(Snapshot { level: l.clone(), index: e.index })
+        snap
+    }
+    l = move old.level
+    e.index = old.index
+    e.walking = false
+    e.dragging = false
+    true
+}
+
+fn Editor.change(mut e: Editor, mut l: Level, t: Turn, frame: Frame, capacity: u64 = MOST_INSTANCES) -> bool {
+    let n = l.objects.len()
+    let input = t.input
+    let wide = HIGH * t.width.to_f32() / t.height.to_f32()
+    if wide != e.pointer_width {
+        e.pointer[0] *= wide / e.pointer_width
+        e.pointer_width = wide
+    }
+    if input.undo || input.redo { return e.restore(mut l, input.redo) }
+    if n >= capacity && (input.place is .Some(_) || input.duplicate) { return false }
+    let before = e.pointer
+    e.pointer[0] = std.num.clamp(e.pointer[0] + input.moved[0] * HIGH / t.height.to_f32(), 0.0, wide)
+    e.pointer[1] = std.num.clamp(e.pointer[1] + input.moved[1] * HIGH / t.height.to_f32(), 0.0, HIGH)
+    if input.place is .Some(k) && k < e.templates.len() {
+        let fresh = e.templates[k].clone()
+        let .Some(p) = ground_at(frame, e.pointer, wide, fresh.y) else { return false }
+        e.record(l)
+        fresh.x = p.x; fresh.z = p.z
+        l.objects.push(move fresh)
+        e.index = n
+        e.walking = false; e.dragging = false
+        return true
+    }
+    if n == 0 { return false }
+    if !input.held || input.previous || input.next || input.duplicate || input.delete { e.dragging = false }
+    if input.fire { e.dragging = e.pick(l, frame, wide) && input.held }
+    e.index = std.num.min(e.index, n - 1)
+    if input.previous { e.index = (e.index + n - 1) % n }
+    if input.next { e.index = (e.index + 1) % n }
+    // A continuous movement is one undo step, however many pictures the window draws.
+    let drag = math.Vec3.ZERO
+    if e.dragging && !input.fire && e.pointer != before && input.moved != [0.0, 0.0] {
+        let y = l.objects[e.index].y
+        if ground_at(frame, before, wide, y) is .Some(a) && ground_at(frame, e.pointer, wide, y) is .Some(b) { drag = b.sub(a) }
+    }
+    let walking = input.walk != [0.0, 0.0, 0.0] || drag != math.Vec3.ZERO
+    let button = input.delete || input.duplicate || input.smaller || input.larger || input.confirm
+    if button || walking && (!e.walking || input.previous || input.next || input.fire) { e.record(l) }
+    e.walking = (walking || e.dragging && e.walking) && !button
+    if input.delete {
+        let others = [l.objects[i].clone() for i in 0..n if i != e.index]
+        l.objects = move others
+        e.index = if n == 1 { 0 } else { std.num.min(e.index, n - 2) }
+        return true
+    }
+    if input.duplicate {
+        let copy = l.objects[e.index].clone()
+        copy.x += 0.28
+        l.objects.push(move copy)
+        e.index = n
+        return true
+    }
+    let i = e.index
+    let changed = false
+    if input.smaller || input.larger {
+        let ratio: f32 = if input.larger { 1.1 } else { 1.0 / 1.1 }
+        l.objects[i].scale = std.num.clamp(l.objects[i].scale * ratio, 0.01, 1000.0)
+        changed = true
+    }
+    if input.confirm { l.objects[i].yaw += std.f32.PI / 12.0; changed = true }
+    if walking {
+        let right = frame.right.normalize_or_zero()
+        let flat = math.Vec3.Y.cross(right)
+        let way = right.scale(input.walk[0]).add(flat.scale(input.walk[2])).add(math.Vec3.Y.scale(input.walk[1]))
+        let dt = std.num.min(t.elapsed, 80_000_000).to_f32() / 1.0e9
+        l.objects[i].x += way.x * dt + drag.x
+        l.objects[i].y += way.y * dt
+        l.objects[i].z += way.z * dt + drag.z
+        changed = true
+    }
+    changed
+}

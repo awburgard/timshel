@@ -1,0 +1,178 @@
+/// Desktop editor controls and drawing.
+namespace engine
+
+/// Returns true if the editor consumed this turn. Saving is always explicit.
+pub fn Editor.turn(mut e: Editor, mut f: LevelFile, t: Turn, frame: Frame) -> bool needs { std.sys.Fs } {
+    if t.input.back && f.dirty {
+        if e.pending is .Quit { return false }
+        e.active = true
+        e.pending = .Quit
+        return true
+    }
+    if t.input.edit || e.active && t.input.back {
+        e.active = !e.active
+        e.pending = .None
+        e.walking = false
+        e.dragging = false
+        e.pointer_width = HIGH * t.width.to_f32() / t.height.to_f32()
+        e.pointer = [e.pointer_width * 0.5, HIGH * 0.5]
+        return true
+    }
+    if e.active && t.input.reset && f.dirty && !(e.pending is .Reload) {
+        e.pending = .Reload
+        return true
+    }
+    if f.poll(t.elapsed, e.active && t.input.reset) { e.undo = []; e.redo = []; e.walking = false; e.dragging = false }
+    if !e.active { return false }
+    let capacity = f.capacity()
+    if !t.input.reset && e.change(mut f.level, t, frame, capacity) {
+        f.dirty = if t.input.undo || t.input.redo { !f.matches_saved() } else { true }
+        f.message = if f.dirty { "Unsaved" } else { "No unsaved changes" }
+        e.pending = .None
+    } else if !t.input.reset && f.level.objects.len() >= capacity && (t.input.duplicate || t.input.place is .Some(_)) {
+        f.message = "Level full. Remove an object before adding another."
+    }
+    if t.input.reset || t.input.save || t.input.next || t.input.previous || t.input.fire { e.pending = .None }
+    if t.input.save { let _ = f.save() }
+    true
+}
+
+pub fn Editor.draw(e: Editor, f: LevelFile, frame: Frame, mut o: Overlay, font: Font, hint: str = "") {
+    if !e.active { return }
+    let print = font.printed()
+    let accent = if print { RED } else { ACCENT }
+    let primary = if print { INK } else { WHITE }
+    let name = "No selection"
+    let on_left = false
+    if e.selection(f.level) is .Some(i) {
+        let item = f.level.objects[i]
+        name = "${item.asset}   ${i + 1} / ${f.level.objects.len()}"
+        if projected(frame, math.Vec3.new(item.x, item.y, item.z), o.wide) is .Some(at) {
+            on_left = at[0] < o.wide * 0.5
+            for x in [-1.0f32, 1.0] { for y in [-1.0f32, 1.0] {
+                if print {
+                    o.panel(at[0]+26.0*x-4.0,at[1]+20.0*y-10.0,8.0,20.0,PAPER)
+                    o.panel(at[0]+20.0*x-10.0,at[1]+26.0*y-4.0,20.0,8.0,PAPER)
+                }
+                o.panel(at[0] + 26.0 * x - 2.0, at[1] + 20.0 * y - 8.0, 4.0, 16.0, accent)
+                o.panel(at[0] + 20.0 * x - 8.0, at[1] + 26.0 * y - 2.0, 16.0, 4.0, accent)
+            } }
+        }
+    }
+    let size = std.f32.min(1.0, o.wide / 1500.0)
+    let ink = if print { PAPER } else { Color { r: 0.005, g: 0.020, b: 0.025, a: 0.86 } }
+    let width = 693.0*size
+    let margin = if print { 0.0f32 } else { 28.0*size }
+    let x = if on_left { o.wide-margin-width } else { margin }
+    let indent = if print { 123.0f32 } else { 22.0f32 }
+    let room = 671.0-indent
+    let title = if print { "Garden editor    /    $name" } else { "EDIT    $name" }
+    o.panel(x,margin,width,if print { 133.0*size } else { 106.0*size },ink)
+    if print { o.seal(x+29.0*size,32.0*size,69.0*size) }
+    else { o.panel(x,margin,6.0*size,106.0*size,accent) }
+    let label_y = if print { 59.0f32 } else { 46.0f32 }
+    let title_size = if print { 36.0f32 } else { 34.0f32 }
+    o.text(font,title,x+indent*size,margin+label_y*size,std.f32.min(title_size,room/std.f32.max(font.width(title,1.0,print),1.0))*size,primary,.Left,print)
+    let message = match e.pending {
+        .Quit => "Unsaved. P saves. Esc again quits without saving."
+        .Reload => "Press R again to discard edits and reload."
+        .None => if hint != "" { hint.clone() } else if f.message == "" { f.path.clone() } else { f.message.clone() }
+    }
+    let message_y = if print { 100.0f32 } else { 83.0f32 }
+    let em = if print { 29.0f32 } else { 23.0f32 }
+    o.text(font,message,x+indent*size,margin+message_y*size,std.f32.min(em,room/std.f32.max(font.width(message,1.0),1.0))*size,accent)
+    let height = if e.templates.len() > 0 { 126.0f32 } else { 92.0f32 }
+    o.panel(0.0, HIGH - height * size, o.wide, height * size, ink)
+    if print { o.panel(0.0,HIGH-height*size,o.wide,2.5*size,INK) }
+    if e.templates.len() > 0 {
+        let keys = ["${i + 1}   ${e.templates[i].asset}" for i in 0..std.num.min(e.templates.len(), 9)]
+        let labels = "Place at cursor       ${std.text.join(keys, "        ")}"
+        o.text(font, labels, o.wide * 0.5, HIGH - 89.0 * size, std.f32.min(em, 1440.0 / font.width(labels, 1.0,print)) * size, accent, .Middle,print)
+    }
+    o.text(font, "Drag   Move       Arrows   Select       WASD   Move       Space / Shift   Lift       Q / E   Size       Enter   Turn", o.wide * 0.5, HIGH - 55.0 * size, if print { 26.0*size } else { 23.0*size }, primary, .Middle)
+    o.text(font, "N   Copy       Backspace   Delete       Z / Y   Undo / Redo       P   Save       R   Reload       Tab   Preview", o.wide * 0.5, HIGH - 21.0 * size, if print { 26.0*size } else { 23.0*size }, primary, .Middle)
+    if print {
+        o.panel(e.pointer[0]-14.0,e.pointer[1]-4.0,28.0,8.0,PAPER)
+        o.panel(e.pointer[0]-4.0,e.pointer[1]-14.0,8.0,28.0,PAPER)
+        o.panel(e.pointer[0]-12.0,e.pointer[1]-2.0,24.0,4.0,RED)
+        o.panel(e.pointer[0]-2.0,e.pointer[1]-12.0,4.0,24.0,RED)
+        return
+    }
+    o.panel(e.pointer[0] - 9.0, e.pointer[1] - 1.5, 18.0, 3.0, WHITE)
+    o.panel(e.pointer[0] - 1.5, e.pointer[1] - 9.0, 3.0, 18.0, WHITE)
+}
+
+test "editor picks in screen space, moves, copies, scales and deletes the selected object" {
+    let e = Editor { active: true }
+    let l = Level { objects: [Object { asset: "plant", x: 2.0, z: 0.0 }, Object { asset: "rock", x: 0.0, z: 0.0 }] }
+    let f = Camera { eye: math.Vec3.Z.scale(5.0) }.frame(16.0 / 9.0)
+    let t = Turn { width: 1920, height: 1080, input: Input { fire: true }, elapsed: STEP_NS }
+    assert !e.change(mut l, t, f) && e.selection(l) == .Some(1)
+    t.input = Input { duplicate: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 3 && e.index == 2
+    t.input = Input { larger: true, confirm: true, walk: [1.0, 0.0, 1.0] }
+    assert e.change(mut l, t, f) && l.objects[2].x > 0.28 && l.objects[2].scale > 1.0 && l.objects[2].z < 0.0
+    t.input = Input { delete: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 2 && e.index == 1
+    t.input = Input { undo: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 3 && e.index == 2
+    t.input = Input { redo: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 2 && e.index == 1
+    t.input = Input { walk: [1.0, 0.0, 0.0] }
+    for _ in 0..30u64 { assert e.change(mut l, t, f) }
+    assert l.objects[1].x > 0.0
+    assert e.restore(mut l, false) && l.objects[1].x == 0.0
+    t.input = Input { confirm: true }
+    assert e.change(mut l, t, f) && !e.restore(mut l, true)
+}
+
+test "a full level rejects additions without adding undo steps and still allows deletion" {
+    let pad = Object { asset: "pad", x: 0.0, y: 1.0, z: 0.0 }
+    let e = Editor.new([pad.clone()])
+    let l = Level { objects: [pad] }
+    let f = Camera { eye: math.Vec3.new(0.0, 5.0, 4.0), pitch: -std.f32.PI * 0.25 }.frame(16.0 / 9.0)
+    let t = Turn { width: 1920, height: 1080, input: Input { duplicate: true }, elapsed: STEP_NS }
+    assert !e.change(mut l, t, f, 1)
+    t.input = Input { place: .Some(0) }
+    assert !e.change(mut l, t, f, 1) && e.undo.len() == 0 && l.objects.len() == 1
+    t.input = Input { delete: true }
+    assert e.change(mut l, t, f, 1) && l.objects.len() == 0
+    t.input = Input { place: .Some(0) }
+    assert e.change(mut l, t, f, 1) && l.objects.len() == 1
+}
+
+test "new objects snap to their height and dragging them is one undo step" {
+    let e = Editor.new([Object { asset: "pad", x: 0.0, y: 1.0, z: 0.0 }])
+    e.active = true
+    let l = Level { objects: [] }
+    let f = Camera { eye: math.Vec3.new(0.0, 5.0, 4.0), pitch: -std.f32.PI * 0.25 }.frame(16.0 / 9.0)
+    let t = Turn { width: 1920, height: 1080, input: Input { place: .Some(0) }, elapsed: STEP_NS }
+    assert e.change(mut l, t, f) && l.objects.len() == 1
+    assert l.objects[0].y == 1.0 && l.objects[0].z.abs() < 0.0001
+    t.input = Input { held: true, fire: true }
+    assert !e.change(mut l, t, f) && e.dragging
+    for _ in 0..3u64 {
+        t.input = Input { held: true, moved: [14.0, -20.0] }
+        assert e.change(mut l, t, f)
+        t.input = Input { held: true }
+        assert !e.change(mut l, t, f)
+    }
+    let pos = projected(f, l.objects[0].transform().translation, 1920.0) ?? [0.0, 0.0]
+    assert (pos[0] - 1002.0).abs() < 0.001 && (pos[1] - 480.0).abs() < 0.001
+    assert e.restore(mut l, false) && l.objects[0].x == 0.0
+    t.input = Input { delete: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 0
+    t.input = Input { undo: true }
+    assert e.change(mut l, t, f) && l.objects.len() == 1
+    let horizon = Camera { eye: math.Vec3.Y }.frame(1.0)
+    assert ground_at(horizon, [540.0, 540.0], 1080.0, 0.0) is .None
+}
+
+test "resizing the editor keeps the pointer at its relative position without moving a selection" {
+    let e = Editor { active: true, pointer: [1440.0, 270.0], dragging: true }
+    let l = Level { objects: [Object { asset: "plant", x: 2.0, z: 0.0 }] }
+    let t = Turn { width: 540, height: 1080, input: Input { held: true }, elapsed: STEP_NS }
+    let f = Camera { eye: math.Vec3.new(0.0, 5.0, 4.0), pitch: -0.7 }.frame(0.5)
+    assert !e.change(mut l, t, f) && e.pointer == [405.0, 270.0]
+    assert l.objects[0].x == 2.0 && e.undo.len() == 0
+}

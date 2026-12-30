@@ -1,0 +1,25 @@
+/// What physics costs without a GPU: `tune BOXES SUB_STEPS`. The first five seconds, while boxes fall, don't count.
+namespace demo.tune
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, engine.BadModel, bbox3d.WorldError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (count, sub_steps) = (std.num.parse_u64(args[0])?, std.num.parse_i64(args[1])?.to_i32())
+        let w = demo.World.new(engine.read_glb(std.sys.Fs.read("assets/avocado.glb")?)?.grounded(demo.MODEL_SCALE), count)?
+        let (falling, settled): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0..600u64 {
+            let start = std.perf.now_ns()
+            w.step(sub_steps)?
+            let t = std.perf.now_ns() - start
+            if i < 300 { falling.push(t) } else { settled.push(t) }
+        }
+        let (low, moved) = (1000.0f32, 0.0f32)
+        for i in 0..count {
+            low = std.num.min(low, w.pose(i, 1.0).at.y)
+            moved = std.num.max(moved, w.pose(i, 1.0).at.sub(w.pose(i, 0.0).at).length() * 60.0)
+        }
+        falling.sort()
+        settled.sort()
+        std.sys.Stdio.write_out("boxes=$count sub_steps=$sub_steps falling p50=${falling[150] / 1000} p95=${falling[285] / 1000} max=${falling[299] / 1000} us | after p50=${settled[150] / 1000} p95=${settled[285] / 1000} us | awake=${w.awake()} lowest=$low fastest=$moved\n")?
+    }
+}

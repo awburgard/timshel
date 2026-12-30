@@ -1,0 +1,111 @@
+namespace amdgpu
+
+/// `union drm_amdgpu_gem_create`. The kernel writes the handle over the size.
+@repr(C) @derive(Copy)
+pub struct GemCreate { size: u64, alignment: u64 = 4096, domains: u64, flags: u64 = 0 }
+/// `struct drm_prime_handle`.
+@repr(C) @derive(Copy)
+pub struct PrimeHandle { handle: u32, flags: u32, file: i32 = -1 }
+/// `struct drm_gem_close`.
+@repr(C) @derive(Copy)
+pub struct GemClose { handle: u32, pad: u32 = 0 }
+
+/// `union drm_amdgpu_gem_mmap`. The kernel writes over all of it where in the file the memory is.
+@repr(C) @derive(Copy)
+pub struct GemMap { place: u64 }
+/// `struct drm_amdgpu_gem_va`.
+@repr(C) @derive(Copy)
+pub struct GemAddress { handle: u32, pad: u32 = 0, operation: u32, flags: u32, address: u64, offset: u64 = 0, size: u64, point: u64 = 0, out: u32 = 0, fences: u32 = 0, fence_list: u64 = 0 }
+/// `union drm_amdgpu_ctx`. The answer begins at `op`.
+@repr(C) @derive(Copy)
+pub struct ContextCall { op: u32, flags: u32 = 0, context: u32 = 0, priority: i32 = 0 }
+/// `union drm_amdgpu_cs`. The kernel writes the number of the submission over the first two.
+@repr(C) @derive(Copy)
+pub struct Submit { context: u32, list: u32 = 0, count: u32, flags: u32 = 0, chunks: u64 }
+/// `union drm_amdgpu_wait_cs`. The kernel writes over `number` whether the time ran out.
+@repr(C) @derive(Copy)
+pub struct WaitFor { number: u64, until: u64, engine: u32, instance: u32 = 0, ring: u32 = 0, context: u32 }
+/// `struct drm_amdgpu_info`, with what the questions here need of its union.
+@repr(C) @derive(Copy)
+pub struct Question { answer: u64, size: u32, query: u32, kind: u32 = 0, instance: u32 = 0, rest: u64 = 0 }
+/// `struct timespec`.
+@repr(C) @derive(Copy)
+pub struct Time { seconds: i64 = 0, nanoseconds: i64 = 0 }
+
+pub extern service Kernel {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn close(file: i32) -> i32 = "close"
+    fn gem_create(file: i32, request: u64, ...mut what: GemCreate) -> i32 fails { std.os.Errno } = "ioctl"
+    fn prime_handle_to_file(file: i32, request: u64, ...mut what: PrimeHandle) -> i32 fails { std.os.Errno } = "ioctl"
+    fn gem_close(file: i32, request: u64, ...mut what: GemClose) -> i32 fails { std.os.Errno } = "ioctl"
+    fn gem_map(file: i32, request: u64, ...mut what: GemMap) -> i32 fails { std.os.Errno } = "ioctl"
+    fn gem_address(file: i32, request: u64, ...mut what: GemAddress) -> i32 fails { std.os.Errno } = "ioctl"
+    fn context(file: i32, request: u64, ...mut what: ContextCall) -> i32 fails { std.os.Errno } = "ioctl"
+    fn submit(file: i32, request: u64, ...mut what: Submit) -> i32 fails { std.os.Errno } = "ioctl"
+    fn wait_for(file: i32, request: u64, ...mut what: WaitFor) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ask(file: i32, request: u64, ...mut what: Question) -> i32 fails { std.os.Errno } = "ioctl"
+    fn map(at: u64, bytes: u64, protection: i32, flags: i32, file: i32, offset: i64) -> u64 = "mmap"
+    fn unmap(at: u64, bytes: u64) -> i32 = "munmap"
+    fn load(@ptr mut to: [u32], from_: u64, bytes: u64) -> u64 = "memcpy"
+    fn store(to: u64, @ptr from_: [u32], bytes: u64) -> u64 = "memcpy"
+    fn store_bytes(to: u64, @ptr from_: [u8], bytes: u64) -> u64 = "memcpy"
+    fn time(clock: i32, mut now: Time) -> i32 = "clock_gettime"
+}
+
+/// The number of an ioctl of the `d` family, as `_IOC` in `asm-generic/ioctl.h` makes it. `way` is 1 to write, 3 to write and read.
+priv fn request(way: u64, number: u64, size: u64) -> u64 { way << 30 | size << 16 | 0x64 << 8 | number }
+priv const GEM_CREATE: u64 = request(3, 0x40, 32)
+priv const PRIME_HANDLE_TO_FILE: u64 = request(3, 0x2d, 12)
+priv const GEM_CLOSE: u64 = request(1, 0x09, 8)
+const GEM_MAP: u64 = request(3, 0x41, 8)
+const CONTEXT: u64 = request(3, 0x42, 16)
+const SUBMIT: u64 = request(3, 0x44, 24)
+const ASK: u64 = request(1, 0x45, 32)
+const GEM_ADDRESS: u64 = request(1, 0x48, 64)
+const WAIT_FOR: u64 = request(3, 0x49, 32)
+
+priv const READ_WRITE_CLOSE_ON_EXEC: i32 = 0x80002
+/// System memory that the GPU can reach, and memory of the GPU itself.
+const GTT: u64 = 2
+priv const VRAM: u64 = 4
+
+pub struct Error { pub message: str, pub code: i32 }
+
+/// The GPU, opened for rendering, which needs no special rights.
+@derive(Copy) pub struct Gpu { file: i32 }
+/// Memory of the GPU.
+@derive(Copy) pub struct Memory { handle: u32, pub size: u64 }
+
+pub fn Gpu.open() -> Gpu needs { Kernel } fails { Error } {
+    let file = try { Kernel.open(c"/dev/dri/renderD128", READ_WRITE_CLOSE_ON_EXEC)? } catch { std.os.Errno { code } => fail Error { message: "can't open the GPU", code } }
+    Gpu { file }
+}
+pub fn Gpu.close(g: Gpu) needs { Kernel } { let _ = Kernel.close(g.file) }
+
+/// `alignment` is where it may start in the memory of the GPU.
+pub fn Gpu.allocate(g: Gpu, size: u64, alignment: u64 = 4096) -> Memory needs { Kernel } fails { Error } {
+    let what = GemCreate { size, alignment, domains: VRAM }
+    try { let _ = Kernel.gem_create(g.file, GEM_CREATE, mut what)? } catch { std.os.Errno { code } => fail Error { message: "the GPU has no memory of this size", code } }
+    Memory { handle: what.size.to_u32(), size }
+}
+
+/// A file that stands for the memory, a DMA-buf. The memory stays as long as anyone has one. The caller closes it.
+pub fn Gpu.share(g: Gpu, m: Memory) -> i32 needs { Kernel } fails { Error } {
+    let what = PrimeHandle { handle: m.handle, flags: READ_WRITE_CLOSE_ON_EXEC.to_u32() }
+    try { let _ = Kernel.prime_handle_to_file(g.file, PRIME_HANDLE_TO_FILE, mut what)? } catch { std.os.Errno { code } => fail Error { message: "the memory can't be shared", code } }
+    what.file
+}
+
+pub fn Gpu.free(g: Gpu, m: Memory) needs { Kernel } { let _ = try Kernel.gem_close(g.file, GEM_CLOSE, mut GemClose { handle: m.handle }) }
+
+test "the numbers of the ioctls are those of the kernel" {
+    assert GEM_CREATE == 0xC020_6440
+    assert PRIME_HANDLE_TO_FILE == 0xC00C_642D
+    assert GEM_CLOSE == 0x4008_6409
+    assert GEM_MAP == 0xC008_6441
+    assert CONTEXT == 0xC010_6442
+    assert SUBMIT == 0xC018_6444
+    assert ASK == 0x4020_6445
+    assert GEM_ADDRESS == 0x4040_6448
+    assert WAIT_FOR == 0xC020_6449
+}

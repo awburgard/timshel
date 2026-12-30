@@ -1,0 +1,417 @@
+/// An assembler for the machine code of GFX 11 compute units. `tools/check-shaders` compares every instruction with LLVM's.
+///
+/// Only for GFX 11.5: earlier ones need waits after roots and reciprocals, which this leaves out.
+/// A thread has scalar registers (`S`), which its whole wave of 32 shares, and vector registers (`V`), of which each thread has its own.
+namespace amdgpu
+
+/// What an instruction reads: a register or a number. Small whole numbers and a few others fit into the instruction, and the rest
+/// come as a word after it.
+@derive(Copy, Eq) pub enum Source { S(u32), V(u32), Int(i32), Float(f32) }
+
+/// Machine code, and the same as text in the way LLVM writes it.
+///
+/// With `hints`, it says where an instruction needs what one shortly before it makes. The hardware works on other waves in the meantime
+/// then, instead of standing still. The results are the same without.
+pub struct Code { pub words: Vec<u32> = [], pub text: Vec<str> = [], pub hints: bool = false, made: Vec<Made> = [], open: Option<Open> = .None }
+/// A register that was written, and how many calculations of its kind came since: slow ones (roots and the like) count for themselves.
+@derive(Copy) struct Made { register: u32, is_slow: bool, since: u32 }
+/// The last hint, which has room for a second instruction: where it is, its line, and how many instructions came after it.
+@derive(Copy) struct Open { word: u64, line: u64, since: u32 }
+
+/// The scalar registers that say for which threads the last comparison was so, and which threads are on.
+pub const VCC: u32 = 106
+pub const EXEC: u32 = 126
+fn is_scalar(n: u32) -> bool { n <= VCC || n == EXEC }
+
+const LITERAL: u32 = 255
+const FIRST_VECTOR: u32 = 256
+/// The numbers for a turn of 1 radian, and for 0.5, 1, 2 and 4, each followed by its negative.
+const FLOATS: [(f32, u32); 9] = [(0.15915494, 248), (0.5, 240), (-0.5, 241), (1.0, 242), (-1.0, 243), (2.0, 244), (-2.0, 245), (4.0, 246), (-4.0, 247)]
+
+/// The number of a source in 9 bits, and the word that comes after if there is one.
+fn Source.encode(s: Source) -> (u32, Option<u32>) requires (match s { .S(n) => is_scalar(n), .V(n) => n < 256, _ => true }) {
+    match s {
+        .S(n) => (n, .None)
+        .V(n) => (FIRST_VECTOR + n, .None)
+        .Int(i) => if i >= 0 && i <= 64 { (128 + i.to_u32(), .None) } else if i >= -16 && i < 0 { (192 + (-i).to_u32(), .None) } else { (LITERAL, .Some(i.to_u32())) }
+        .Float(f) => {
+            if f.to_bits() == 0 { return (128, .None) }
+            for (value, number) in FLOATS { if value == f { return (number, .None) } }
+            (LITERAL, .Some(f.to_bits()))
+        }
+    }
+}
+
+/// Whether it comes as a word after the instruction.
+pub fn Source.encode_needs_word(s: Source) -> bool { s.encode().1 is .Some(_) }
+
+priv fn hex(x: u32) -> str {
+    let out = "0x"
+    for k in 0..8u32 { let d = (x >> (28 - k * 4) & 15).to_u8(); out.push_byte(if d < 10 { 48 + d } else { 87 + d }) }
+    out
+}
+
+priv fn Source.text(s: Source) -> str {
+    match s {
+        .S(n) => if n == VCC { "vcc_lo" } else if n == EXEC { "exec_lo" } else { "s$n" }
+        .V(n) => "v$n"
+        .Int(i) => if s.encode().1 is .Some(w) { hex(w) } else { "$i" }
+        .Float(f) => match s.encode() { (_, .Some(w)) => hex(w), (240, _) => "0.5", (241, _) => "-0.5", (242, _) => "1.0", (243, _) => "-1.0", (244, _) => "2.0", (245, _) => "-2.0", (246, _) => "4.0", (247, _) => "-4.0", (248, _) => "0.15915494", _ => "0" }
+    }
+}
+
+priv fn Code.put(mut c: Code, words: [u32], literal: Option<u32>, move text: str) {
+    for w in words { c.words.push(w) }
+    if literal is .Some(w) { c.words.push(w) }
+    c.text.push(text)
+    if c.open is .Some(o) { c.open = .Some(Open { word: o.word, line: o.line, since: o.since + 1 }) }
+}
+
+/// For calculations, before they are put down: `S_DELAY_ALU`, if one of these registers was only just written.
+priv fn Code.needs(mut c: Code, registers: [u32]) {
+    if !c.hints { return }
+    let (fast, slow): (u32, u32) = (NO_DELAY, NO_DELAY)
+    for m in c.made { for r in registers { if m.register == r { if m.is_slow { slow = std.num.min(slow, m.since) } else { fast = std.num.min(fast, m.since) } } } }
+    // Four calculations later a result is there anyway, and three slow ones later theirs.
+    for (since, most, first, name) in [(fast, 4u32, 1u32, "VALU_DEP_"), (slow, 3, 5, "TRANS32_DEP_")] {
+        if since >= most { continue }
+        let (number, what) = (first + since, "$name${since + 1}")
+        if c.open is .Some(o) && o.since <= 5 {
+            let skip = match o.since { 0 => "", 1 => "instskip(NEXT) | ", n => "instskip(SKIP_${n - 1}) | " }
+            c.words[o.word] = c.words[o.word] | o.since << 4 | number << 7
+            c.text[o.line] = "${c.text[o.line]} | ${skip}instid1($what)"
+            c.open = .None
+        } else {
+            c.open = .None
+            c.put([0xBF87_0000 | number], .None, "s_delay_alu instid0($what)")
+            c.open = .Some(Open { word: c.words.len() - 1, line: c.text.len() - 1, since: 0 })
+        }
+    }
+}
+priv const NO_DELAY: u32 = 99
+/// And after that, what they wrote.
+priv fn Code.makes(mut c: Code, registers: [u32], is_slow: bool = false) {
+    if !c.hints { return }
+    let kept: Vec<Made> = []
+    for m in c.made {
+        let next = Made { register: m.register, is_slow: m.is_slow, since: m.since + (if m.is_slow == is_slow { 1 } else { 0 }) }
+        let is_new = false
+        for r in registers { if r == m.register { is_new = true } }
+        if next.since < 4 && !is_new { kept.push(next) }
+    }
+    for r in registers { kept.push(Made { register: r, is_slow, since: 0 }) }
+    c.made = move kept
+}
+/// The register in a source, or one that is never written.
+priv fn Source.register(s: Source) -> u32 { match s { .V(n) => n, .S(n) => if n == VCC { PICKED } else { NOWHERE }, _ => NOWHERE } }
+/// Stands for what comparisons write, among the vector registers.
+priv const PICKED: u32 = 1000
+priv const NOWHERE: u32 = 1001
+
+/// Scalar operations on two sources, of which only one can be a literal. `AndNot` is `a & !b`. `BitField`
+/// takes as many bits of `a` as the upper half of `b` says, from the bit on that the lower half says.
+@derive(Copy, Eq) pub enum ScalarOp { Add, Sub, ShiftLeft, ShiftRight, BitField, And, Or, AndNot, Mul }
+const SCALAR_OPS: [ScalarOp; 9] = [.Add, .Sub, .ShiftLeft, .ShiftRight, .BitField, .And, .Or, .AndNot, .Mul]
+fn ScalarOp.number(o: ScalarOp) -> (u32, str) {
+    match o { .Add => (0, "s_add_u32"), .Sub => (1, "s_sub_u32"), .ShiftLeft => (8, "s_lshl_b32"), .ShiftRight => (10, "s_lshr_b32"), .BitField => (38, "s_bfe_u32"), .And => (22, "s_and_b32"), .Or => (24, "s_or_b32"), .AndNot => (34, "s_and_not1_b32"), .Mul => (44, "s_mul_i32") }
+}
+pub fn Code.scalar(mut c: Code, o: ScalarOp, to: u32, a: Source, b: Source) requires is_scalar(to) && !(a is .V(_)) && !(b is .V(_)) {
+    let (number, name) = o.number()
+    let ((x, l), (y, m)) = (a.encode(), b.encode())
+    assert l is .None || m is .None
+    c.put([2 << 30 | number << 23 | to << 16 | y << 8 | x], if l is .Some(_) { l } else { m }, "$name ${Source.S(to).text()}, ${a.text()}, ${b.text()}")
+}
+pub fn Code.scalar_move(mut c: Code, to: u32, a: Source) requires is_scalar(to) && !(a is .V(_)) {
+    let (x, l) = a.encode()
+    c.put([0x17D << 23 | to << 16 | x], l, "s_mov_b32 ${Source.S(to).text()}, ${a.text()}")
+}
+/// Keeps `EXEC` in `to`, and turns off all threads for which the last comparison was not so.
+pub fn Code.only_if(mut c: Code, to: u32) requires to < VCC { c.put([0x17D << 23 | to << 16 | 0x20 << 8 | VCC], .None, "s_and_saveexec_b32 s$to, vcc_lo") }
+/// Notes for the whole wave whether a scalar register is 0, for [[Code.jump]].
+pub fn Code.is_zero(mut c: Code, s: u32) requires s < VCC { c.put([0x17E << 23 | 6 << 16 | 128 << 8 | s], .None, "s_cmp_eq_u32 s$s, 0") }
+
+@derive(Copy, Eq) pub enum JumpIf { WasZero, AnyThread, NoThread }
+/// Jumps by this many words, counted from the next instruction.
+pub fn Code.jump(mut c: Code, when: JumpIf, by: i32) requires by >= -32768 && by <= 32767 {
+    let (number, name): (u32, str) = match when { .WasZero => (0x22, "s_cbranch_scc1"), .AnyThread => (0x26, "s_cbranch_execnz"), .NoThread => (0x25, "s_cbranch_execz") }
+    let low = by.to_u32() & 0xFFFF
+    c.put([0x17F << 23 | number << 16 | low], .None, "$name $low")
+}
+/// Waits until everything that was loaded is there.
+pub fn Code.wait(mut c: Code) { c.put([0xBF89_03F7], .None, "s_waitcnt vmcnt(0)") }
+
+/// Vector operations on any source and a vector register. In shifts, the first source is how far.
+@derive(Copy, Eq) pub enum VectorOp { AddFloat, SubFloat, MulFloat, MinFloat, MaxFloat, MinInt, MaxInt, MinUint, MaxUint, ShiftLeft, ShiftRight, ShiftRightInt, And, Or, Xor, AddInt, SubInt }
+const VECTOR_OPS: [VectorOp; 17] = [.AddFloat, .SubFloat, .MulFloat, .MinFloat, .MaxFloat, .MinInt, .MaxInt, .MinUint, .MaxUint, .ShiftLeft, .ShiftRight, .ShiftRightInt, .And, .Or, .Xor, .AddInt, .SubInt]
+fn VectorOp.number(o: VectorOp) -> (u32, str) {
+    match o {
+        .AddFloat => (3, "v_add_f32_e32"), .SubFloat => (4, "v_sub_f32_e32"), .MulFloat => (8, "v_mul_f32_e32"), .MinFloat => (15, "v_min_f32_e32"), .MaxFloat => (16, "v_max_f32_e32")
+        .MinInt => (17, "v_min_i32_e32"), .MaxInt => (18, "v_max_i32_e32"), .MinUint => (19, "v_min_u32_e32"), .MaxUint => (20, "v_max_u32_e32")
+        .ShiftLeft => (24, "v_lshlrev_b32_e32"), .ShiftRight => (25, "v_lshrrev_b32_e32"), .ShiftRightInt => (26, "v_ashrrev_i32_e32")
+        .And => (27, "v_and_b32_e32"), .Or => (28, "v_or_b32_e32"), .Xor => (29, "v_xor_b32_e32"), .AddInt => (37, "v_add_nc_u32_e32"), .SubInt => (38, "v_sub_nc_u32_e32")
+    }
+}
+pub fn Code.vector(mut c: Code, o: VectorOp, to: u32, a: Source, b: u32) requires to < 256 && b < 256 {
+    let (number, name) = o.number()
+    let (x, l) = a.encode()
+    c.needs([a.register(), b])
+    c.put([number << 25 | to << 17 | b << 9 | x], l, "$name v$to, ${a.text()}, v$b")
+    c.makes([to])
+}
+
+/// Vector operations on one source. `Sin` and `Cos` count in whole turns.
+@derive(Copy, Eq) pub enum MoveOp { Move, IntToFloat, UintToFloat, FloatToUint, FloatToInt, Fraction, Truncate, Ceiling, Round, Floor, Exp2, Log2, Reciprocal, ReciprocalRoot, Root, Sin, Cos, Not }
+const MOVE_OPS: [MoveOp; 18] = [.Move, .IntToFloat, .UintToFloat, .FloatToUint, .FloatToInt, .Fraction, .Truncate, .Ceiling, .Round, .Floor, .Exp2, .Log2, .Reciprocal, .ReciprocalRoot, .Root, .Sin, .Cos, .Not]
+fn MoveOp.number(o: MoveOp) -> (u32, str) {
+    match o {
+        .Move => (1, "v_mov_b32_e32"), .IntToFloat => (5, "v_cvt_f32_i32_e32"), .UintToFloat => (6, "v_cvt_f32_u32_e32"), .FloatToUint => (7, "v_cvt_u32_f32_e32"), .FloatToInt => (8, "v_cvt_i32_f32_e32")
+        .Fraction => (32, "v_fract_f32_e32"), .Truncate => (33, "v_trunc_f32_e32"), .Ceiling => (34, "v_ceil_f32_e32"), .Round => (35, "v_rndne_f32_e32"), .Floor => (36, "v_floor_f32_e32")
+        .Exp2 => (37, "v_exp_f32_e32"), .Log2 => (39, "v_log_f32_e32"), .Reciprocal => (42, "v_rcp_f32_e32"), .ReciprocalRoot => (46, "v_rsq_f32_e32"), .Root => (51, "v_sqrt_f32_e32")
+        .Sin => (53, "v_sin_f32_e32"), .Cos => (54, "v_cos_f32_e32"), .Not => (55, "v_not_b32_e32")
+    }
+}
+pub fn Code.move_(mut c: Code, o: MoveOp, to: u32, a: Source) requires to < 256 {
+    let (number, name) = o.number()
+    let (x, l) = a.encode()
+    c.needs([a.register()])
+    c.put([0x3F << 25 | to << 17 | number << 9 | x], l, "$name v$to, ${a.text()}")
+    c.makes([to], o is .Exp2 | .Log2 | .Reciprocal | .ReciprocalRoot | .Root | .Sin | .Cos)
+}
+
+/// Operations on two or three sources. Only one of them can be a literal, and no more than two can be different scalar registers or that.
+/// `MulAdd` is `a * b + c`, rounded once. The others leave out `c`: the lower and the upper half of a product.
+@derive(Copy, Eq) pub enum TripleOp { MulAdd, MulLow, MulHigh }
+const TRIPLE_OPS: [TripleOp; 3] = [.MulAdd, .MulLow, .MulHigh]
+fn TripleOp.number(o: TripleOp) -> (u32, str) { match o { .MulAdd => (0x213, "v_fma_f32"), .MulLow => (0x32C, "v_mul_lo_u32"), .MulHigh => (0x32D, "v_mul_hi_u32") } }
+pub fn Code.triple(mut c: Code, o: TripleOp, to: u32, a: Source, b: Source, d: Source = .Int(0)) requires to < 256 {
+    let literal: Option<u32> = .None
+    for x in [a, b, d] { if x.encode().1 is .Some(w) { assert literal is .None || literal == .Some(w); literal = .Some(w) } }
+    let (number, name) = o.number()
+    c.needs([a.register(), b.register(), d.register()])
+    c.put([0x35 << 26 | number << 16 | to, d.encode().0 << 18 | b.encode().0 << 9 | a.encode().0], literal, "$name v$to, ${a.text()}, ${b.text()}${if o is .MulAdd { ", ${d.text()}" } else { "" }}")
+    c.makes([to])
+}
+
+/// One half of an instruction that does two things at once. `AddProduct` adds `a * b` to `to`. The last three can only be the second half.
+@derive(Copy, Eq) pub enum HalfOp { AddProduct, MulFloat, AddFloat, SubFloat, Move, Pick, MaxFloat, MinFloat, AddInt, ShiftLeft, And }
+const HALF_OPS: [HalfOp; 11] = [.AddProduct, .MulFloat, .AddFloat, .SubFloat, .Move, .Pick, .MaxFloat, .MinFloat, .AddInt, .ShiftLeft, .And]
+fn HalfOp.number(o: HalfOp) -> (u32, str) {
+    match o {
+        .AddProduct => (0, "v_dual_fmac_f32"), .MulFloat => (3, "v_dual_mul_f32"), .AddFloat => (4, "v_dual_add_f32"), .SubFloat => (5, "v_dual_sub_f32"), .Move => (8, "v_dual_mov_b32"), .Pick => (9, "v_dual_cndmask_b32")
+        .MaxFloat => (10, "v_dual_max_f32"), .MinFloat => (11, "v_dual_min_f32"), .AddInt => (16, "v_dual_add_nc_u32"), .ShiftLeft => (17, "v_dual_lshlrev_b32"), .And => (18, "v_dual_and_b32")
+    }
+}
+@derive(Copy, Eq) pub struct Half { pub o: HalfOp, pub to: u32, pub a: Source, pub b: u32 = 0 }
+priv fn Half.text(h: Half) -> str { "${h.o.number().1} v${h.to}, ${h.a.text()}${if h.o is .Move { "" } else { ", v${h.b}" }}" }
+/// Whether the hardware can do both at once. Registers come from four banks, each of which gives one at a time, and results go to an even
+/// and an odd one. That neither needs what the other makes is for the caller to know, for both read before either writes.
+pub fn fit(x: Half, y: Half) -> bool {
+    if x.o.number().0 >= 16 || x.to % 2 == y.to % 2 { return false }
+    if x.a is .V(m) && y.a is .V(n) && m % 4 == n % 4 { return false }
+    if !(x.o is .Move) && !(y.o is .Move) && x.b % 4 == y.b % 4 { return false }
+    // The register that picks are made by can't be read as a number as well.
+    for h in [x, y] { if h.a is .S(n) && n >= VCC { return false } }
+    // Two in all of scalar registers and a literal, and only one literal.
+    let shared: Vec<Source> = []
+    for h in [x, y] {
+        let s = if h.a.encode().1 is .Some(w) { Source.Int(w.to_i32()) } else { h.a }
+        if (s is .S(_) || s.encode().1 is .Some(_)) && !shared.contains(s) { shared.push(s) }
+        if h.o is .Pick && !shared.contains(Source.S(VCC)) { shared.push(Source.S(VCC)) }
+    }
+    if x.a.encode().1 is .Some(m) && y.a.encode().1 is .Some(n) && m != n { return false }
+    shared.len() <= 2
+}
+pub fn Code.both(mut c: Code, x: Half, y: Half) requires x.to < 256 && y.to < 256 && x.b < 256 && y.b < 256 {
+    assert fit(x, y)
+    let ((p, l), (q, m)) = (x.a.encode(), y.a.encode())
+    c.needs([x.a.register(), y.a.register(), if x.o is .Move { NOWHERE } else { x.b }, if y.o is .Move { NOWHERE } else { y.b }, if x.o is .AddProduct { x.to } else { NOWHERE }, if y.o is .AddProduct { y.to } else { NOWHERE }, if x.o is .Pick || y.o is .Pick { PICKED } else { NOWHERE }])
+    c.put([0xC800_0000 | x.o.number().0 << 22 | y.o.number().0 << 17 | x.b << 9 | p, x.to << 24 | y.to / 2 << 17 | y.b << 9 | q], if l is .Some(_) { l } else { m }, "${x.text()} :: ${y.text()}")
+    c.makes([x.to, y.to])
+}
+
+@derive(Copy, Eq) pub enum Relation { Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual }
+@derive(Copy, Eq) pub enum Kind { Float, Int, Uint }
+const RELATIONS: [Relation; 6] = [.Less, .Equal, .LessEqual, .Greater, .NotEqual, .GreaterEqual]
+const KINDS: [Kind; 3] = [.Float, .Int, .Uint]
+fn compare_number(k: Kind, r: Relation) -> (u32, str) {
+    let (at, name): (u32, str) = match r { .Less => (1, "lt"), .Equal => (2, "eq"), .LessEqual => (3, "le"), .Greater => (4, "gt"), .NotEqual => (5, "ne"), .GreaterEqual => (6, "ge") }
+    match k {
+        // That two numbers are not equal is also so if one of them is none, which is an operation of its own.
+        .Float => if r is .NotEqual { (0x1D, "v_cmp_neq_f32_e32") } else { (0x10 + at, "v_cmp_${name}_f32_e32") }
+        .Int => (0x40 + at, "v_cmp_${name}_i32_e32")
+        .Uint => (0x48 + at, "v_cmp_${name}_u32_e32")
+    }
+}
+/// Notes for each thread whether this is so, for [[Code.pick]] and [[Code.only_if]].
+pub fn Code.compare(mut c: Code, k: Kind, r: Relation, a: Source, b: u32) requires b < 256 {
+    let (number, name) = compare_number(k, r)
+    let (x, l) = a.encode()
+    c.needs([a.register(), b])
+    c.put([0x3E << 25 | number << 17 | b << 9 | x], l, "$name vcc_lo, ${a.text()}, v$b")
+    c.makes([PICKED])
+}
+
+/// Takes `yes` in threads for which the last comparison was so, and `no` in the others.
+pub fn Code.pick(mut c: Code, to: u32, no: Source, yes: u32) requires to < 256 && yes < 256 {
+    let (x, l) = no.encode()
+    c.needs([no.register(), yes, PICKED])
+    c.put([1 << 25 | to << 17 | yes << 9 | x], l, "v_cndmask_b32_e32 v$to, ${no.text()}, v$yes, vcc_lo")
+    c.makes([to])
+}
+
+/// The most that can be added to an address within an instruction.
+pub const MOST_OFFSET: u32 = 4092
+priv fn plus(offset: u32) -> str { if offset == 0 { "" } else { " offset:$offset" } }
+/// Writes a vector register to memory, at the address in two scalar registers plus that in a vector register plus `more`.
+pub fn Code.store(mut c: Code, base: u32, offset: u32, value: u32, more: u32 = 0) requires base < 105 && base % 2 == 0 && offset < 256 && value < 256 && more <= MOST_OFFSET {
+    c.put([0x37 << 26 | 26 << 18 | 2 << 16 | more, base << 16 | value << 8 | offset], .None, "global_store_b32 v$offset, v$value, s[$base:${base + 1}]${plus(more)}")
+}
+/// Load one to four consecutive words per lane. All destinations need [[Code.wait]].
+pub fn Code.load(mut c: Code, to: u32, base: u32, offset: u32, more: u32 = 0, count: u32 = 1) requires base < 105 && base % 2 == 0 && offset < 256 && count >= 1 && count <= 4 && to <= 256 - count && more <= MOST_OFFSET {
+    let target = if count == 1 { "v$to" } else { "v[$to:${to + count - 1}]" }
+    c.put([0x37 << 26 | (19 + count) << 18 | 2 << 16 | more, to << 24 | base << 16 | offset], .None, "global_load_b${32 * count} $target, v$offset, s[$base:${base + 1}]${plus(more)}")
+}
+
+/// Where drawing shaders send what they made.
+@derive(Copy, Eq, Show) pub enum Target { Color, Position, Triangle }
+fn Target.number(t: Target) -> (u32, str) { match t { .Color => (0, "mrt0"), .Position => (12, "pos0"), .Triangle => (20, "prim") } }
+const TARGETS: [Target; 3] = [.Color, .Position, .Triangle]
+/// Sends up to four vector registers, as the last of this kind that the wave sends.
+pub fn Code.send(mut c: Code, t: Target, from_: [Option<u32>; 4]) {
+    let (number, name) = t.number()
+    let (word, on, text) = (0u32, 0u32, "")
+    for i in 0..4u32 {
+        if from_[i.to_u64()] is .Some(v) { word = word | v << (i * 8); on = on | 1 << i; text = "$text, v$v" } else { text = "$text, off" }
+    }
+    c.put([0xF800_0800 | number << 4 | on, word], .None, "exp ${name}${text[1..]} done")
+}
+/// Reads number `channel` of link `link` of the triangle, for [[Code.across]] and [[Code.down]]. `M0` has to say which triangle.
+pub fn Code.parameter(mut c: Code, to: u32, link: u32, channel: u32) requires to < 256 && link < 32 && channel < 4 {
+    let letter = match channel { 0 => "x", 1 => "y", 2 => "z", _ => "w" }
+    c.put([0xCE00_0000 | link << 10 | channel << 8 | to], .None, "lds_param_load v$to, attr$link.$letter")
+}
+/// The two halves of what a parameter is at a pixel: along the first side of the triangle by `i`, and then the second by `j`.
+pub fn Code.across(mut c: Code, to: u32, parameter: u32, i: u32) requires to < 256 && parameter < 256 && i < 256 {
+    c.needs([parameter, i])
+    c.put([0xCD00_0000 | to, (256 + parameter) << 18 | (256 + i) << 9 | 256 + parameter], .None, "v_interp_p10_f32 v$to, v$parameter, v$i, v$parameter")
+    c.makes([to])
+}
+pub fn Code.down(mut c: Code, to: u32, parameter: u32, j: u32, half_: u32) requires to < 256 && parameter < 256 && j < 256 && half_ < 256 {
+    c.needs([parameter, j, half_])
+    c.put([0xCD01_0000 | to, (256 + half_) << 18 | (256 + j) << 9 | 256 + parameter], .None, "v_interp_p2_f32 v$to, v$parameter, v$j, v$half_")
+    c.makes([to])
+}
+/// Turns on all four pixels of a square if one of them is, which [[Code.parameter]] needs.
+pub fn Code.whole_squares(mut c: Code) { c.put([0xBEFE_1C7E], .None, "s_wqm_b32 exec_lo, exec_lo") }
+pub fn Code.set_m0(mut c: Code, s: u32) requires s < VCC { c.put([0xBEFD_0000 | s], .None, "s_mov_b32 m0, s$s") }
+pub fn Code.wait_for_sent(mut c: Code) { c.put([0xBF89_FFF0], .None, "s_waitcnt expcnt(0)") }
+pub fn Code.wait_for_scalars(mut c: Code) { c.put([0xBF89_FC07], .None, "s_waitcnt lgkmcnt(0)") }
+pub fn Code.wait_for_stores(mut c: Code) { c.put([0xBC7C_0000], .None, "s_waitcnt_vscnt null, 0x0") }
+/// The number of the thread in its wave, plus a scalar register.
+pub fn Code.count_threads(mut c: Code, to: u32, plus: u32) requires to < 256 && plus < VCC {
+    c.put([0xD71F_0000 | to, 128 << 18 | plus << 9 | 193], .None, "v_mbcnt_lo_u32_b32 v$to, -1, s$plus")
+}
+/// Reads four scalar registers from memory. They are there after [[Code.wait_for_scalars]].
+pub fn Code.load_four(mut c: Code, to: u32, base: u32, more: u32 = 0) requires to % 4 == 0 && to <= 100 && base % 2 == 0 && base < VCC && more < 4096 && more % 4 == 0 {
+    c.put([0xF408_0000 | to << 6 | base / 2, 0xF800_0000 | more], .None, "s_load_b128 s[$to:${to + 3}], s[$base:${base + 1}], ${hex(more)}")
+}
+/// The same with eight.
+pub fn Code.load_eight(mut c: Code, to: u32, base: u32, more: u32 = 0) requires to % 4 == 0 && to < 97 && base % 2 == 0 && base < VCC && more < 4096 && more % 4 == 0 {
+    c.put([0xF40C_0000 | to << 6 | base / 2, 0xF800_0000 | more], .None, "s_load_b256 s[$to:${to + 7}], s[$base:${base + 1}], ${hex(more)}")
+}
+/// Reads a texture at `x` and `y` into four vector registers, which are there after [[Code.wait]]. Which level it takes follows from the
+/// other pixels of the square, or is the largest. The scalar registers from `texture` and `sampler` on describe it.
+pub fn Code.sample(mut c: Code, to: u32, x: u32, y: u32, texture: u32, sampler: u32, largest: bool) requires to < 253 && x < 256 && y < 256 && texture % 4 == 0 && texture < 97 && sampler % 4 == 0 && sampler < 100 {
+    c.put([if largest { 0xF07C_0F05 } else { 0xF06C_0F05 }, sampler / 4 << 26 | texture / 4 << 16 | to << 8 | x, y], .None,
+        "${if largest { "image_sample_lz" } else { "image_sample" }} v[$to:${to + 3}], [v$x, v$y], s[$texture:${texture + 7}], s[$sampler:${sampler + 3}] dmask:0xf dim:SQ_RSRC_IMG_2D")
+}
+/// Writes to the ring that links vertices and pixels, which the four registers from `ring` on describe.
+pub fn Code.store_link(mut c: Code, value: u32, index: u32, ring: u32, start: u32, more: u32) requires value < 256 && index < 256 && ring % 4 == 0 && ring < 100 && start < VCC && more < 4096 {
+    c.put([0xE068_0000 | more, start << 24 | 0x80_0000 | ring / 4 << 16 | value << 8 | index], .None, "buffer_store_b32 v$value, v$index, s[$ring:${ring + 3}], s$start idxen${plus(more)}")
+}
+/// Two numbers with a point in half the size each.
+pub fn Code.halves(mut c: Code, to: u32, low: u32, high: u32) requires to < 256 && low < 256 && high < 256 {
+    c.needs([low, high])
+    c.put([0xD52F_0000 | to, 128 << 18 | (256 + high) << 9 | 256 + low], .None, "v_cvt_pk_rtz_f16_f32_e64 v$to, v$low, v$high")
+    c.makes([to])
+}
+
+/// Compares `depth` with a picture of depth at `x` and `y`. One register gets how much of the place isn't nearer, after [[Code.wait]].
+pub fn Code.compare_depth(mut c: Code, to: u32, depth: u32, x: u32, y: u32, texture: u32, sampler: u32) requires to < 256 && depth < 256 && x < 256 && y < 256 && texture % 4 == 0 && texture < 97 && sampler % 4 == 0 && sampler < 100 {
+    c.put([0xF090_0105, sampler / 4 << 26 | texture / 4 << 16 | to << 8 | depth, x | y << 8], .None,
+        "image_sample_c_lz v$to, [v$depth, v$x, v$y], s[$texture:${texture + 7}], s[$sampler:${sampler + 3}] dmask:0x1 dim:SQ_RSRC_IMG_2D")
+}
+
+/// Reads one sample of a pixel at whole numbers `x` and `y`, from a picture with four samples, into four registers after [[Code.wait]].
+pub fn Code.load_sample(mut c: Code, to: u32, x: u32, y: u32, sample: u32, texture: u32) requires to < 253 && x < 256 && y < 256 && sample < 256 && texture % 4 == 0 && texture < 97 {
+    c.put([0xF000_0F99, texture / 4 << 16 | to << 8 | x, y | sample << 8], .None, "image_load v[$to:${to + 3}], [v$x, v$y, v$sample], s[$texture:${texture + 7}] dmask:0xf dim:SQ_RSRC_IMG_2D_MSAA unorm")
+}
+
+pub fn Code.end(mut c: Code) { c.put([0xBFB0_0000], .None, "s_endpgm") }
+
+/// What the GPU reads ahead and never runs.
+const CODE_END: u32 = 0xBF9F_0000
+
+/// The text, then `--`, then the words, as `tools/check-shaders` reads them.
+pub fn Code.listing(c: Code) -> str { "${std.text.join(c.text, "\n")}\n--\n${std.text.join(["$w" for w in c.words], "\n")}\n" }
+
+/// One of each instruction with every kind of source, for `tools/check-shaders`.
+pub fn samples() -> Code {
+    let c = Code {}
+    let sources: Vec<Source> = [.S(0), .S(105), .V(0), .V(255), .S(VCC), .S(EXEC), .Int(0), .Int(64), .Int(65), .Int(-1), .Int(-16), .Int(-17), .Int(1000000), .Float(0.15915494), .Float(0.5), .Float(-1.0), .Float(4.0), .Float(3.25), .Float(-0.1)]
+    let scalars: Vec<Source> = [s for s in sources if !(s is .V(_))]
+    for o in SCALAR_OPS { for a in scalars { c.scalar(o, 7, a, .S(3)); c.scalar(o, EXEC, .S(VCC), a) } }
+    for a in scalars { c.scalar_move(9, a); c.scalar_move(EXEC, a) }
+    for o in VECTOR_OPS { for a in sources { c.vector(o, 9, a, 254) } }
+    for o in MOVE_OPS { for a in sources { c.move_(o, 200, a) } }
+    for k in KINDS { for r in RELATIONS { for a in sources { c.compare(k, r, a, 17) } } }
+    for a in sources {
+        c.pick(18, a, 19)
+        if a.encode().1 is .None { for o in TRIPLE_OPS { c.triple(o, 77, a, .V(2)); c.triple(o, 77, .V(2), a) }; c.triple(.MulAdd, 255, .S(9), .V(3), a) }
+    }
+    for more in [0u32, 4, 4092] { c.store(0, 1, 2, more); c.store(104, 255, 254, more); c.load(1, 0, 2, more); c.load(255, 104, 254, more) }
+    for n in 2..5u32 { c.load(1, 0, 7, 0, n); c.load(256 - n, 104, 0, 4092, n) }
+    for a in sources { c.triple(.MulAdd, 7, a, .V(1), .V(2)); c.triple(.MulAdd, 7, .V(1), .V(2), a); c.triple(.MulAdd, 8, .V(3), a, .S(5)) }
+    for o in HALF_OPS { for q in HALF_OPS { for a in sources {
+        let (x, y) = (Half { o, to: 6, a, b: 9 }, Half { o: q, to: 255, a: .V(6), b: 2 })
+        if o == .Move { x.b = 0 }
+        if q == .Move { y.b = 0 }
+        if fit(x, y) { c.both(x, y) }
+        let (x, y) = (Half { o, to: 7, a: .S(3), b: if o == .Move { 0 } else { 254 } }, Half { o: q, to: 4, a, b: if q == .Move { 0 } else { 1 } })
+        if fit(x, y) { c.both(x, y) }
+    } } }
+    c.only_if(7)
+    c.is_zero(8)
+    for by in [0i32, 5, -36, 32767, -32768] { c.jump(.WasZero, by); c.jump(.AnyThread, by) }
+    c.jump(.NoThread, 9)
+    c.wait()
+    for t in TARGETS { c.send(t, [.Some(1), .Some(2), .Some(3), .Some(255)]); c.send(t, [.Some(1), .Some(2), .None, .None]); c.send(t, [.Some(9), .None, .None, .None]) }
+    for link in [0u32, 1, 31] { for channel in 0..4u32 { c.parameter(200, link, channel) } }
+    c.across(5, 2, 0); c.across(255, 254, 253); c.down(5, 2, 1, 3); c.down(255, 254, 253, 252)
+    let hinted = Code { hints: true }
+    for o in MOVE_OPS { for n in 0..6u32 {
+        hinted.move_(o, 1, .V(1))
+        for k in 0..n { hinted.vector(.AddInt, 20 + k, .Int(1), 30 + k) }
+        hinted.vector(.AddFloat, 2, .V(1), 1)
+        hinted.compare(.Float, .Less, .V(2), 9)
+        hinted.pick(3, .Int(0), 1)
+    } }
+    for w in hinted.words { c.words.push(w) }
+    for t in hinted.text { c.text.push(t.clone()) }
+    c.whole_squares(); c.set_m0(2); c.wait_for_sent(); c.wait_for_scalars(); c.wait_for_stores()
+    c.count_threads(4, 3); c.load_four(12, 8); c.load_four(96, 104, 1020); c.load_eight(8, 2); c.load_eight(96, 104, 32); c.sample(8, 4, 9, 8, 4, false); c.sample(252, 255, 0, 96, 88, true); c.load_sample(0, 2, 3, 7, 0); c.load_sample(252, 255, 1, 254, 96); c.compare_depth(6, 6, 7, 8, 8, 4); c.compare_depth(255, 1, 254, 3, 96, 88); c.store_link(4, 0, 12, 5, 0); c.store_link(255, 254, 96, 90, 508); c.halves(4, 5, 6); c.halves(255, 254, 253)
+    c.end()
+    c
+}
+
+test "instructions look as LLVM makes them" {
+    let c = Code {}
+    c.scalar(.ShiftLeft, 2, .S(2), .Int(6))
+    c.vector(.And, 0, .Int(0x3FF), 0)
+    c.vector(.AddInt, 0, .S(2), 0)
+    c.vector(.ShiftLeft, 1, .Int(2), 0)
+    c.triple(.MulLow, 2, .V(0), .V(0))
+    c.store(0, 1, 2)
+    c.end()
+    assert c.words == [0x8402_8602, 0x3600_00FF, 0x3FF, 0x4A00_0002, 0x3002_0082, 0xD72C_0002, 0x0202_0100, 0xDC6A_0000, 0x0000_0201, 0xBFB0_0000]
+}

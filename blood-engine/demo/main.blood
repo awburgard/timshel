@@ -1,0 +1,150 @@
+/// Boxes on a glTF model. `demo --native` opens a window with our own GPU driver and Wayland client, `demo --portable` with Vulkan and the
+/// libraries of the system, and `demo --bench PICTURES out.png` draws without one. `--bare` does that through our own driver instead of Vulkan, and
+/// `--emulate` a small picture on the CPU, and both compare the last picture with Vulkan's.
+/// WASD, Space and Shift move, the mouse looks, a click throws a box, R starts over, Escape ends.
+namespace demo
+
+priv const BOXES: u64 = 300
+priv const MODEL: str = "assets/avocado.glb"
+
+priv const NAME: str = "Avalanche"
+
+priv const START: engine.Camera = engine.Camera { eye: math.Vec3 { x: 0.0, y: 3.4, z: 9.5 }, pitch: -0.17 }
+
+priv fn flown(c: engine.Camera, input: engine.Input, seconds: f32) -> engine.Camera {
+    let turned = c.turned(input.look)
+    let way = turned.right().scale(input.walk[0]).add(math.Vec3.Y.scale(input.walk[1])).add(turned.forward().scale(input.walk[2]))
+    turned.eye = c.eye.add(way.scale(7.0 * seconds))
+    turned
+}
+
+struct Look { model: engine.MeshId, skin: engine.TextureId, cube: engine.MeshId, ground: engine.MeshId, box: engine.TextureId, floor: engine.TextureId, valley: Option<engine.Valley> }
+struct Game {
+    solid: engine.Model, font: engine.Font, look: Look, world: World
+    thud: engine.SoundId, whoosh: engine.SoundId
+    camera: engine.Camera = START, clock: engine.Clock = engine.Clock {}
+}
+
+/// Anything that ends the demo early.
+pub struct Trouble { pub message: str }
+fn trouble(what: str) -> Trouble { Trouble { message: what.clone() } }
+
+priv fn new_world(solid: engine.Model) -> World fails { Trouble } {
+    try { World.new(solid, BOXES)? } catch { _ => fail trouble("physics could not start") }
+}
+
+fn load(mut a: engine.Assets) -> Game needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let font = try { a.lettering()? } catch { engine.BadModel { why } => fail trouble(why) }
+    let file = try { std.sys.Fs.read(MODEL)? } catch { std.sys.IoError { .. } => fail trouble("can't read $MODEL") }
+    let solid = (try { engine.read_glb(file)? } catch { engine.BadModel { why } => fail trouble("$MODEL: $why") }).grounded(MODEL_SCALE)
+    let original = try { solid.material()? } catch { engine.BadModel { why } => fail trouble("$MODEL: $why") }
+    let skin = if a.woodcut { engine.Material.linocut(move original) } else { move original }
+    let cube = engine.Model.cuboid(math.Vec3.new(BOX_HALF, BOX_HALF, BOX_HALF))
+    let ground = if a.woodcut { engine.river_floor() } else { engine.Model.cuboid(math.Vec3.new(60.0, 0.5, 60.0)) }
+    let valley: Option<engine.Valley> = .None
+    if a.woodcut {
+        valley = .Some(try { engine.Valley.load(mut a)? } catch { engine.BadModel { why } => fail trouble(why) })
+    }
+    let box = a.add_material(if a.woodcut { engine.block_print() } else { engine.Material.plain(engine.Picture.solid(255,255,255),0.6) })
+    let floor = if a.woodcut { a.add_material(engine.river_print()) } else { box }
+    let look = Look {
+        model: a.add_model(solid), skin: a.add_material(move skin)
+        cube: a.add_model(cube), ground: a.add_model(ground)
+        box, floor, valley
+    }
+    let world = new_world(solid)?
+    Game { solid: move solid, font: move font, look, world: move world, thud: a.add_sound(sound.thud()), whoosh: a.add_sound(sound.whoosh()) }
+}
+
+priv fn push_instance(mut out: Vec<u8>, p: Pose, r: f32, g: f32, b: f32) {
+    engine.push_instance(mut out, math.Mat4.from_rotation_translation(p.turn, p.at), math.Vec3.new(r, g, b))
+}
+
+fn turn(mut g: Game, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    if t.input.back { return .None }
+    if t.input.reset { g.world = new_world(g.solid)? }
+    g.camera = flown(g.camera, t.input, std.num.min(t.elapsed, 100_000_000).to_f32() / 1.0e9)
+    let tick = g.clock.advance(t.elapsed)
+    g.clock = tick.clock
+    let sounds: Vec<engine.Heard> = []
+    try {
+        if t.input.fire { let f = g.camera.forward(); g.world.add_box(g.camera.eye.add(f), f.scale(22.0))? }
+        for _ in 0..tick.steps { g.world.step()?; g.world.knocks(g.thud, mut sounds) }
+    } catch { _ => fail trouble("physics stopped") }
+    if t.input.fire { sounds.push(engine.Heard { sound: g.whoosh, volume: 0.36 }) }
+    let n = g.world.count()
+    let data: Vec<u8> = Vec.with_capacity((n + 2) * engine.INSTANCE_SIZE)
+    let print = g.font.printed()
+    engine.push_instance(mut data,math.Mat4.from_translation(math.Vec3.new(0.0,-0.5,0.0)),if print { math.Vec3.ONE } else { math.Vec3.new(0.27,0.29,0.27) })
+    push_instance(mut data, Pose { at: math.Vec3.ZERO, turn: math.Quat.IDENTITY }, 1.0, 1.0, 1.0)
+    for i in 0..n {
+        let pose = g.world.pose(i, tick.blend)
+        if print {
+            if i%7==0 || i>=BOXES { push_instance(mut data,pose,0.63,0.037,0.012) }
+            else if i%5==0 { push_instance(mut data,pose,0.070,0.066,0.055) }
+            else { push_instance(mut data,pose,1.0,0.987,0.936) }
+        } else {
+            let warm = (i % 5).to_f32() * 0.12
+            push_instance(mut data, pose, 0.85, 0.22 + warm, 0.12 + warm * 0.4)
+        }
+    }
+    let over = engine.Overlay.new(t.width, t.height)
+    if print { over.masthead(g.font,NAME,"$n boxes") }
+    else { over.text(g.font, "$n boxes", 56.0, 92.0, 48.0, engine.WHITE) }
+    let shown = engine.Shown {
+        over: over.bytes, frame: g.camera.frame(t.width.to_f32() / t.height.to_f32()), instances: data, sounds: move sounds
+        draws: [
+            // The ground last, for most of it is behind something.
+            engine.Draw { mesh: g.look.model, texture: g.look.skin, first: 1, count: 1 }
+            engine.Draw { mesh: g.look.cube, texture: g.look.box, first: 2, count: n }
+            engine.Draw { mesh: g.look.ground, texture: g.look.floor, first: 0, count: 1 }
+        ]
+    }
+    if g.look.valley is .Some(v) { v.draw(mut shown) }
+    .Some(move shown)
+}
+
+priv fn bench(count: u64, path: str) needs { engine.Drawing, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Trouble, bgpu.Error, std.sys.IoError } {
+    let (picture, times) = engine.play_unseen<Game>(1920, 1080, count, load, turn)?
+    if times.len() > 0 { std.sys.Stdio.write_out("draw 1920x1080 ${engine.times_text(times)}\n")? }
+    let png = try { image.png_encode(image.Image { w: picture.width.to_u32(), h: picture.height.to_u32(), pixels: picture.pixels })? } catch { _ => fail trouble("can't make a PNG") }
+    std.sys.Fs.write(path, png)?
+}
+
+/// The camera goes around the pile once in 40 seconds, for films.
+priv fn circled(mut g: Game, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    let yaw = g.camera.yaw - 0.0026
+    g.camera = engine.Camera { eye: math.Vec3.new(-std.f32.sin(yaw) * 10.0, 3.6, std.f32.cos(yaw) * 10.0), yaw, pitch: -0.14 }
+    turn(mut g, t)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, sound.Kernel, amdgpu.Kernel, systole_pad.Drivers, engine.Reel, std.Log.Null } {
+        let args = std.os.args()
+        let why = try {
+            if args.len() == 3 && args[0] == "--bench" { bench(std.num.parse_u64(args[1])?, args[2])? }
+            else if args.len() == 0 || args.len() == 1 && args[0] == "--portable" { engine.play<Game>("Timshel / Avalanche", load, turn)? }
+            else if args.len() == 3 && (args[0] == "--bare" || args[0] == "--emulate" || args[0] == "--check-small") { compare(std.num.parse_u64(args[1])?, args[2], args[0] != "--emulate", args[0] == "--check-small")? }
+            else if args.len() == 2 && args[0] == "--timings" {
+                let report = engine.benchmark<Game>("Avalanche", std.num.parse_u64(args[1])?, load, turn)?
+                std.sys.Stdio.write_out("$report\n")?
+            }
+            else if args.len() == 2 && args[0] == "--film" { engine.film<Game>(1920, 1080, std.num.parse_u64(args[1])?, load, circled)? }
+            else if args.len() == 2 && args[0] == "--tell" { tell(args[1])? }
+            else if args.len() == 1 && args[0] == "--native" { engine.play_direct<Game>("Timshel / Avalanche", load, turn)? }
+            else { fail trouble("expected --portable, --native, --bench, --bare, --emulate, --check-small, --timings, --film or --tell") }
+            return 0
+        } catch {
+            Trouble { message } => message
+            bgpu.Error { message, .. } => message
+            bgpu_window.Error { message } => message
+            wayland.Error { message } => message
+            amdgpu.Error { message, code } => "$message (error $code)"
+            engine.NoWindow { message } => message
+            engine.NotDrawn { message } => message
+            _ => "usage: demo [--portable | --native | --bench|--bare|--emulate|--check-small PICTURES out.png | --timings PICTURES | --film PICTURES | --tell code|dark|lit|over]"
+        }
+        std.sys.Stdio.eprintln(why)
+        1
+    } }
+}

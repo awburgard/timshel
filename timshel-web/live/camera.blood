@@ -1,0 +1,50 @@
+/// A fixed-height camera. The same projection drives both the print and the
+/// cursor ray, including after the visitor turns around the pedestal.
+namespace live
+
+pub const WIDTH: u64 = 960
+pub const HEIGHT: u64 = 540
+const CX: f32 = 480.0
+const CY: f32 = 270.0
+const TURN: f32 = 6.2831853
+const PAPER: u32 = 0xFFF2F7F8
+const INK: u32 = 0xFF1B1F20
+const RED: u32 = 0xFF1A31C5
+
+@derive(Copy) struct View {
+    eye: math.Vec3, right: math.Vec3, up: math.Vec3, ahead: math.Vec3
+    angle: f32, lens: f32, distance: f32
+}
+@derive(Copy) struct Point { x: f32, y: f32, z: f32, u: f32 = 0.0, v: f32 = 0.0 }
+
+fn camera(angle: f32, pile: bool) -> View {
+    let (r,h,look,lens) = if pile { (10.0f32,4.0f32,1.9f32,529.0f32) } else { (7.55f32,2.55f32,1.33f32,706.0f32) }
+    let (s,c) = (std.f32.sin(angle),std.f32.cos(angle))
+    let eye = math.Vec3.new(s*r,h,c*r)
+    let right = math.Vec3.new(c,0.0,-s)
+    let offset = math.Vec3.new(0.0,look,0.0).sub(eye)
+    let ahead = offset.normalize_or_zero()
+    View { eye,right,up: right.cross(ahead),ahead,angle,lens,distance: offset.length() }
+}
+
+fn View.project(c: View, p: math.Vec3, uv: [f32;2] = [0.0,0.0]) -> Point {
+    let offset = p.sub(c.eye)
+    let depth = offset.dot(c.ahead)
+    let z = if depth > 0.12 { 1.0/depth } else { 0.0f32 }
+    Point { x: CX+c.lens*z*offset.dot(c.right), y: CY-c.lens*z*offset.dot(c.up), z, u: uv[0]*z, v: uv[1]*z }
+}
+
+fn View.aim(c: View, x: f32, y: f32) -> math.Vec3 {
+    let ray = c.ahead.add(c.right.scale((x-CX)/c.lens)).add(c.up.scale((CY-y)/c.lens))
+    c.eye.add(ray.scale(c.distance))
+}
+
+test "turning the camera keeps aim registered to the game on screen" {
+    for i in 0..24u64 { for pile in [false,true] {
+        let c = camera(TURN*i.to_f32()/24.0,pile)
+        for (x,y) in [(85.0f32,413.0f32),(CX,CY),(840.0,28.0)] {
+            let p = c.project(c.aim(x,y))
+            assert (x-p.x).abs()<0.001 && (y-p.y).abs()<0.001
+        }
+    } }
+}

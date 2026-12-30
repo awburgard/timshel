@@ -1,0 +1,57 @@
+/// Words and panels in front of the picture. It is 1080 units high, whatever the size of the window, and as wide as that makes it.
+namespace engine
+
+pub const HIGH: f32 = 1080.0
+/// Bytes of each letter or panel: where it is, which part of the sheet it has, its color, and how its edge is.
+const PAINTED_SIZE: u64 = 64
+const MOST_PAINTED: u64 = 4096
+
+@derive(Copy) pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 = 1.0 }
+pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0 }
+pub fn Color.fade(c: Color, by: f32) -> Color { Color { r: c.r, g: c.g, b: c.b, a: c.a * by } }
+
+@derive(Copy, Eq) pub enum Align { Left, Middle, Right }
+
+pub struct Overlay { pub wide: f32, priv pixels: f32, pub bytes: Vec<u8> = [] }
+
+/// For a picture of this size.
+pub fn Overlay.new(width: u32, height: u32) -> Overlay requires width > 0 && height > 0 { Overlay { wide: HIGH * width.to_f32() / height.to_f32(), pixels: height.to_f32() / HIGH } }
+
+fn Overlay.push(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, part: [f32; 4], c: Color, edge: [f32; 2]) {
+    if o.bytes.len() >= MOST_PAINTED * PAINTED_SIZE { return }
+    for v in [x / o.wide * 2.0 - 1.0, 1.0 - y / HIGH * 2.0, w / o.wide * 2.0, -h / HIGH * 2.0, part[0], part[1], part[2], part[3], c.r, c.g, c.b, c.a, edge[0], edge[1], 0.0, 0.0] { push_f32(mut o.bytes, v) }
+}
+
+/// Fills an area, with its upper left at `x` and `y`.
+pub fn Overlay.panel(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, c: Color) { o.push(x, y, w, h, [0.0, 0.0, 0.0, 0.0], c, [0.0, 1.0]) }
+
+/// Write one line whose letters stand on `y`. Classic type casts a soft shadow.
+pub fn Overlay.text(mut o: Overlay, f: Font, words: str, x: f32, y: f32, size: f32, c: Color, align: Align = .Left, display: bool = false) {
+    let start = match align { .Left => x, .Middle => x - f.width(words, size,display) * 0.5, .Right => x - f.width(words, size,display) }
+    // From just outside to just inside of an edge there is one pixel of the picture.
+    let sharp = std.f32.max(REACH * 2.0 * size * o.pixels / EM, 1.0)
+    for (down, color, edge) in [(size * 0.03, Color { r: 0.0, g: 0.0, b: 0.0, a: c.a * 0.55 }, [2.2f32, 0.75f32]), (0.0f32, c, [sharp, 0.5])] {
+        if down != 0.0 && f.printed() { continue }
+        let pen = start
+        for ch in words.chars() {
+            let l = f.letter(ch,display)
+            if l.size[0] > 0.0 { o.push(pen + l.at[0] * size, y + l.at[1] * size + down, l.size[0] * size, l.size[1] * size, [l.from_[0], l.from_[1], l.part[0], l.part[1]], color, edge) }
+            pen += l.advance * size
+        }
+    }
+}
+
+/// How many letters and panels some bytes have.
+fn painted(bytes: [u8]) -> u64 { bytes.len() / PAINTED_SIZE }
+
+test "words stand where they should" {
+    let letter = Letter { advance: 0.5, at: [0.0, -0.7], size: [0.4, 0.7], part: [0.1, 0.1] }
+    let f = Font { letters: Vec.filled(COUNT, letter), sheet: Picture.solid(0, 0, 0) }
+    assert f.width("abcd", 10.0) == 20.0
+    let o = Overlay.new(1920, 1080)
+    o.text(f, "ab", 960.0, 540.0, 100.0, WHITE, .Middle)
+    // Each letter and its shadow.
+    assert painted(o.bytes) == 4
+    let first = std.f32.from_bits(std.bytes.load_u32_le(o.bytes, 2 * PAINTED_SIZE))
+    assert (first + 100.0 / 1920.0).abs() < 0.0001
+}

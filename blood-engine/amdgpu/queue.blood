@@ -1,0 +1,211 @@
+/// Addresses for the GPU, and sending it commands. Each open [[Gpu]] has addresses of its own: commands reach only what was mapped
+/// here, and anything else is a fault and not someone else's memory.
+namespace amdgpu
+
+priv const READ_WRITE: i32 = 3
+priv const SHARED: i32 = 1
+priv const PRIVATE_ANONYMOUS: i32 = 0x22
+priv const MAP_FAILED: u64 = std.u64.MAX
+priv const CPU_ACCESS: u64 = 1
+/// Readable, writable, and good for commands.
+priv const ALL_RIGHTS: u32 = 2 | 4 | 8
+priv const PAGE: u64 = 4096
+
+/// Memory that the CPU and the GPU both see, each at an address of its own.
+@derive(Copy) pub struct Both { pub memory: Memory, cpu: u64, pub gpu: u64, pub size: u64 }
+
+/// Memory that is not there, for the emulator.
+pub fn Both.nowhere() -> Both { Both { memory: Memory { handle: 0, size: 0 }, cpu: 0, gpu: 0, size: 0 } }
+
+/// What the GPU says of itself.
+@derive(Copy) pub struct Facts { pub family: u32, pub compute_units: u32, pub first_address: u64, pub last_address: u64 }
+/// What it says of an engine.
+@derive(Copy) pub struct EngineFacts { pub major: u32, pub minor: u32, pub rings: u32, pub start_alignment: u32, pub size_alignment: u32 }
+
+/// A place to send commands from. `page` is where the kernel reads what is sent.
+@derive(Copy) pub struct Queue { gpu: Gpu, context: u32, page: u64 }
+
+/// How a submission ended.
+@derive(Copy, Eq, Show) pub enum Outcome { Done, TimedOut }
+
+fn trouble(message: str, e: std.os.Errno) -> Error { Error { message: message.clone(), code: e.code } }
+
+/// Asks a question whose answer has this many words.
+priv fn Gpu.ask(g: Gpu, query: u32, kind: u32, words: u64) -> Vec<u32> needs { Kernel } fails { Error } {
+    let page = Kernel.map(0, PAGE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if page == MAP_FAILED { fail Error { message: "there is no memory for an answer", code: 0 } }
+    defer Kernel.unmap(page, PAGE)
+    let q = Question { answer: page, size: words.to_u32() * 4, query, kind }
+    try { let _ = Kernel.ask(g.file, ASK, mut q)? } catch { e => fail trouble("the GPU driver doesn't answer", e) }
+    let out: Vec<u32> = Vec.filled(words, 0u32)
+    let _ = Kernel.load(mut out, page, words * 4)
+    out
+}
+
+priv fn long(w: Vec<u32>, at: u64) -> u64 { w[at].to_u64() | w[at + 1].to_u64() << 32 }
+
+pub fn Gpu.facts(g: Gpu) -> Facts needs { Kernel } fails { Error } {
+    // The first words of `struct drm_amdgpu_info_device`.
+    let w = g.ask(0x16, 0, 44)?
+    Facts { family: w[4], compute_units: w[12], first_address: long(w, 36), last_address: long(w, 38) }
+}
+
+pub fn Gpu.engine_facts(g: Gpu, e: Engine) -> EngineFacts needs { Kernel } fails { Error } {
+    // `struct drm_amdgpu_info_hw_ip`, without its last word.
+    let w = g.ask(2, e.number(), 8)?
+    EngineFacts { major: w[0], minor: w[1], start_alignment: w[4], size_alignment: w[5], rings: w[6] }
+}
+
+/// Lets commands reach memory at this address, which has to be free.
+pub fn Gpu.place(g: Gpu, m: Memory, address: u64) needs { Kernel } fails { Error } requires address % PAGE == 0 {
+    let at = GemAddress { handle: m.handle, operation: 1, flags: ALL_RIGHTS, address, size: m.size }
+    try { let _ = Kernel.gem_address(g.file, GEM_ADDRESS, mut at)? } catch { e => fail trouble("the GPU can't reach the memory", e) }
+}
+/// Takes back what [[Gpu.place]] did.
+pub fn Gpu.displace(g: Gpu, m: Memory, address: u64) needs { Kernel } {
+    let _ = try Kernel.gem_address(g.file, GEM_ADDRESS, mut GemAddress { handle: m.handle, operation: 2, flags: 0, address, size: m.size })
+}
+
+/// Makes memory that both see. `address` is where the GPU finds it, which has to be free.
+pub fn Gpu.allocate_both(g: Gpu, size: u64, address: u64) -> Both needs { Kernel } fails { Error } requires size > 0 && size % PAGE == 0 && address % PAGE == 0 {
+    let made = GemCreate { size, domains: GTT, flags: CPU_ACCESS }
+    try { let _ = Kernel.gem_create(g.file, GEM_CREATE, mut made)? } catch { e => fail trouble("there is no memory of this size", e) }
+    let memory = Memory { handle: made.size.to_u32(), size }
+    errdefer g.free(memory)
+    let place = GemMap { place: memory.handle.to_u64() }
+    try { let _ = Kernel.gem_map(g.file, GEM_MAP, mut place)? } catch { e => fail trouble("the CPU can't reach the memory", e) }
+    let cpu = Kernel.map(0, size, READ_WRITE, SHARED, g.file, place.place.to_i64())
+    if cpu == MAP_FAILED { fail Error { message: "the CPU can't reach the memory", code: 0 } }
+    errdefer Kernel.unmap(cpu, size)
+    g.place(memory, address)?
+    Both { memory, cpu, gpu: address, size }
+}
+
+pub fn Gpu.free_both(g: Gpu, b: Both) needs { Kernel } {
+    g.displace(b.memory, b.gpu)
+    let _ = Kernel.unmap(b.cpu, b.size)
+    g.free(b.memory)
+}
+
+pub fn Both.write(b: Both, words: [u32], offset: u64 = 0) needs { Kernel } requires offset % 4 == 0 && offset <= b.size && words.len() * 4 <= b.size - offset {
+    let _ = Kernel.store(b.cpu + offset, words, words.len() * 4)
+}
+pub fn Both.write_bytes(b: Both, bytes: [u8]) needs { Kernel } requires bytes.len() <= b.size { let _ = Kernel.store_bytes(b.cpu, bytes, bytes.len()) }
+pub fn Both.read(b: Both) -> Vec<u32> needs { Kernel } {
+    let out: Vec<u32> = Vec.filled(b.size / 4, 0u32)
+    let _ = Kernel.load(mut out, b.cpu, b.size)
+    out
+}
+
+// Apply the same device restriction to low-level samples as to the games.
+priv fn supported(family: u32, graphics: u32) -> bool { family == 150 && graphics == 11 }
+
+test "command queues require the supported AMD family and graphics engine" {
+    assert supported(150,11)
+    assert !supported(150,10) && !supported(151,11) && !supported(0,0)
+}
+
+pub fn Gpu.open_queue(g: Gpu) -> Queue needs { Kernel } fails { Error } {
+    if !supported(g.facts()?.family,g.engine_facts(.Graphics)?.major) {
+        fail Error { message: "unsupported device for direct submission, use --portable", code: 0 }
+    }
+    let page = Kernel.map(0, PAGE, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if page == MAP_FAILED { fail Error { message: "there is no memory for a queue", code: 0 } }
+    errdefer Kernel.unmap(page, PAGE)
+    let c = ContextCall { op: 1 }
+    try { let _ = Kernel.context(g.file, CONTEXT, mut c)? } catch { e => fail trouble("the GPU takes no more programs", e) }
+    // The answer is the number of the context, where `op` was.
+    Queue { gpu: g, context: c.op, page }
+}
+
+pub fn Queue.close(q: Queue) needs { Kernel } {
+    let _ = try Kernel.context(q.gpu.file, CONTEXT, mut ContextCall { op: 2, context: q.context })
+    let _ = Kernel.unmap(q.page, PAGE)
+}
+
+/// Whether the GPU had to be reset since the queue was opened, by its fault or that of others.
+pub fn Queue.was_reset(q: Queue) -> bool needs { Kernel } fails { Error } {
+    let c = ContextCall { op: 4, context: q.context }
+    try { let _ = Kernel.context(q.gpu.file, CONTEXT, mut c)? } catch { e => fail trouble("the GPU doesn't say how it is", e) }
+    c.op != 0
+}
+
+/// What the kernel reads for a submission: two pointers to chunks, the chunks, and what they point to. `at` is the address of all this.
+priv fn submission(at: u64, e: Engine, commands: Both, words: u64, reaches: [Memory]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_long(mut out, at + 16)
+    push_long(mut out, at + 32)
+    // Chunk 1, the commands, and chunk 6, all memory that they use.
+    out.push(1); out.push(8); push_long(mut out, at + 48)
+    out.push(6); out.push(6); push_long(mut out, at + 80)
+    // `struct drm_amdgpu_cs_chunk_ib`.
+    // Before shaders run, the kernel empties the caches, which may have older code in them (`AMDGPU_IB_FLAG_EMIT_MEM_SYNC`).
+    out.push(0); out.push(if e is .Compute | .Graphics { 1 << 6 } else { 0 }); push_long(mut out, commands.gpu)
+    out.push(words.to_u32() * 4); out.push(e.number()); out.push(0); out.push(0)
+    // `struct drm_amdgpu_bo_list_in`, for a list that is only for this.
+    out.push(std.u32.MAX); out.push(std.u32.MAX); out.push(reaches.len().to_u32() + 1); out.push(8)
+    push_long(mut out, at + 104)
+    out.push(commands.memory.handle); out.push(0)
+    for m in reaches { out.push(m.handle); out.push(0) }
+    out
+}
+priv fn push_long(mut out: Vec<u32>, x: u64) { out.push(x.to_u32()); out.push((x >> 32).to_u32()) }
+
+/// Two words at a place, which the GPU may be writing.
+pub fn Both.long(b: Both, offset: u64) -> u64 needs { Kernel } requires offset % 8 == 0 && offset < b.size && b.size - offset >= 8 {
+    let out: Vec<u32> = [0u32, 0]
+    let _ = Kernel.load(mut out, b.cpu + offset, 8)
+    long(out, 0)
+}
+
+/// Something that was sent, for [[Queue.wait]].
+@derive(Copy) pub struct Submission { number: u64, engine: Engine }
+
+/// Sends commands. Until they are done, `commands` has to stay as it is. `reaches` is all memory that they use.
+pub fn Queue.send(q: Queue, e: Engine, words: Vec<u32>, commands: Both, reaches: [Memory]) -> Submission needs { Kernel } fails { Error } requires reaches.len() <= 64 && words.len() * 4 + 32 <= commands.size {
+    let all = words.clone()
+    pad(e, mut all)
+    commands.write(all)
+    let sent = submission(q.page, e, commands, all.len(), reaches)
+    let _ = Kernel.store(q.page, sent, sent.len() * 4)
+    let s = Submit { context: q.context, count: 2, chunks: q.page }
+    try { let _ = Kernel.submit(q.gpu.file, SUBMIT, mut s)? } catch { e => fail trouble("the kernel refused the commands", e) }
+    Submission { number: s.context.to_u64() | s.list.to_u64() << 32, engine: e }
+}
+
+/// Waits until the kernel says that they are done, but no longer than this.
+pub fn Queue.wait(q: Queue, s: Submission, milliseconds: u64 = 1000) -> Outcome needs { Kernel } fails { Error } {
+    // CLOCK_MONOTONIC, which the kernel counts the end in.
+    let now = Time {}
+    let _ = Kernel.time(1, mut now)
+    let until = (now.seconds * 1_000_000_000 + now.nanoseconds).to_u64() + milliseconds * 1_000_000
+    let w = WaitFor { number: s.number, until, engine: s.engine.number(), context: q.context }
+    try { let _ = Kernel.wait_for(q.gpu.file, WAIT_FOR, mut w)? } catch { e => fail trouble("the commands failed", e) }
+    if w.number == 0 { .Done } else { .TimedOut }
+}
+
+pub fn Queue.run(q: Queue, e: Engine, words: Vec<u32>, commands: Both, reaches: [Memory], milliseconds: u64 = 1000) -> Outcome needs { Kernel } fails { Error } requires reaches.len() <= 64 && words.len() * 4 + 32 <= commands.size {
+    q.wait(q.send(e, words, commands, reaches)?, milliseconds)?
+}
+
+/// How long memory is watched before the kernel is asked instead, in nanoseconds.
+priv const WATCHED: u64 = 3_000_000
+/// Waits for a [[write_time_when_done]] at `offset` of `times`, which had 0 there. That is sooner than the kernel says so, for nobody has to be
+/// woken up. If it takes long, the kernel is asked after all, which also knows of failures.
+pub fn Queue.watch(q: Queue, s: Submission, times: Both, offset: u64) -> Outcome needs { Kernel } fails { Error } requires offset % 8 == 0 && offset < times.size && times.size - offset >= 8 {
+    let began = std.perf.now_ns()
+    while std.perf.now_ns() - began < WATCHED { if times.long(offset) != 0 { return .Done } }
+    q.wait(s)?
+}
+
+test "a submission points to its own parts" {
+    let b = Both { memory: Memory { handle: 5, size: 4096 }, cpu: 0, gpu: 0x1_0000_0000, size: 4096 }
+    let w = submission(0x1000, .Copy, b, 8, [Memory { handle: 9, size: 4096 }])
+    assert w[0] == 0x1010 && w[2] == 0x1020
+    // Chunk 1 is 32 bytes at 48, and chunk 6 is 24 bytes at 80.
+    assert w[4] == 1 && w[5] == 8 && w[6] == 0x1030
+    assert w[8] == 6 && w[9] == 6 && w[10] == 0x1050
+    assert w[14] == 0 && w[15] == 1 && w[16] == 32 && w[17] == 2
+    assert w[20] == std.u32.MAX && w[22] == 2 && w[23] == 8 && w[24] == 0x1068
+    assert w[26] == 5 && w[28] == 9 && w.len() == 30
+}

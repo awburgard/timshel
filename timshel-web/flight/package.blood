@@ -1,0 +1,4 @@
+Package {
+    name: "flight"
+    deps: [Dep { name: "bbox3d" }]
+}

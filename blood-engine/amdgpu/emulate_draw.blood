@@ -1,0 +1,252 @@
+/// Draws on the CPU what [[draw]] has the GPU draw: corners, triangles, the pixels in them, and their colors.
+namespace amdgpu
+
+/// A corner as the shader sent it, and where its links are.
+@derive(Copy) priv struct Given { x: f32, y: f32, z: f32, w: f32, at: u64 }
+/// A corner on the picture, and how much of the second and the third corner of its triangle it is: triangles that were cut have others.
+@derive(Copy) priv struct Corner { x: f32, y: f32, z: f32, per_w: f32, i: f32, j: f32 }
+
+/// The scalar registers that a wave of a vertex shader starts with, before those of the program.
+priv const VERTEX_DATA: u64 = 8
+
+/// Pack whole triangles with no shared corners into a wave.
+priv const CORNERS_PER_WAVE: u32 = 30
+
+/// Only a batch of waves needs its links at a time. Reuse the ring once their triangles have been drawn.
+priv fn batch_size(d: Drawing, regions: Vec<Region>) -> u32 fails { Fault } {
+    let limit = 128u64
+    if d.links == 0 { return limit.to_u32() }
+    let (r, start) = place(regions, d.ring)?
+    let words = std.num.min(RING_SIZE / 4, regions[r].words.len() - start)
+    // If even one wave is too large, let the individual reads and writes report the bad address.
+    std.num.max(1u64, std.num.min(limit, words / (128 * d.links.to_u64()))).to_u32()
+}
+
+priv fn vertex_batch(d: Drawing, code: [u32], copy: u32, start: u32, end: u32, mut regions: Vec<Region>) -> Vec<Given> fails { Fault } {
+    let out: Vec<Given> = []
+    for first in start..end {
+        let count = std.num.min(d.corners - first * CORNERS_PER_WAVE, CORNERS_PER_WAVE)
+        let w = Wave { scalars: Vec.filled(128, UNWRITTEN), vectors: Vec.filled(256 * WAVE, UNWRITTEN) }
+        w.scalars[3] = count | count / 3 << 8
+        // The ring offset restarts for each batch. The vertex and instance numbers do not.
+        w.scalars[5] = (first - start) * d.links
+        for i in 0..d.vertex.data.len() { w.scalars[VERTEX_DATA + i] = d.vertex.data[i] }
+        w.scalars[EXEC.to_u64()] = std.u32.MAX
+        for i in 0..count {
+            let corner = first * CORNERS_PER_WAVE + i
+            let id = if d.indices is .Some(at) {
+                let (r, n) = place(regions, at + corner.to_u64() * 4)?
+                regions[r].words[n]
+            } else { corner }
+            w.write(0, i.to_u64(), i * 3 | (i * 3 + 1) << 10 | (i * 3 + 2) << 20)
+            w.write(5, i.to_u64(), id)
+            if d.uses_instance { w.write(8, i.to_u64(), copy) }
+        }
+        let steps: u64 = 0
+        loop { if w.step(code, mut regions)? { break }; steps += 1; if steps > 1_000_000 { fail .TooLong } }
+        let (places, triangles) = (0u32, 0u32)
+        for s in w.sent {
+            match s.target {
+                .Triangle => triangles += 1
+                .Position => {
+                    places += 1
+                    out.push(Given { x: float(s.values[0]), y: float(s.values[1]), z: float(s.values[2]), w: float(s.values[3]), at: d.ring + w.scalars[5].to_u64() * 512 + s.lane * 16 })
+                }
+                .Color => {}
+            }
+        }
+        // The hardware waits forever for corners and triangles that it was told of.
+        if places != count || triangles != count / 3 { fail .NoEnd }
+    }
+    out
+}
+
+/// The part of a triangle that is in front of the eye, as three or four corners, or none.
+priv fn in_front(d: Drawing, t: [Given; 3]) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    let share: [(f32, f32); 3] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+    for n in 0..3u64 {
+        let m = (n + 1) % 3
+        let (a, b) = (t[n], t[m])
+        if a.z >= 0.0 { out.push(on_picture(d, a.x, a.y, a.z, a.w, share[n])) }
+        if (a.z >= 0.0) == (b.z >= 0.0) { continue }
+        // Where the side goes through the plane. It counts from the same end for both triangles that have this side.
+        let (a, b, from_, to_) = if a.z >= 0.0 { (a, b, share[n], share[m]) } else { (b, a, share[m], share[n]) }
+        let far = a.z / (a.z - b.z)
+        out.push(on_picture(d, a.x + (b.x - a.x) * far, a.y + (b.y - a.y) * far, 0.0, a.w + (b.w - a.w) * far, (from_.0 + (to_.0 - from_.0) * far, from_.1 + (to_.1 - from_.1) * far)))
+    }
+    out
+}
+priv fn on_picture(d: Drawing, x: f32, y: f32, z: f32, w: f32, share: (f32, f32)) -> Corner {
+    Corner { x: snapped((x / w * 0.5 + 0.5) * d.picture.across().to_f32()), y: snapped((0.5 - y / w * 0.5) * d.picture.height.to_f32()), z: z / w, per_w: 1.0 / w, i: share.0, j: share.1 }
+}
+/// The hardware knows places to a 256th of a pixel.
+priv fn snapped(x: f32) -> f32 { std.f32.round_ties_even(x * 256.0) / 256.0 }
+
+/// Which side of the line from `a` to `b` a point is on, and how far.
+priv fn side(a: Corner, b: Corner, x: f32, y: f32) -> f32 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+/// Runs both shaders. The picture has to be in `regions`, with 4 bytes for each pixel, or for each of its four samples. A drawing with
+/// depth goes on from the depth in `regions`. Without it there, everything is as far away as can be. Depths and pictures with samples
+/// are in rows here and not in the blocks of the hardware.
+pub fn emulate_drawing(d: Drawing, vertex_code: [u32], pixel_code: [u32], mut regions: Vec<Region>) fails { Fault } {
+    if d.corners == 0 || d.copies == 0 { return }
+    let waves = (d.corners - 1) / CORNERS_PER_WAVE + 1
+    let size = batch_size(d, regions)?
+    let far: Vec<f32> = if d.depth is .Some(_) { Vec.filled((d.picture.width * d.picture.height * d.samples()).to_u64(), 1.0) } else { [] }
+    let kept: Option<u64> = .None
+    if d.depth is .Some(z) { for i in 0..regions.len() { if regions[i].address == z.address && regions[i].words.len() >= far.len() { kept = .Some(i) } } }
+    if kept is .Some(i) { for n in 0..far.len() { far[n] = float(regions[i].words[n]) } }
+    for copy in 0..d.copies {
+        let first = 0u32
+        while first < waves {
+            let end = std.num.min(first + size, waves)
+            let corners = vertex_batch(d, vertex_code, copy, first, end, mut regions)?
+            raster_batch(d, corners, pixel_code, mut regions, mut far)?
+            first = end
+        }
+    }
+    if kept is .Some(i) { for n in 0..far.len() { regions[i].words[n] = far[n].to_bits() } }
+}
+
+priv fn raster_batch(d: Drawing, corners: [Given], pixel_code: [u32], mut regions: Vec<Region>, mut far: Vec<f32>) fails { Fault } {
+    for t in 0..corners.len() / 3 {
+        let given: [Given; 3] = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]]
+        let shape = in_front(d, given)
+        if shape.len() < 3 { continue }
+        let parameters: Vec<[f32; 3]> = []
+        for link in 0..d.links.to_u64() { for k in 0..4u64 {
+            let at: [f32; 3] = [0.0; 3]
+            for (n, corner) in [(0u64, given[0]), (1, given[1]), (2, given[2])] { let (r, i) = place(regions, corner.at + link * 512 + k * 4)?; at[n] = float(regions[r].words[i]) }
+            // The hardware keeps the first, and the way from there to the others.
+            parameters.push([at[0], at[1] - at[0], at[2] - at[0]])
+        } }
+        for n in 2..shape.len() { draw_triangle(d, pixel_code, (shape[0], shape[n - 1], shape[n]), parameters, mut regions, mut far)? }
+    }
+}
+fn Drawing.samples(d: Drawing) -> u32 { if d.picture.is_smooth { 4 } else { 1 } }
+
+priv fn draw_triangle(d: Drawing, pixel_code: [u32], t: (Corner, Corner, Corner), parameters: Vec<[f32; 3]>, mut regions: Vec<Region>, mut far: Vec<f32>) fails { Fault } {
+    let (a, b, c) = t
+    let whole = side(a, b, c.x, c.y)
+    // Rows count downwards, so what goes around clockwise is positive here.
+    if whole == 0.0 || whole > 0.0 && d.hides_backs { return }
+    let (left, top) = (low_of(a.x, b.x, c.x), low_of(a.y, b.y, c.y))
+    let (right, bottom) = (high_of(a.x, b.x, c.x, d.picture.across()), high_of(a.y, b.y, c.y, d.picture.height))
+    let y = top
+    while y < bottom {
+        let x = left
+        while x < right {
+            draw_square(d, pixel_code, (a, b, c), whole, parameters, x, y, mut regions, mut far)?
+            x += 2
+        }
+        y += 2
+    }
+}
+
+/// How far a triangle is moved away.
+priv fn moved(d: Drawing, a: Corner, b: Corner, c: Corner, whole: f32) -> f32 {
+    let .Some(bias) = d.bias else { return 0.0 }
+    let (dx, dy) = (((b.z - a.z) * (c.y - a.y) - (c.z - a.z) * (b.y - a.y)) / whole, ((c.z - a.z) * (b.x - a.x) - (b.z - a.z) * (c.x - a.x)) / whole)
+    // The smallest step is that of the largest number in the triangle, which has 23 bits behind the first.
+    let most = std.f32.max(a.z.abs(), std.f32.max(b.z.abs(), c.z.abs()))
+    let step = std.f32.from_bits(std.num.max((most.to_bits() >> 23).to_i32() - 23, 0).to_u32() << 23)
+    bias.constant * step + bias.slope * std.f32.max(dx.abs(), dy.abs())
+}
+priv fn low_of(a: f32, b: f32, c: f32) -> u32 { std.f32.max(std.f32.min(a, std.f32.min(b, c)).floor(), 0.0).to_u32() / 2 * 2 }
+priv fn high_of(a: f32, b: f32, c: f32, most: u32) -> u32 { std.num.min(std.f32.max(std.f32.max(a, std.f32.max(b, c)).ceil(), 0.0).to_u32(), most) }
+
+/// Four pixels, which the hardware always does together.
+priv fn draw_square(d: Drawing, code: [u32], t: (Corner, Corner, Corner), whole: f32, parameters: Vec<[f32; 3]>, left: u32, top: u32, mut regions: Vec<Region>, mut far: Vec<f32>) fails { Fault } {
+    let (a, b, c) = t
+    let on: u32 = 0
+    // Which samples of each pixel are drawn.
+    let covered: [u32; 4] = [0; 4]
+    let samples = d.samples()
+    for i in 0..4u32 {
+        let (x, y) = ((left + (i & 1)).to_f32() + 0.5, (top + i / 2).to_f32() + 0.5)
+        for s in 0..samples {
+            if left + (i & 1) >= d.picture.across() || top + i / 2 >= d.picture.height { continue }
+            let (dx, dy) = if samples == 4 { SAMPLES[s.to_u64()] } else { (0i32, 0i32) }
+            let (sx, sy) = (x + dx.to_f32() / 16.0, y + dy.to_f32() / 16.0)
+            let (part_a, part_b, part_c) = (side(b, c, sx, sy) / whole, side(c, a, sx, sy) / whole, side(a, b, sx, sy) / whole)
+            // A sample on the line between two triangles belongs to one of them.
+            if !(belongs(part_a, b, c, whole) && belongs(part_b, c, a, whole) && belongs(part_c, a, b, whole)) { continue }
+            let z = std.f32.min(part_a * a.z + part_b * b.z + part_c * c.z + moved(d, a, b, c, whole), 1.0)
+            let n = (((top + i / 2) * d.picture.width + left + (i & 1)) * samples + s).to_u64()
+            // What is behind something else is left out before the shader runs.
+            if far.len() > 0 {
+                if !(z >= 0.0 && z < far[n]) { continue }
+                if !d.blends { far[n] = z }
+            }
+            on = on | 1 << i
+            covered[i.to_u64()] = covered[i.to_u64()] | 1 << s
+        }
+    }
+    if on == 0 || d.only_depth { return }
+    let w = Wave { scalars: Vec.filled(128, UNWRITTEN), vectors: Vec.filled(256 * WAVE, UNWRITTEN), parameters: parameters.clone() }
+    for i in 0..4u32 {
+        let (x, y) = ((left + (i & 1)).to_f32() + 0.5, (top + i / 2).to_f32() + 0.5)
+        let (in_a, in_b, in_c) = (side(b, c, x, y) / whole, side(c, a, x, y) / whole, side(a, b, x, y) / whole)
+        let per_w = in_a * a.per_w + in_b * b.per_w + in_c * c.per_w
+        let next: u32 = 0
+        for (bit, values) in [(1u32, 2u32), (7, 1), (8, 1), (9, 1), (10, 1), (11, 1)] {
+            if d.wants.layout() >> bit & 1 == 0 { continue }
+            next += values
+            if d.wants.bits() >> bit & 1 == 0 { continue }
+            let first = match bit { 1 => (in_a * a.per_w * a.i + in_b * b.per_w * b.i + in_c * c.per_w * c.i) / per_w, 7 => 0.0, 8 => x, 9 => y, 10 => in_a * a.z + in_b * b.z + in_c * c.z, _ => 1.0 / per_w }
+            w.write(next - values, i.to_u64(), first.to_bits())
+            if values == 2 { w.write(next - 1, i.to_u64(), ((in_a * a.per_w * a.j + in_b * b.per_w * b.j + in_c * c.per_w * c.j) / per_w).to_bits()) }
+        }
+    }
+    for i in 0..d.pixel.data.len() { w.scalars[i] = d.pixel.data[i] }
+    w.scalars[EXEC.to_u64()] = on
+    let steps: u64 = 0
+    loop { if w.step(code, mut regions)? { break }; steps += 1; if steps > 1_000_000 { fail .TooLong } }
+    let colors: u32 = 0
+    for s in w.sent {
+        if !(s.target is .Color) { continue }
+        colors += 1
+        if on >> s.lane.to_u32() & 1 == 0 { continue }
+        let (x, y) = (left + (s.lane.to_u32() & 1), top + s.lane.to_u32() / 2)
+        let color = [unhalf(s.values[0] & 0xFFFF), unhalf(s.values[0] >> 16), unhalf(s.values[1] & 0xFFFF), unhalf(s.values[1] >> 16)]
+        let word: u32 = 0
+        for (k, shift) in [(0u64, 16u32), (1, 8), (2, 0), (3, 24)] { word = word | ((if k < 3 && d.picture.is_bright { bright(std.f32.clamp(color[k], 0.0, 1.0)) } else { std.f32.clamp(color[k], 0.0, 1.0) }) * 255.0 + 0.5).to_u32() << shift }
+        for n in 0..samples {
+            if covered[s.lane] >> n & 1 == 0 { continue }
+            let (r, m) = place(regions, d.picture.address + (((y * d.picture.width + x) * samples + n) * 4).to_u64())?
+            regions[r].words[m] = if d.blends { over(color, regions[r].words[m], d.picture.is_bright) } else { word }
+        }
+    }
+    // It also waits for the color of every pixel.
+    if colors == 0 { fail .NoEnd }
+}
+/// A color over what is there, which shows through as much as the color does not cover.
+priv fn over(color: [f32; 4], there: u32, is_bright: bool) -> u32 {
+    let word: u32 = 0
+    for (k, shift) in [(0u64, 16u32), (1, 8), (2, 0), (3, 24)] {
+        let before = (there >> shift & 255).to_f32() / 255.0
+        let is_curved = k < 3 && is_bright
+        let mixed = std.f32.clamp(std.f32.clamp(color[k], 0.0, 1.0) + (if is_curved { linear(before) } else { before }) * (1.0 - std.f32.clamp(color[3], 0.0, 1.0)), 0.0, 1.0)
+        word = word | ((if is_curved { bright(mixed) } else { mixed }) * 255.0 + 0.5).to_u32() << shift
+    }
+    word
+}
+
+/// Whether a pixel is on the inner side of a line, or on it and the line is at the top or on the left.
+priv fn belongs(share: f32, from_: Corner, to_: Corner, whole: f32) -> bool {
+    if share != 0.0 { return share > 0.0 }
+    let (dx, dy) = if whole > 0.0 { (to_.x - from_.x, to_.y - from_.y) } else { (from_.x - to_.x, from_.y - to_.y) }
+    dy < 0.0 || dy == 0.0 && dx > 0.0
+}
+
+test "a color covers what is there" {
+    assert over([0.0, 0.0, 0.0, 0.0], 0xFF80_4020, true) == 0xFF80_4020
+    assert over([1.0, 0.0, 0.0, 1.0], 0xFF80_4020, true) == 0xFFFF_0000
+    assert over([0.0, 0.0, 0.5, 0.5], 0xFFFF_0000, false) == 0xFF80_0080
+}
+
+test "numbers in half the size" {
+    for (x, want) in [(0.0f32, 0u32), (1.0, 0x3C00), (-2.0, 0xC000), (0.5, 0x3800), (65504.0, 0x7BFF), (0.333333, 0x3555)] { assert half(x.to_bits()) == want }
+    for x in [0.0f32, 1.0, 0.25, -3.5] { assert unhalf(half(x.to_bits())) == x }
+}

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export BLOOD_OFFLINE=1
+if ! command -v wasm-ld >/dev/null && [[ -z "${BLOOD_WASM_LD:-}" ]]; then
+  for linker in "$HOME"/.rustup/toolchains/stable-*/lib/rustlib/*/bin/gcc-ld/wasm-ld; do
+    if [[ -x "$linker" ]]; then export BLOOD_WASM_LD="$linker"; break; fi
+  done
+fi
+case "${1:-serve}" in
+ test) blood check press swimmer arcade; exec blood test delivery site flight preview studio engine plate guard demo sound pond live offline ;;
+ art)
+    blood run studio.main
+    for name in Clock Crossing Geometry Ledge Navigation Physics Seal Valley; do
+      "${VC:-vectorcraft-cli}" run --commands "proofs/$name.json" --export "proofs/$name.vectorcraft" >/dev/null
+      echo "proofs/$name.vectorcraft"
+    done
+    exit ;;
+ build|serve|offline) ;;
+ *) echo "Usage: ./dev [serve|build|test|art|offline]" >&2; exit 2 ;;
+esac
+mkdir -p dist/assets
+blood build press --target wasm32-unknown-unknown --emit cdylib --opt z -o dist/press.wasm
+blood build swimmer --target wasm32-unknown-unknown --emit cdylib --opt s -o dist/assets/swimmer.wasm
+blood build arcade --target wasm32-unknown-unknown --emit cdylib --opt s -o dist/assets/live.wasm
+blood run studio.main
+blood run plate.main
+blood run site.main
+if [[ "${1:-serve}" == offline ]]; then
+  exec blood run offline.main
+fi
+if [[ "${1:-serve}" == serve ]]; then
+  exec blood run preview.main
+fi

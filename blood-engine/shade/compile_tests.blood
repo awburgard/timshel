@@ -1,0 +1,278 @@
+/// Shaders that are compiled and then run by the emulator, beside the same calculation in Blood.
+namespace shade
+
+priv const FIRST: u64 = 0x1_0000_0000
+priv const APART: u64 = 0x100_0000
+
+/// Runs a shader on these buffers and answers what is in them afterwards.
+priv fn run(source: str, move buffers: Vec<Vec<u32>>, groups: u32 = 1) -> Vec<Vec<u32>> fails { Error, amdgpu.Fault } {
+    let p = compile(source)?
+    let (regions, places): (Vec<amdgpu.Region>, Vec<(u64, u32)>) = ([], [])
+    for i in 0..buffers.len() {
+        places.push((FIRST + i * APART, (buffers[i].len() * 4).to_u32()))
+        regions.push(amdgpu.Region { address: FIRST + i * APART, words: buffers[i].clone() })
+    }
+    let _ = amdgpu.emulate(amdgpu.Trial { code: p.code.words.clone(), threads: p.threads, groups: (groups, 1), data: p.data(places), most_steps: 40_000_000 }, mut regions)?
+    [r.words.clone() for r in regions]
+}
+priv fn empty(n: u64) -> Vec<u32> { Vec.filled(n, 0xAAAA_AAAAu32) }
+priv fn near(a: u32, b: f32) -> bool { let x = std.f32.from_bits(a); (x - b).abs() <= b.abs() * 0.00001 + 0.00001 }
+
+const OUT: str = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+
+test "each thread knows its number" {
+    let got = run("$OUT@compute @workgroup_size(8, 4) fn main(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_index) i: u32, @builtin(workgroup_id) w: vec3u) { out[w.x * 32 + i] = g.x + g.y * 100 + g.z; }", [empty(96)], 3)?
+    for n in 0..96u64 { let (w, i) = (n / 32, n % 32); assert got[0][n].to_u64() == w * 8 + i % 8 + i / 8 * 100 }
+}
+
+test "whole numbers are divided as in WGSL" {
+    let numbers: Vec<u32> = [0, 1, 2, 3, 7, 10, 255, 256, 65535, 65537, 1000003, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFE, 0xFFFF_FFFF]
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<vec4u>;
+@group(0) @binding(1) var<storage, read> numbers: array<u32>;
+@compute @workgroup_size(32, 8) fn main(@builtin(local_invocation_index) i: u32) {
+    let a = numbers[i / 16];
+    let b = numbers[i % 16];
+    out[i] = vec4u(a / b, a % b, bitcast<u32>(bitcast<i32>(a) / bitcast<i32>(b)), bitcast<u32>(bitcast<i32>(a) % bitcast<i32>(b)));
+}
+"""
+    let got = run(source, [empty(1024), numbers.clone()])?
+    for i in 0..256u64 {
+        let (a, b) = (numbers[i / 16], numbers[i % 16])
+        let (x, y) = (a.to_i32().to_i64(), b.to_i32().to_i64())
+        let (q, r) = if b == 0 { (a, 0u32) } else { (a / b, a % b) }
+        let (sq, sr) = if y == 0 { (x, 0i64) } else { (x / y, x % y) }
+        assert got[0][i * 4] == q
+        assert got[0][i * 4 + 1] == r
+        assert got[0][i * 4 + 2] == sq.to_u32()
+        assert got[0][i * 4 + 3] == sr.to_u32()
+    }
+}
+
+priv fn steps_to_one(n: u32) -> u32 { let (x, count) = (n, 0u32); while x > 1 { x = if x % 2 == 0 { x / 2 } else { x * 3 + 1 }; count += 1 }; count }
+
+test "threads leave a loop one by one" {
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(32, 2) fn main(@builtin(local_invocation_index) i: u32) {
+    var x = i;
+    var count = 0u;
+    while (x > 1u) {
+        if (x % 2u == 0u) { x = x / 2u; } else { x = x * 3u + 1u; }
+        count++;
+    }
+    out[i] = count;
+}
+"""
+    let got = run(source, [empty(64)])?
+    for i in 0..64u64 { assert got[0][i] == steps_to_one(i.to_u32()) }
+}
+
+priv fn tangled(i: u32) -> u32 {
+    let sum: u32 = 0
+    for a in 0..10u32 {
+        if a == i % 7 { continue }
+        for b in 0..8u32 {
+            if b == a { continue }
+            if a * b > i { break }
+            sum += a * 10 + b
+            if sum > 700 { return sum + 100000 }
+        }
+        if sum % 5 == 3 { break }
+    }
+    sum
+}
+
+test "break, continue and return in loops within loops" {
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+fn tangled(i: u32) -> u32 {
+    var sum = 0u;
+    for (var a = 0u; a < 10u; a++) {
+        if (a == i % 7u) { continue; }
+        for (var b = 0u; b < 8u; b++) {
+            if (b == a) { continue; }
+            if (a * b > i) { break; }
+            sum += a * 10u + b;
+            if (sum > 700u) { return sum + 100000u; }
+        }
+        if (sum % 5u == 3u) { break; }
+    }
+    return sum;
+}
+@compute @workgroup_size(32, 2) fn main(@builtin(local_invocation_index) i: u32) {
+    // Called twice, and once more only for some.
+    var x = tangled(i);
+    if (i % 3u == 1u) { x += tangled(i / 2u); }
+    out[i] = x;
+}
+"""
+    let got = run(source, [empty(64)])?
+    for i in 0..64u32 { assert got[0][i.to_u64()] == tangled(i) + (if i % 3 == 1 { tangled(i / 2) } else { 0 }) }
+}
+
+test "a switch, with shared cases, a default in the middle, and leaving a loop from it" {
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) {
+    var sum = 0u;
+    for (var n = 0u; n < 6u; n++) {
+        switch (i + n) % 9u {
+            case 0u, 4u: { sum += 1u; }
+            default: { sum += 10u; }
+            case 2u: { if (i > 20u) { break; } sum += 100u; }
+            case 3u: { continue; }
+            case 7u, 8u: { sum += 1000u; }
+        }
+        sum += 100000u;
+    }
+    out[i] = sum;
+}
+"""
+    let got = run(source, [empty(32)])?
+    for i in 0..32u32 {
+        let sum: u32 = 0
+        for n in 0..6u32 {
+            match (i + n) % 9 { 0 | 4 => sum += 1, 2 => if i <= 20 { sum += 100 }, 3 => continue, 7 | 8 => sum += 1000, _ => sum += 10 }
+            sum += 100000
+        }
+        assert got[0][i.to_u64()] == sum
+    }
+}
+
+test "a loop with a condition at its end" {
+    let source = "$OUT@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) { var n = 0u; loop { n += 3u; if (n == 9u) { continue; } n += 1u; continuing { n += 10u; break if n > i * 4u; } } out[i] = n; }"
+    let got = run(source, [empty(32)])?
+    for i in 0..32u32 { let n: u32 = 0; loop { n += 3; if n != 9 { n += 1 }; n += 10; if n > i * 4 { break } }; assert got[0][i.to_u64()] == n }
+}
+
+test "a four-word read preserves all lanes and clamps to a complete element" {
+    let source = """
+@group(0) @binding(0) var<storage, read> input: array<vec4u>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4u>;
+@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) {
+    output[i] = input[i].wzyx;
+}
+"""
+    let compiled = compile(source)?
+    let wide = false
+    for line in compiled.code.text { if line.starts_with("global_load_b128 ") { wide = true } }
+    assert wide
+    let data = [i for i in 0..124u32]
+    let got = run(source, [data, empty(128)])?
+    for i in 0..32u64 { for k in 0..4u64 {
+        assert got[1][4 * i + k] == (4 * std.num.min(i, 30) + 3 - k).to_u32()
+    } }
+}
+
+test "structs, matrices and padding are where WGSL puts them" {
+    let source = """
+struct Inner { a: vec3f, b: f32, c: vec2f }
+struct Data { scale: f32, m: mat3x3f, inner: array<Inner, 2>, last: u32 }
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+@group(1) @binding(3) var<uniform> data: Data;
+@compute @workgroup_size(1) fn main() {
+    let v = data.m * data.inner[1].a;
+    let w = data.inner[0].a * data.m;
+    let n = transpose(data.m) * data.inner[0].a;
+    out[0] = v.x; out[1] = v.y; out[2] = v.z;
+    out[3] = w.x; out[4] = w.y; out[5] = w.z;
+    out[6] = data.scale + data.inner[1].b + data.inner[1].c.y + f32(data.last);
+    out[7] = n.x; out[8] = n.y; out[9] = n.z;
+}
+"""
+    // Offsets: scale 0, m 16, inner 64 with 32 each, last 128.
+    let data: Vec<u32> = [n.to_f32().to_bits() for n in 0..36u32]
+    data[32] = 5
+    let got = run(source, [empty(10), data])?
+    let columns = [[4.0f32, 5.0, 6.0], [8.0, 9.0, 10.0], [12.0, 13.0, 14.0]]
+    for r in 0..3u64 {
+        assert near(got[0][r], columns[0][r] * 24.0 + columns[1][r] * 25.0 + columns[2][r] * 26.0)
+        let w = columns[r][0] * 16.0 + columns[r][1] * 17.0 + columns[r][2] * 18.0
+        assert near(got[0][3 + r], w) && near(got[0][7 + r], w)
+    }
+    assert near(got[0][6], 0.0 + 27.0 + 29.0 + 5.0)
+}
+
+test "arrays in registers take any index, and one that is too large takes the last" {
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+struct Pair { a: u32, b: vec2u }
+@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) {
+    var list = array<Pair, 5>();
+    for (var n = 0u; n < 5u; n++) { list[n] = Pair(n * 7u, vec2u(n, n * n)); }
+    list[i % 5u].b[i % 2u] += 1000u;
+    var v = vec4u(1u, 2u, 3u, 4u);
+    v[i % 4u] = 50u;
+    out[i] = list[i % 6u].a + list[i % 5u].b.x * 3u + list[(i + 1u) % 5u].b.y + v.x + v.w * 100u;
+}
+"""
+    let got = run(source, [empty(32)])?
+    for i in 0..32u32 {
+        let (k, j) = (i % 5, (i + 1) % 5)
+        let x = k + (if i % 2 == 0 { 1000 } else { 0 })
+        let vx: u32 = if i % 4 == 0 { 50 } else { 1 }
+        let vw: u32 = if i % 4 == 3 { 50 } else { 4 }
+        assert got[0][i.to_u64()] == std.num.min(i % 6, 4) * 7 + x * 3 + j * j + vx + vw * 100
+    }
+}
+
+test "nothing is read or written past the end of a buffer" {
+    let source = """
+struct List { count: u32, items: array<vec2u> }
+@group(0) @binding(0) var<storage, read_write> list: List;
+@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) {
+    list.items[i * 100000000u] = vec2u(arrayLength(&list.items), list.items[i + 1000u].y * 0u + 7u);
+}
+"""
+    // One word, one of padding, and three pairs. The emulator would tell of anything outside.
+    let got = run(source, [empty(8)])?
+    assert got[0][0] == 0xAAAA_AAAA && got[0][2] == 3 && got[0][3] == 7 && got[0][6] == 3 && got[0][7] == 7
+}
+
+test "a shader that never ends is stopped" {
+    let p = compile("$OUT@compute @workgroup_size(1) fn main() { var n = 0u; loop { n++; if (n == 0u) { break; } } out[0] = n; }")?
+    assert p.loops == 1
+    let r: Vec<amdgpu.Region> = [amdgpu.Region { address: FIRST, words: empty(1) }]
+    let _ = amdgpu.emulate(amdgpu.Trial { code: p.code.words.clone(), threads: p.threads, groups: (1, 1), data: p.data([(FIRST, 4)]), most_steps: 40_000_000 }, mut r)?
+    assert r[0].words[0] == MOST_ROUNDS + 1
+}
+
+test "functions of numbers with a point" {
+    let source = """
+@group(0) @binding(0) var<storage, read_write> out: array<array<f32, 24>>;
+var<private> twice: f32 = 2.0;
+fn change(p: ptr<function, vec3f>, by: f32) { (*p).y *= by; twice += 1.0; }
+@compute @workgroup_size(32) fn main(@builtin(local_invocation_index) i: u32) {
+    let x = f32(i) * 0.37 - 4.0;
+    let v = vec3f(x, 1.5, -x);
+    var p = v;
+    change(&p, 4.0);
+    let c = cross(v, vec3f(0.5, x, 2.0));
+    let r = reflect(v, normalize(vec3f(1.0, 2.0, 3.0)));
+    out[i] = array<f32, 24>(
+        sin(x), cos(x), exp(x), log(abs(x) + 0.1), pow(abs(x) + 0.1, 1.7), sqrt(abs(x)), floor(x), ceil(x), fract(x), trunc(x), x % 1.3, sign(x),
+        clamp(x, -1.0, 2.0), mix(3.0, x, 0.25), smoothstep(-2.0, 3.0, x), length(v), dot(v, c), r.x, p.y * twice, step(0.5, x), max(x, min(0.3, -x)), f32(i32(x)), select(1.0, 2.0, x > 0.0 && i % 2u == 0u), tan(x));
+}
+"""
+    let got = run(source, [empty(32 * 24)])?
+    for i in 0..32u64 {
+        let x = i.to_f32() * 0.37 - 4.0
+        let t = std.f32.clamp((x + 2.0) / 5.0, 0.0, 1.0)
+        let d = (x + 3.0 - 3.0 * x) / 14.0
+        let want: [f32; 24] = [
+            std.f32.sin(x), std.f32.cos(x), std.f32.exp(x), std.f32.ln(x.abs() + 0.1), std.f32.pow(x.abs() + 0.1, 1.7), x.abs().sqrt(), x.floor(), x.ceil(), x - x.floor(), x.trunc(), x - 1.3 * (x / 1.3).trunc(), if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+            std.f32.clamp(x, -1.0, 2.0), 3.0 + (x - 3.0) * 0.25, t * t * (3.0 - 2.0 * t), (x * x * 2.0 + 2.25).sqrt(), 0.0, x - 2.0 * d, 1.5 * 4.0 * 3.0, if x >= 0.5 { 1.0 } else { 0.0 }
+            std.f32.max(x, std.f32.min(0.3, -x)), x.trunc(), if x > 0.0 && i % 2 == 0 { 2.0 } else { 1.0 }, std.f32.tan(x)
+        ]
+        for n in 0..24u64 { assert (std.f32.from_bits(got[0][i * 24 + n]) - want[n]).abs() <= want[n].abs() * 0.0001 + 0.0001 }
+    }
+}
+
+test "mistakes and what is missing are told" {
+    assert (try compile("fn main( {")).is_err()
+    assert (try compile("$OUT@compute @workgroup_size(1) fn main() { out[0] = 1.5; }")).is_err()
+    let r = try compile("var<workgroup> w: atomic<u32>; @compute @workgroup_size(1) fn main() { atomicAdd(&w, 1u); }")
+    let .Err(Error { message }) = r else { assert false; return }
+    assert message.contains("not supported yet")
+}

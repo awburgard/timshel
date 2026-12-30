@@ -1,0 +1,29 @@
+/// Opaque objects keep the game's order. Blended objects go from far to near after them.
+/// Depth testing against the opaque pass preserves occlusion. Alpha layers never cast solid shadows.
+namespace engine
+
+fn layers(draws: [Draw]) -> Vec<Draw> {
+    let out: Vec<Draw> = Vec.with_capacity(draws.len())
+    let glass: Vec<Draw> = []
+    for d in draws {
+        if d.count == 0 || !d.camera { continue }
+        if d.blend { glass.push(d) } else { out.push(d) }
+    }
+    if glass.len() > 0 {
+        glass.sort_by { a, b => if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater } else { .Equal } }
+        for d in glass { out.push(d) }
+    }
+    out
+}
+
+test "transparent draws follow opaque draws in back to front order" {
+    let mesh = MeshId { at: 0 }
+    let texture = TextureId { at: 0 }
+    let order = layers([
+        Draw { mesh, texture, first: 0, count: 1, depth: 1.0, blend: true }
+        Draw { mesh, texture, first: 1, count: 1 }
+        Draw { mesh, texture, first: 2, count: 1, depth: 4.0, blend: true }
+        Draw { mesh, texture, first: 3, count: 1, camera: false }
+    ])
+    assert order.len() == 3 && order[0].first == 1 && order[1].first == 2 && order[2].first == 0
+}

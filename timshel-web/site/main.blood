@@ -1,0 +1,399 @@
+namespace site
+
+priv fn chapter(icon: str, action: str, title: str, body: str) -> str {
+    """
+    <article>
+      <button class="instrument" type="button" aria-label="$action" title="$action" disabled>$icon</button>
+      <h3>$title</h3><p>$body</p>
+    </article>
+    """
+}
+
+priv fn escape(code: str) -> str {
+    code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// The examples use top-level functions with their closing brace in column
+// one. Extract from the build inputs so the printed code follows the game.
+priv fn excerpt(source: str, signature: str) -> str {
+    let parts = source.split("$signature(")
+    assert parts.len() == 2
+    let body = parts[1].split("\n}")
+    assert body.len() > 1
+    escape("$signature(${body[0]}\n}")
+}
+
+priv fn caption(index: i32, text: str, title: str, note: str, file: str, signature: str) -> str
+  needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let code = excerpt(std.sys.Fs.read_text(file)?,signature)
+    let hidden = if index==0 { "" } else { " hidden" }
+    """
+    <div class="description"$hidden>
+      <p id="description-$index">$text</p>
+      <details>
+        <summary>$title</summary>
+        <p>$note</p>
+        <pre tabindex="0" role="region" aria-label="Blood source from $file"><code>$code</code></pre>
+      </details>
+    </div>
+    """
+}
+
+// A shared demo URL always points at the row for the matching film,
+// including in browsers that cannot start a WebAssembly worker.
+priv fn listing(id: str, index: i32, title: str, seconds: i32) -> str {
+    let editor = id == "garden"
+    let file = if editor { "pond-editor" } else { id }
+    let action = if editor { "Edit" } else { "Play" }
+    let label = if editor { "Edit the garden" } else { "Play $title" }
+    let codecs = if id=="guard" || id=="avalanche" { "avc1.64001f, mp4a.40.2" } else { "avc1.64001f" }
+    let current = if index==0 { " aria-current=\"true\"" } else { "" }
+    let poster = if index==0 { "" } else { " data-poster=\"assets/films/${file}-web.webp\"" }
+    let clock = if seconds<10 { "0:0$seconds" } else { "0:$seconds" }
+    """
+    <li id="play-$id">
+      <a class="reel" href="assets/films/${file}-web.mp4" data-index="$index" data-type='video/mp4; codecs="$codecs"' aria-label="Watch $title, $seconds seconds"$current$poster><span id="title-$index">$title</span><time datetime="PT${seconds}S">$clock</time></a>
+      <button id="$id" class="play-here" aria-haspopup="dialog" aria-label="$label" hidden>$action</button>
+    </li>
+    """
+}
+
+priv fn page(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let seal = std.sys.Fs.read_text("proofs/Seal.svg")?
+    let pose = excerpt(std.sys.Fs.read_text("engine/print.blood")?,"pub fn Study.render")
+    let captions = std.text.join([
+        caption(0,"Three koi share a pond. Each fish moves to its own rhythm, casting a shadow on the stones below.",
+            "How the koi change pace","Tap the water in Koi Pond. As the fish speed up, the engine blends the swimming motion with a faster stroke. Both animations follow the same clock.",
+            "pond/school.blood","pub fn swim")?,
+        caption(1,"Place a pad, drag it across the water and plant a lily. Choose Done to watch the fish swim past.",
+            "How a tap places a lily","The editor traces a line from the camera through the point you tap. Where that line meets the surface of the pond, the lily takes root.",
+            "engine/changes.blood","fn ground_at")?,
+        caption(2,"Ten throws to clear the pedestal. A direct hit on the avocado ends the round. Unmute to hear each throw and landing.",
+            "How a throw reaches its target","Gravity pulls the box down in flight. The game estimates how long the throw will take and aims a little higher to compensate.",
+            "guard/rules.blood","pub fn aimed")?,
+        caption(3,"Three hundred boxes tumble onto a giant avocado. Unmute to hear the landings as the camera turns.",
+            "Which impacts you hear","Dozens of boxes can hit at once. For each frame, the browser keeps the four collisions with the highest approach speeds and plays a knock at each point of contact.",
+            "demo/impacts.blood","pub fn World.impacts")?
+    ],"\n")
+    let chapters: Vec<str> = [
+        chapter(std.sys.Fs.read_text("proofs/Navigation.svg")?, "Turn the compass needle", "Input", "Timshel reads the mouse and keyboard through its own Wayland client on Linux. In the <a href=\"#play-garden\" data-play=\"garden\">garden editor</a>, it traces a line from your pointer to the water to place a lily."),
+        chapter(std.sys.Fs.read_text("proofs/Clock.svg")?, "Run the hourglass", "Animation", "Each fish in <a href=\"#play-pond\" data-play=\"pond\">Koi Pond</a> swims to its own rhythm. Timshel blends two poses at every joint and bends the body to match. That same moving body casts the shadow."),
+        chapter(std.sys.Fs.read_text("proofs/Physics.svg")?, "Release the pendulum", "Collisions", "The bbox3d physics library tracks all 300 boxes in <a href=\"#play-avalanche\" data-play=\"avalanche\">Avalanche</a>. Turn on sound and rotate the camera. You can hear which side of the pile a box lands on."),
+        chapter(std.sys.Fs.read_text("proofs/Geometry.svg")?, "Turn the solid", "Rendering", "Watch the wood grain turn with a crate in <a href=\"#play-guard\" data-play=\"guard\">Guard the Avocado</a>. To draw the films, Timshel’s experimental driver compiles shaders into AMD machine code and sends commands to the Linux kernel.")
+    ]
+    let sections = std.text.join(chapters, "\n")
+    let code = escape(source)
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="referrer" content="no-referrer">
+      <!-- delivery policy -->
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Timshel — A 3D game engine written in Blood</title>
+      <meta name="description" content="Skip a stone, plant a lily and knock down towers in Timshel, a 3D game engine written in Blood, from character animation to the AMD graphics driver.">
+      <link rel="icon" href="assets/Editor.svg">
+      <link rel="preload" href="assets/TimshelAlder.woff2" as="font" type="font/woff2" crossorigin>
+      <link rel="stylesheet" href="assets/site.css?v=18">
+      <script>
+        if (!location.hash && matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+          document.documentElement.classList.add("inking");
+          setTimeout(() => document.documentElement.classList.remove("inking"), 1600);
+        }
+      </script>
+      <script type="module" src="assets/browser.js?v=18"></script>
+    </head>
+    <body id="top">
+    <a class="skip" href="#demo">Skip to the demo</a>
+    <header>
+      <a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
+      <nav aria-label="Main"><a href="#bridge">Bridge</a><a href="#examples">Play demos</a><a href="#engine">Engine</a><a href="#guide">Field guide</a></nav>
+    </header>
+    <main>
+      <section class="hero" aria-label="Introduction">
+        <div class="intro">
+          <h1><img data-vector src="assets/Wordmark.svg" width="1510" height="266" alt="Timshel"><canvas aria-hidden="true"></canvas></h1>
+          <p>A 3D game engine written in Blood, down to the GPU driver.</p>
+          <a href="#bridge"><span class="invitation">See the bridge</span> <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="journey">
+          <figure class="land">
+            <div class="painting">
+              <img data-vector class="valley" src="assets/valley.svg?v=11" alt="" fetchpriority="high" width="1600" height="840">
+              <canvas class="valley" aria-hidden="true"></canvas>
+            </div>
+            <canvas id="current" aria-hidden="true"></canvas>
+            <div class="foreground">
+              <img data-vector="river" id="poster" src="assets/crossing.svg?v=11" alt="A stone bridge bearing the Timshel seal spans the river.">
+            </div>
+            <button id="water-toggle" hidden title="Pause river motion" aria-label="Pause river motion">
+              <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true" fill="currentColor">
+                <path d="M6 5H10V19H6ZM14 5H18V19H14Z"/>
+              </svg>
+            </button>
+            <button id="reprint" hidden title="Replay the woodcut" aria-label="Replay the woodcut">
+              <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7">
+                <path d="M4 10a8.2 8.2 0 1 1 1 6 M4 4v6h6"/>
+              </svg>
+            </button>
+          </figure>
+          <span id="bridge" aria-hidden="true"></span>
+        </div>
+      </section>
+      <section id="demo" class="wrap">
+        <div>
+          <h2>Across the river</h2>
+          <p>How slowly can you throw the stone and still get three skips?</p>
+          <p class="note">Drag farther for speed. Keep the angle low to skim the water. The same Blood physics library that stacks crates in <a href="#play-guard" data-play="guard">Guard the Avocado</a> moves this stone.</p>
+          <details><summary>Read the Blood source</summary><pre tabindex="0" role="region" aria-label="Skipping stone source"><code>$code</code></pre></details>
+        </div>
+        <div class="study">
+          <div class="riverbed">
+          <svg viewBox="0 0 640 300" role="group" aria-label="A flat red stone skips over the river in successively shorter arcs">
+            <image href="assets/ledge.svg" x="-62" y="117" width="188" height="206"/>
+            <g id="course">
+            <path id="arc-clearance" stroke="var(--paper)" fill="none" stroke-width="10"/>
+            <path id="arc" d="${flight.still()}" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-dasharray="0.1 11"/>
+            <path id="trail" fill="none" stroke="#bf3019" stroke-width="2"/>
+            <path fill="currentColor" d="M71 274l89 -2 -19 2Z M155 277l39 -1 15 1Z M210 272l107 -1 -34 2Z M309 277l83 -2 -36 3Z M379 271l48 1 -33 1Z M459 276l84 -3 -27 3Z M531 272l51 -1 -26 2Z"/>
+            <g id="splash" aria-hidden="true"></g>
+            <g id="stone" transform="translate(60 165.8)">
+              <path fill="#ac2815" d="M-21 0L-16 -5L-5 -8L11 -7L20 -4L22 0L15 5L-1 7L-14 5Z"/>
+              <path fill="#d04122" d="M-21 0L-16 -5L-5 -8L11 -7L20 -4L10 -1L-8 2Z"/>
+              <path fill="var(--paper)" d="M-16 -3L-6 -7L8 -6L-5 -5Z M-12 3L-5 4L-9 5Z M8 3L18 0L14 3Z"/>
+              <path id="vein" fill="var(--paper)" d="M-3 -7L-1 -7L3 -2L1 2L2 6L0 6L-1 2L1 -2Z"/>
+            </g>
+            </g>
+          </svg>
+          <button type="button" id="grip" hidden aria-label="Skipping stone" aria-describedby="aim-help"></button>
+          </div>
+          <p id="fallback">Enable JavaScript and WebAssembly to skip the stone.</p>
+          <div id="controls" hidden>
+            <div class="aim"><span id="aim-help">Drag to aim, then release</span><span id="velocity">12 m/s · 9°</span></div>
+            <label>Frame <input type="range" id="frame" min="0" value="0"><output id="counter" for="frame">0</output></label>
+            <div class="actions"><button id="play">Skip stone</button><button id="next">Step +1</button><button id="reset">Reset</button><output id="skips" aria-live="polite">0 skips</output></div>
+          </div>
+        </div>
+      </section>
+      <section id="koi" class="wrap">
+        <div class="beneath">
+          <h2>Beneath the surface</h2>
+          <p>Follow the stone down. A splash sends this koi darting away.</p>
+          <p class="note">This is the fish from <a href="#play-pond" data-play="pond">Koi Pond</a>. Your browser runs Timshel’s animation code to bend its ten joints. A Blood renderer draws each pose in ink.</p>
+          <details><summary>Read the animation code</summary>
+            <p>Swim takes two seconds per cycle. Dart takes less than one. The slider blends the two poses before the engine moves the vertices.</p>
+            <pre tabindex="0" role="region" aria-label="Koi animation source"><code>$pose</code></pre>
+          </details>
+        </div>
+        <div class="specimen-wrap">
+          <div id="specimen" role="img" aria-label="A vermilion, black and white koi in profile, with a forked tail and striped fins">
+            <img id="still" src="assets/koi.png" alt="" width="1080" height="502" loading="lazy">
+            <canvas id="fish" data-model="assets/koi.glb" data-module="assets/swimmer.wasm" data-worker="assets/worker.js" width="1080" height="502" hidden></canvas>
+          </div>
+          <p id="koi-static" class="note">A still from the animated model. <a class="reel" data-index="0" href="#watch">Watch Koi Pond ↓</a></p>
+          <div id="koi-controls" hidden>
+            <label class="blend"><span>Swim</span><input id="blend" type="range" min="0" max="100" value="0" aria-label="Blend between Swim and Dart" aria-valuetext="100% swim, 0% dart"><span>Dart</span></label>
+            <div class="actions">
+              <button id="swim" type="button" aria-controls="fish">Pause</button>
+              <button id="joints" type="button" aria-controls="fish">Show joints</button>
+              <a class="reel" data-index="0" href="#watch">Watch the pond <span aria-hidden="true">↓</span></a>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="examples" class="wrap" aria-labelledby="made">
+        <div class="program-head">
+          <h2 id="made">Made with Timshel</h2>
+          <p class="note"><span id="play-note" hidden>Choose <strong>Play</strong> or <strong>Edit</strong> to try a demo in your browser. </span>Select a title to watch the desktop recording.</p>
+        </div>
+        <div class="cinema">
+          <ol class="program" aria-label="Films and examples">
+            ${listing("pond",0,"Koi Pond",12)}
+            ${listing("garden",1,"Garden editor",10)}
+            ${listing("guard",2,"Guard the Avocado",11)}
+            ${listing("avalanche",3,"Avalanche",8)}
+          </ol>
+          <figure>
+            <div class="stage" id="watch">
+              <a href="assets/films/pond-web.mp4" id="cover" class="reel" data-index="0" aria-label="Watch the Koi Pond film, 12 seconds">
+                <img src="assets/films/pond-web.webp" width="960" height="540" alt="Three koi among the lilies" loading="lazy">
+                <svg class="play-print" viewBox="0 0 90 90" aria-hidden="true">
+                  <path fill="var(--paper)" d="M46 2L61 5L74 14L84 27L88 42L85 62L75 75L61 84L44 88L26 84L12 73L4 60L2 43L6 26L17 12L29 6Z"/>
+                  <path fill="currentColor" d="M36 24L68 45L36 65L36 60L34 61L35 33Z"/>
+                </svg>
+              </a>
+              <video hidden id="screen" controls playsinline muted width="960" height="540" preload="none"></video>
+            </div>
+            <figcaption aria-live="polite">
+              $captions
+              <p id="film-error" hidden>Playback failed. Use your browser’s Save link option on the film title to watch it locally.</p>
+            </figcaption>
+          </figure>
+        </div>
+        <dialog id="arcade" aria-labelledby="game-title" aria-describedby="howto">
+          <div class="marquee">
+            <h3 class="brand"><span class="seal">$seal</span><span id="game-title">Guard the Avocado</span></h3>
+            <button id="sound" type="button" aria-label="Game sound" aria-pressed="false" title="Turn on game sound" hidden>
+              <svg viewBox="0 0 28 24" width="26" height="23" aria-hidden="true">
+                <path fill="currentColor" d="M1 8.5 6 8 14 2.3 13.7 22 6 16 1.5 15.7Z"/>
+                <g fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path class="quiet" d="M18 8 26 16 M26 8 18 16"/>
+                  <path class="loud" d="M17.5 7 Q22 12 17.5 17 M21.5 3.5 Q30 12 21.5 20.5"/>
+                </g>
+              </svg>
+            </button>
+            <form method="dialog" id="close-game"><button type="submit" aria-label="Close game">Close <span aria-hidden="true">×</span></button></form>
+          </div>
+          <div class="playboard">
+            <canvas id="game" width="960" height="540" role="application" tabindex="0" aria-labelledby="game-title" aria-describedby="howto keys"
+                    data-model="assets/props.glb" data-garden="assets/garden.glb" data-actor="#fish" data-module="assets/live.wasm" data-worker="assets/worker.js"></canvas>
+            <span id="sight" aria-hidden="true" hidden></span>
+            <div class="game-status">
+              <span id="result" role="status" hidden></span>
+              <button id="watch-instead" type="submit" form="close-game" hidden>Watch film</button>
+            </div>
+          </div>
+          <div class="game-bar">
+            <output id="score" aria-live="polite"></output>
+            <div class="actions" id="player-tools">
+              <button id="turn-left" type="button" aria-label="Turn left" title="Turn left (A)">←</button>
+              <button id="turn-right" type="button" aria-label="Turn right" title="Turn right (D)">→</button>
+              <button id="freeze" type="button" title="Pause or resume (P)">Pause</button>
+              <button id="restart" type="button" title="Restart (R)">Restart</button>
+              <button id="plant" type="button" title="Edit the garden (E)" hidden>Edit garden</button>
+            </div>
+            <div class="actions" id="garden-tools" role="group" aria-label="Garden tools" hidden>
+              <button id="pad" type="button" aria-pressed="true" title="Place a lily pad (2)">Pad</button>
+              <button id="lily" type="button" aria-pressed="false" title="Place a lily (1)">Lily</button>
+              <button id="rock" type="button" aria-pressed="false" title="Place a stone (3)">Stone</button>
+              <button id="move" type="button" aria-pressed="false" title="Move an object (M)">Move</button>
+              <button id="erase" type="button" aria-pressed="false" title="Remove an object (Backspace)">Erase</button>
+              <button id="undo" type="button" title="Undo (Z)" disabled>Undo</button>
+              <button id="redo" type="button" title="Redo (Y)" disabled>Redo</button>
+              <button id="open" type="button" title="Open a garden from this device">Open</button>
+              <button id="save" type="button" title="Download pond.json">Save</button>
+              <button id="done" type="button" title="Return to the pond (E)">Done</button>
+            </div>
+          </div>
+          <p id="howto" aria-live="polite"></p>
+          <p id="keys">Arrow keys aim. Space throws. A and D turn. P pauses. R restarts.</p>
+        </dialog>
+      </section>
+      <section id="engine">
+        <div class="wrap">
+          <div class="program-head">
+            <h2>Inside a frame</h2>
+            <p class="note">Timshel’s own AMD driver drew the films on Linux. The live demos run the same Blood physics and animation code in your browser.</p>
+          </div>
+          <div class="chapters">$sections</div>
+        </div>
+      </section>
+      <section class="wrap" id="guide">
+        <h2>Field guide</h2>
+        <div>
+          <p>Start with the <a href="#examples">playable demos</a>. Copy the address while a demo is open to share it. The engine, games and website are <a href="https://github.com/awburgard/timshel">open source on GitHub ↗</a> under the MIT license.</p>
+          <p>To play on Linux, follow the <a href="https://github.com/awburgard/timshel#build-locally">build guide</a> and run these commands from <code>timshel/blood-engine</code> with Blood 0.0.26. Desktop games use Vulkan by default.</p>
+          <details open><summary>Take your garden to the desktop</summary>
+            <p>Open the <a href="#play-garden" data-play="garden">garden editor</a>. Place a pad, drag it into position with Move, then add a lily. Choose Done to watch the fish swim past.</p>
+            <p>Save downloads <code>pond.json</code> to your device. Open reads it back locally. Your edits stay on your device. To share a garden you planted, send that file along with the editor link. To see your garden in the desktop engine, point it at the file you saved.</p>
+            <pre><code>./dev pond --portable --garden ~/Downloads/pond.json</code></pre>
+            <p>To start with the original garden, run the shorter command.</p>
+            <pre><code>./dev pond --portable</code></pre>
+            <p>Move the mouse to orbit, click to switch between Swim and Dart, and press Tab to edit. Place a lily with 1 or a pad with 2. Press Tab again to return to the pond.</p>
+          </details>
+          <details><summary>Play Guard the Avocado</summary>
+            <pre><code>./dev guard --portable</code></pre>
+            <p>You have ten throws to knock every red crate off the pedestal. A direct hit on the avocado ends the round. In the <a href="#play-guard" data-play="guard">browser game</a>, tap a crate to throw and use the arrows to change your view.</p>
+            <p>On desktop, use WASD to move and the mouse to aim. Click to throw a box. R restarts the level and Escape opens the pause menu.</p>
+          </details>
+          <details><summary>Start an avalanche</summary>
+            <pre><code>./dev portable</code></pre>
+            <p>Watch 300 boxes fall, then throw your own into the pile. Try <a href="#play-avalanche" data-play="avalanche">Avalanche in your browser</a> with 40 extra boxes per run.</p>
+            <p>On desktop, fly with WASD, Space and Shift. Click to throw another box. R resets the pile while keeping the camera in place.</p>
+          </details>
+          <details><summary>How Timshel builds a scene</summary>
+            <p>The engine reads models, materials, joint weights and animations from binary glTF files. The pond starts with one fish model. Each of the three koi gets a different skin, path and clock.</p>
+            <p>The desktop renderer checks what the camera and the sun can see separately. A box just outside your view can still cast a shadow. It draws solid objects first, then transparent surfaces such as ripples and bubbles. Text and menus go on last.</p>
+            <p>Turn on the speaker in Guard or Avalanche. A harder impact makes a louder knock. Turn the camera and the sound moves with the crate. The same Blood code generates and mixes the sounds for both versions. Web Audio plays them in the browser. On Linux, Timshel sends them directly to PulseAudio or PipeWire.</p>
+          </details>
+          <details><summary>How the woodcut moves in 3D</summary>
+            <p>Knock a crate off the pedestal and watch the wood grain and nail heads turn with it. Timshel draws those marks onto the material when it builds the scene. The desktop shader adds denser hatching in the shade.</p>
+            <p>The mountains behind the pedestal come from the same valley drawing at the top of this page. The games also share the bridge seal and the Alder and Blackthorn lettering.</p>
+            <pre><code>./dev classic pond --portable</code></pre>
+            <p>Put <code>classic</code> before any desktop game command to see the same scene in full color with its original materials and lighting.</p>
+          </details>
+          <details><summary>Measure rendering without a window</summary>
+            <pre><code>./dev bench</code></pre>
+            <p>Render 600 frames of Avalanche with Vulkan and save the final image to <code>build/bench.png</code>.</p>
+            <p>On supported AMD hardware, <code>./dev bench-scenes</code> renders the same scenes with both drivers and checks the pictures. The times cover drawing and waiting for the GPU. Physics, animation and displaying the window happen outside that measurement.</p>
+          </details>
+          <details><summary>Use Timshel’s AMD driver</summary>
+            <p>The experimental driver needs Linux, an AMD GFX 11.5 GPU at <code>/dev/dri/renderD128</code> and a Wayland compositor that accepts linear XRGB8888 buffers. Save your work before testing. A GPU reset can interrupt the desktop.</p>
+            <pre><code>./dev pond --native
+    ./dev guard --native
+    ./dev run --native</code></pre>
+            <p>These launch Koi Pond, Guard the Avocado and Avalanche respectively. Timshel manages graphics memory, compiles WGSL shaders and submits work directly to the Linux AMD driver. Its Wayland client hands the finished frame to the desktop. This path runs without Vulkan or OpenGL. The kernel, GPU firmware, desktop, libc and libm remain external.</p>
+          </details>
+          <details><summary>How this page works</summary>
+            <p>Blood draws the valley, cuts the stones and writes the HTML. In your browser, Blood compiled to WebAssembly moves the water, reflects the bridge and simulates the throw with bbox3d. A small JavaScript adapter connects it to the page.</p>
+            <p>The koi uses the desktop model, animation and skinning code. The garden editor shares the engine’s placement, dragging and undo tools. Guard and Avalanche share the desktop games’ physics, meshes and printed materials.</p>
+            <p>The playable scenes use a fixed-height camera and a Blood software renderer in a browser worker. The four films show the native renderer on Linux. Unmute Guard or Avalanche to hear the desktop sound engine. <a href="notices.txt">Software credits ↗</a></p>
+          </details>
+        </div>
+      </section>
+    </main>
+    <footer class="wrap"><a class="brand" href="#top"><span class="seal">$seal</span>Timshel</a>
+      <div class="sources"><a href="https://github.com/awburgard/timshel">GitHub ↗</a>
+        <a href="https://blood-lang.org/">Blood language ↗</a></div></footer>
+    </body>
+    </html>
+    """
+}
+
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text("flight/main.blood")?
+    std.sys.Fs.make_dir_all("dist/assets")?
+    for filename in ["Wordmark.svg","Editor.svg","TimshelAlder.woff2","TimshelBlackthorn.woff2","site.css","browser.js","worker.js","koi.glb","props.glb","garden.glb"] {
+        std.sys.Fs.write("dist/assets/$filename",std.sys.Fs.read("assets/$filename")?)?
+    }
+    std.sys.Fs.make_dir_all("dist/assets/films")?
+    for film in ["pond","pond-editor","guard","avalanche"] {
+        for ext in ["webp","mp4"] {
+            let name = "assets/films/${film}-web.$ext"
+            std.sys.Fs.write("dist/$name",std.sys.Fs.read(name)?)?
+        }
+    }
+    for (print,file) in [("Valley","valley"),("Ledge","ledge"),("Crossing","crossing")] {
+        std.sys.Fs.write("dist/assets/${file}.svg",std.sys.Fs.read("proofs/${print}.svg")?)?
+    }
+    let project = std.sys.Fs.read_text("LICENSE")?
+    let blood = std.sys.Fs.read_text("vendor/THIRD-PARTY-NOTICES.md")?
+    let unicode = std.sys.Fs.read_text("vendor/UNICODE-LICENSE.txt")?
+    let license = std.sys.Fs.read_text("vendor/bbox3d/LICENSE")?
+    let notices = std.sys.Fs.read_text("vendor/bbox3d/THIRD-PARTY-NOTICES.md")?
+    let modules = std.sys.Fs.read_text("vendor/LICENSE")?
+    std.sys.write_text("dist/notices.txt","Timshel\n$project\nBlood math, image and verify\n$modules\n$blood\n$unicode\nbbox3d\n$license\n$notices\nThe films and web models use Microsoft’s Avocado sample from Khronos (CC0) and Timshel’s Alder and Blackthorn typefaces. The koi, river, garden and valley are generated in Blood.\n")?
+    let html = page(source.split("\ntest ")[0])?
+    assert html.contains("<!-- delivery policy -->")
+    std.sys.write_text("dist/index.html",html.replace("<!-- delivery policy -->",delivery.policy(html)?))?
+}
+
+test "source cannot inject HTML" {
+    assert escape("<a>&") == "&lt;a&gt;&amp;"
+}
+
+test "a printed function includes nested blocks and stops before the next example" {
+    let code = "namespace ink\nfn lily() {\n    if x < 2 {\n        draw()\n    }\n}\nfn stone() {}"
+    assert excerpt(code,"fn lily") == "fn lily() {\n    if x &lt; 2 {\n        draw()\n    }\n}"
+}
+
+test "each demo link leads to its own playable control and desktop film" {
+    for id in ["pond","garden","guard","avalanche"] {
+        let row = listing(id,0,"Test",8)
+        let film = if id=="garden" { "pond-editor" } else { id }
+        assert row.contains("id=\"play-$id\"") && row.contains("<button id=\"$id\"")
+        assert row.contains("assets/films/${film}-web.mp4") && row.contains(">0:08</time>")
+        assert row.contains("avc1.64001f") && row.contains("mp4a.40.2") == (id=="guard" || id=="avalanche")
+    }
+}

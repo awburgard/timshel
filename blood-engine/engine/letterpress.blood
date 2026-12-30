@@ -1,0 +1,141 @@
+/// The Timshel print uses Alder for labels, Blackthorn for display type and
+/// two separate ink masks for the bridge seal. All fit on one overlay sheet.
+namespace engine
+
+// Linear equivalents of the site's #f8f7f2, #201f1b, #ac2815 and #c5311a.
+pub const PAPER: Color = Color { r: 0.938686, g: 0.930111, b: 0.887923 }
+pub const INK: Color = Color { r: 0.014444, g: 0.013702, b: 0.010960 }
+pub const RED: Color = Color { r: 0.412543, g: 0.021219, b: 0.007499 }
+pub const SUN: Color = Color { r: 0.558340, g: 0.030713, b: 0.010330 }
+
+const ICON: u64 = 160
+const STRIP: u64 = 176
+const SHEET_WIDTH: u64 = ACROSS * ROOM
+const ROWS: u64 = (COUNT + ACROSS - 1) / ACROSS * ROOM
+const FULL: u64 = ROWS * 2 + STRIP
+
+fn artwork(path: str) -> Picture needs { std.sys.Fs } fails { BadModel } {
+    let p = try { image.png_decode(std.sys.Fs.read(path)?, image.Caps.default(), .Libpng)? } catch { _ => fail bad("Could not read $path") }
+    Picture { width: p.w.to_u64(), height: p.h.to_u64(), pixels: p.pixels }
+}
+
+priv fn relayout(mut letters: Vec<Letter>, y: u64) {
+    for i in 0..letters.len() {
+        letters[i].from_[1] = (letters[i].from_[1]*ROWS.to_f32() + y.to_f32()) / FULL.to_f32()
+        letters[i].part[1] *= ROWS.to_f32() / FULL.to_f32()
+    }
+}
+
+priv fn typeface(path: str) -> Font needs { std.sys.Fs } fails { BadModel } {
+    try { Font.read(std.sys.Fs.read(path)?)? } catch {
+        BadFont { why } => fail bad("$path: $why")
+        _ => fail bad("Could not read $path")
+    }
+}
+
+priv fn printed_type() -> Font needs { std.sys.Fs } fails { BadModel } {
+    let f = typeface("assets/timshel/TimshelAlder.ttf")?
+    let head = typeface("assets/timshel/TimshelBlackthorn.ttf")?
+    relayout(mut f.letters,0)
+    relayout(mut head.letters,ROWS)
+    f.display = head.letters
+    f.sheet.pixels.push_bytes(head.sheet.pixels)
+    let seal = artwork("assets/timshel/seal.png")?
+    if seal.width != ICON || seal.height != ICON { fail bad("Expected a 160px seal") }
+    // Column 0 is black, 1 the red dot, 2 the skipping stone, 3 a dry brush
+    // and 4 a deckled paper edge. The spare border guards their mipmaps.
+    for y in 0..STRIP { for x in 0..SHEET_WIDTH {
+        let (cell,local) = (x/STRIP,x%STRIP)
+        let a: f32 = 0.0
+        if local >= 8 && local < ICON+8 && y >= 8 && y < ICON+8 {
+            let (i,j) = (local-8,y-8)
+            let (u,t) = (i.to_f32()/ICON.to_f32(), j.to_f32()/ICON.to_f32())
+            let off = (j*ICON+i)*4
+            let (r,g) = (seal.pixels[off].to_f32(),seal.pixels[off+1].to_f32())
+            let noise = fiber(i,j,23)
+            if cell == 0 { a = (248.0-r)/216.0 }
+            else if cell == 1 { a = (r-g-1.0)/142.0 }
+            else if cell == 2 {
+                let d = (u-0.5)*2.1
+                let h = (t-0.49)*2.2 + 0.13*d
+                if d*d+h*h < 0.93 + noise*0.023 + 0.05*std.f32.sin(22.0*u) && !(t>0.26 && t<0.32-0.14*(u-0.25) && u>0.24 && u<0.49) { a = 1.0 }
+            } else if cell == 3 {
+                let top = 0.30-0.15*u+0.05*std.f32.cos(u*13.0) + noise*0.05
+                let bottom = 0.92-0.31*u+0.06*std.f32.sin(u*19.0)-noise*0.09
+                if t>top && t<bottom && u>0.013+0.088*t && u<1.03-0.20*t { a = 1.0 }
+            } else if cell == 4 && u < 0.55 + 0.18*std.f32.sin(t*17.0) + 0.19*fiber(j,31,4) + 0.07*noise { a = 1.0 }
+        }
+        let byte = (std.num.clamp(a,0.0,1.0)*255.0+0.5).to_u8()
+        for _ in 0..4 { f.sheet.pixels.push(byte) }
+    } }
+    f.sheet.height = FULL
+    f
+}
+
+pub fn Assets.lettering(mut a: Assets) -> Font needs { std.sys.Fs, std.sys.Env } fails { BadModel } {
+    let mode = std.sys.Env.var("TIMSHEL_STYLE") ?? "woodcut"
+    if mode != "classic" && mode != "woodcut" { fail bad("TIMSHEL_STYLE expects woodcut or classic") }
+    a.woodcut = mode == "woodcut"
+    let f = if a.woodcut { printed_type()? } else { typeface("assets/fonts/NotoSans-Black.ttf")? }
+    a.set_font(f)
+    f
+}
+
+fn Overlay.icon(mut o: Overlay, n: u64, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    let (sw,sh) = (SHEET_WIDTH.to_f32(),FULL.to_f32())
+    let part = [(n*STRIP+8).to_f32()/sw,(ROWS*2+8).to_f32()/sh,ICON.to_f32()/sw,ICON.to_f32()/sh]
+    o.push(x,y,w,h,part,color,[1.0,0.5])
+}
+
+pub fn Overlay.seal(mut o: Overlay, x: f32, y: f32, size: f32) {
+    o.panel(x,y,size,size,PAPER)
+    o.icon(0,x,y,size,size,INK)
+    o.icon(1,x,y,size,size,SUN)
+}
+
+pub fn Overlay.stone(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, color: Color) { o.icon(2,x,y,w,h,color) }
+pub fn Overlay.rule(mut o: Overlay, x: f32, y: f32, w: f32, h: f32, color: Color) { o.icon(3,x,y,w,h,color) }
+
+/// Use at the top of a scene so the mark and counters remain legible over
+/// both sky and dark objects. The field fits the type, including narrow views.
+pub fn Overlay.masthead(mut o: Overlay, f: Font, title: str, label: str = "") {
+    let width = f.width(title,46.0,true)
+    let right = f.width(label,40.0,true)
+    let size = std.f32.min(1.0,o.wide/(width+right+290.0))
+    let edge = 44.0*size
+    o.panel(0.0,0.0,(147.0+width)*size,114.0*size,PAPER)
+    o.seal(edge,40.0*size,58.0*size)
+    o.text(f,title,120.0*size,85.0*size,46.0*size,INK,.Left,true)
+    if label != "" {
+        o.panel(o.wide-edge-(right+18.0)*size,0.0,(right+62.0)*size,104.0*size,PAPER)
+        o.text(f,label,o.wide-edge,84.0*size,40.0*size,RED,.Right,true)
+    }
+}
+
+@overflow(wrap) pub fn fiber(x: u64, y: u64, seed: u64) -> f32 {
+    let h = (x*374761393 + y*668265263 + seed*2147483647) & 0xFFFF_FFFF
+    let k = ((h ^ h >> 13)*1274126177) & 0xFFFF_FFFF
+    ((k ^ k >> 16) & 0xFFFF).to_f32()/65535.0
+}
+
+test "both typefaces and all five stamps fit a single sheet without overlapping" {
+    let a = Letter { advance: 0.4, part: [0.1,1.0], size: [0.4,0.7] }
+    let b = Letter { advance: 0.6, part: [0.1,1.0], size: [0.5,0.7] }
+    let f = Font { letters: Vec.filled(COUNT,a), display: Vec.filled(COUNT,b), sheet: Picture.solid(0,0,0) }
+    relayout(mut f.letters,0)
+    relayout(mut f.display,ROWS)
+    assert f.printed() && f.width("x",10.0) == 4.0 && f.width("x",10.0,true) == 6.0
+    assert f.letters[0].part[1] == f.display[0].from_[1]
+    assert f.display[0].from_[1]+f.display[0].part[1] <= (2*ROWS).to_f32()/FULL.to_f32()
+    assert 5*STRIP <= SHEET_WIDTH && ICON+16 == STRIP
+    let o = Overlay.new(360,800)
+    o.masthead(f,"Level 101","12 crates")
+    // Seal background, two masks, two paper panels and one quad per letter.
+    assert painted(o.bytes) == 5 + 9 + 9
+    for i in 0..painted(o.bytes) {
+        let offset = i*PAINTED_SIZE
+        let x = std.f32.from_bits(std.bytes.load_u32_le(o.bytes,offset))
+        let w = std.f32.from_bits(std.bytes.load_u32_le(o.bytes,offset+8))
+        assert x >= -1.0001 && x+w <= 1.0001
+    }
+}

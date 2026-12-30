@@ -1,0 +1,564 @@
+/// Runs machine code on the CPU, one wave after the other, to see what it does before a GPU gets it. It reads the finished words, and
+/// so also tells of mistakes in how they were put together. Memory is only what it is given: reaching for more is a [[Fault]].
+namespace amdgpu
+
+/// Memory at an address of the GPU.
+pub struct Region { pub address: u64, pub words: Vec<u32> }
+
+@derive(Copy, Eq, Show) pub enum Fault {
+    /// Read or wrote where there is no memory.
+    Outside { address: u64 }
+    /// Not an instruction that this knows.
+    Unknown { word: u32 }
+    /// Ran past the end of the code.
+    NoEnd
+    /// A wave took more steps than it was given.
+    TooLong
+    /// Wrote to a register that is still being sent, or read one that is still being loaded, without a wait in between.
+    TooEarly { register: u32 }
+}
+
+/// What to run, as in [[Launch]].
+pub struct Trial { pub code: Vec<u32>, pub threads: (u32, u32), pub groups: (u32, u32), pub data: Vec<u32>, pub most_steps: u64 = 1_000_000 }
+
+/// What is in registers that nobody has written to. It is not zero, for that would hide mistakes.
+const UNWRITTEN: u32 = 0xDEAD_1234
+const WAVE: u64 = 32
+
+/// What a wave of a drawing shader sent: where to, which thread, and up to four numbers.
+@derive(Copy) struct Sent { target: Target, lane: u64, values: [u32; 4] }
+
+struct Wave {
+    scalars: Vec<u32>, vectors: Vec<u32>, was_zero: bool = false, at: u64 = 0, literal: u32 = 0
+    sent: Vec<Sent> = []
+    /// Vector registers that are on their way out, vector registers that are on their way in, and scalar ones on their way in.
+    leaving: Vec<u32> = []
+    coming: Vec<u32> = []
+    coming_scalars: Vec<u32> = []
+    /// The first register that was used too early.
+    hurried: Option<u32> = .None
+    /// For pixels: number `channel` of link `link` at the first corner of the triangle, and how far it is from there to the others.
+    parameters: Vec<[f32; 3]> = []
+}
+
+@overflow(wrap) priv fn add(a: u32, b: u32) -> u32 { a + b }
+@overflow(wrap) priv fn sub(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap) priv fn mul(a: u32, b: u32) -> u32 { a * b }
+fn float(x: u32) -> f32 { std.f32.from_bits(x) }
+
+pub fn ScalarOp.of(o: ScalarOp, a: u32, b: u32) -> u32 {
+    match o { .Add => add(a, b), .Sub => sub(a, b), .ShiftLeft => a << (b & 31), .ShiftRight => a >> (b & 31), .BitField => { let size = b >> 16 & 127; let moved = a >> (b & 31); if size >= 32 { moved } else { moved & ((1u32 << size) - 1) } }, .And => a & b, .Or => a | b, .AndNot => a & ~b, .Mul => mul(a, b) }
+}
+/// What the operation makes of these numbers.
+pub fn VectorOp.of(o: VectorOp, a: u32, b: u32) -> u32 {
+    let (x, y) = (float(a), float(b))
+    match o {
+        .AddFloat => (x + y).to_bits(), .SubFloat => (x - y).to_bits(), .MulFloat => (x * y).to_bits(), .MinFloat => std.f32.min(x, y).to_bits(), .MaxFloat => std.f32.max(x, y).to_bits()
+        .MinInt => std.num.min(a.to_i32(), b.to_i32()).to_u32(), .MaxInt => std.num.max(a.to_i32(), b.to_i32()).to_u32(), .MinUint => std.num.min(a, b), .MaxUint => std.num.max(a, b)
+        .ShiftLeft => b << (a & 31), .ShiftRight => b >> (a & 31), .ShiftRightInt => (b.to_i32() >> (a & 31).to_i32()).to_u32()
+        .And => a & b, .Or => a | b, .Xor => a ^ b, .AddInt => add(a, b), .SubInt => sub(a, b)
+    }
+}
+pub fn MoveOp.of(o: MoveOp, a: u32) -> u32 {
+    let x = float(a)
+    let turn: f32 = 6.2831853
+    match o {
+        .Move => a, .IntToFloat => a.to_i32().to_f32().to_bits(), .UintToFloat => a.to_f32().to_bits(), .FloatToUint => x.to_u32_sat(), .FloatToInt => x.to_i32_sat().to_u32()
+        .Fraction => (x - x.floor()).to_bits(), .Truncate => x.trunc().to_bits(), .Ceiling => x.ceil().to_bits(), .Round => std.f32.round_ties_even(x).to_bits(), .Floor => x.floor().to_bits()
+        .Exp2 => std.f32.exp2(x).to_bits(), .Log2 => std.f32.log2(x).to_bits(), .Reciprocal => (1.0 / x).to_bits(), .ReciprocalRoot => (1.0 / x.sqrt()).to_bits(), .Root => x.sqrt().to_bits()
+        .Sin => std.f32.sin((x - x.floor()) * turn).to_bits(), .Cos => std.f32.cos((x - x.floor()) * turn).to_bits(), .Not => ~a
+    }
+}
+pub fn TripleOp.of(o: TripleOp, a: u32, b: u32, c: u32) -> u32 {
+    match o { .MulAdd => std.f32.fma(float(a), float(b), float(c)).to_bits(), .MulLow => mul(a, b), .MulHigh => std.u32.mul_hi(a, b) }
+}
+pub fn Relation.of(r: Relation, k: Kind, a: u32, b: u32) -> bool {
+    match k {
+        .Float => { let (x, y) = (float(a), float(b)); match r { .Less => x < y, .Equal => x == y, .LessEqual => x <= y, .Greater => x > y, .NotEqual => x != y, .GreaterEqual => x >= y } }
+        .Int => { let (x, y) = (a.to_i32(), b.to_i32()); match r { .Less => x < y, .Equal => x == y, .LessEqual => x <= y, .Greater => x > y, .NotEqual => x != y, .GreaterEqual => x >= y } }
+        .Uint => match r { .Less => a < b, .Equal => a == b, .LessEqual => a <= b, .Greater => a > b, .NotEqual => a != b, .GreaterEqual => a >= b }
+    }
+}
+
+/// A number with a point in 16 bits, cut off towards zero as `rtz` says.
+priv fn half(bits: u32) -> u32 {
+    let (sign, x) = (bits >> 16 & 0x8000, bits & 0x7FFF_FFFF)
+    if x > 0x7F80_0000 { return sign | 0x7E00 }
+    if x == 0x7F80_0000 { return sign | 0x7C00 }
+    let power = (x >> 23).to_i32() - 112
+    if power >= 31 { return sign | 0x7BFF }
+    if power <= 0 { return if power < -10 { sign } else { sign | (x & 0x7F_FFFF | 0x80_0000) >> (14 - power).to_u32() } }
+    sign | power.to_u32() << 10 | x >> 13 & 0x3FF
+}
+/// And back.
+fn unhalf(bits: u32) -> f32 {
+    let (power, rest) = (bits >> 10 & 31, bits & 0x3FF)
+    let size = if power == 0 { rest.to_f32() / 16777216.0 } else if power == 31 { std.f32.from_bits(0x7F80_0000 | rest << 13) } else { std.f32.from_bits((power + 112) << 23 | rest << 13) }
+    if bits & 0x8000 != 0 { -size } else { size }
+}
+
+/// The next word of the code.
+priv fn Wave.fetch(mut w: Wave, code: [u32]) -> u32 fails { Fault } {
+    if w.at >= code.len() { fail .NoEnd }
+    w.at += 1
+    code[w.at - 1]
+}
+/// What a source is in a thread.
+priv fn Wave.read(w: Wave, source: u32, lane: u64) -> u32 fails { Fault } {
+    if source >= FIRST_VECTOR { if w.coming.contains(source - FIRST_VECTOR) { fail .TooEarly { register: source - FIRST_VECTOR } }; return w.vectors[(source - FIRST_VECTOR).to_u64() * WAVE + lane] }
+    if is_scalar(source) { if w.coming_scalars.contains(source) { fail .TooEarly { register: source } }; return w.scalars[source.to_u64()] }
+    if source >= 128 && source <= 192 { return source - 128 }
+    if source > 192 && source <= 208 { return sub(192, source) }
+    if source == LITERAL { return w.literal }
+    for (value, number) in FLOATS { if number == source { return value.to_bits() } }
+    fail .Unknown { word: source }
+}
+fn Wave.write(mut w: Wave, register: u32, lane: u64, value: u32) {
+    if w.hurried.is_none() && (w.leaving.contains(register) || w.coming.contains(register)) { w.hurried = .Some(register) }
+    w.vectors[register.to_u64() * WAVE + lane] = value }
+priv fn Wave.is_on(w: Wave, lane: u64) -> bool { w.scalars[EXEC.to_u64()] >> lane.to_u32() & 1 == 1 }
+
+priv fn place(regions: Vec<Region>, address: u64) -> (u64, u64) fails { Fault } {
+    for i in 0..regions.len() {
+        let r = regions[i].address
+        if address % 4 == 0 && address >= r && (address - r) / 4 < regions[i].words.len() { return (i, (address - r) / 4) }
+    }
+    fail .Outside { address }
+}
+
+/// What a number in sRGB is, and back.
+fn linear(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+
+fn bright(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// Approximate the long and short axes of the texture footprint using the two
+/// derivatives of the pixel quad. Bound the number of filtered samples by the
+/// sampler setting, and never go below the full-resolution level.
+@derive(Copy) priv struct Footprint { x: f32 = 0.0, y: f32 = 0.0, level: f32 = 0.0, taps: u32 = 1 }
+priv fn footprint(dx: [f32;2], dy: [f32;2], width: f32, height: f32, last: f32, sharp: bool) -> Footprint {
+    let (a,b,c,d) = (dx[0]*width,dx[1]*height,dy[0]*width,dy[1]*height)
+    let (across,down) = ((a*a+b*b).sqrt(),(c*c+d*d).sqrt())
+    let major = std.f32.max(across,down)
+    let minor = std.f32.max(1.0,std.f32.min(across,down))
+    let scale = if sharp { std.f32.max(minor,major*0.125) } else { std.f32.max(major,1.0) }
+    let taps = std.num.clamp((major/scale).ceil().to_u32_sat(),1,8)
+    let step = if across>down { dx } else { dy }
+    Footprint { x: step[0], y: step[1], level: std.f32.min(last,std.f32.log2(scale)), taps }
+}
+
+test "texture magnification and a square footprint need only one sample" {
+    let single = footprint([0.0,0.0],[0.0,0.0],128.0,256.0,7.0,true)
+    assert single.level == 0.0 && single.taps == 1
+    let square = footprint([0.125,0.0],[0.0,0.0625],128.0,256.0,8.0,true)
+    assert square.taps == 1 && square.level == 4.0
+}
+
+test "anisotropic filtering follows the longer axis and respects the eight sample limit" {
+    let x = footprint([0.25,0.0],[0.0,0.03125],128.0,256.0,8.0,true)
+    assert x.taps == 4 && x.level == 3.0 && x.x == 0.25 && x.y == 0.0
+    let y = footprint([0.0,0.0],[0.0,-0.5],128.0,256.0,8.0,true)
+    assert y.taps == 8 && y.level == 4.0 && y.x == 0.0 && y.y == -0.5
+    let flat = footprint([0.0,0.0],[0.0,-0.5],128.0,256.0,8.0,false)
+    assert flat.taps == 1 && flat.level == 7.0
+    assert footprint([0.0,0.0],[0.0,-0.5],128.0,256.0,2.0,true).level == 2.0
+}
+
+/// A texture between its pixels and levels, repeated.
+priv fn sampled(t: [u32; 8], x: f32, y: f32, level: f32, regions: Vec<Region>) -> [f32; 4] fails { Fault } {
+    let (width, height, count) = ((t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1, (t[2] >> 14 & 0x3FFF) + 1, (t[1] >> 16 & 15) + 1)
+    let address = (t[0].to_u64() | (t[1] & 255).to_u64() << 32) << 8
+    let (levels, _size) = texture_levels(width, height, count)
+    let out: [f32; 4] = [0.0; 4]
+    let low = level.floor()
+    for (n, share) in [(low.to_u32(), 1.0 - (level - low)), (std.num.min(low.to_u32() + 1, count - 1), level - low)] {
+        if share == 0.0 { continue }
+        let l = levels[n.to_u64()]
+        // Pixels have their color in their middle.
+        let (u, v) = ((x - x.floor()) * l.width.to_f32() - 0.5, (y - y.floor()) * l.height.to_f32() - 0.5)
+        for (dx, part_x) in [(0i32, 1.0 - (u - u.floor())), (1, u - u.floor())] { for (dy, part_y) in [(0i32, 1.0 - (v - v.floor())), (1, v - v.floor())] {
+            let (w, h) = (l.width.to_i32(), l.height.to_i32())
+            let (px, py) = (((u.floor().to_i32() + dx) % w + w) % w, ((v.floor().to_i32() + dy) % h + h) % h)
+            let (r, i) = place(regions, address + l.start + py.to_u64() * l.stride + px.to_u64() * 4)?
+            let word = regions[r].words[i]
+            for k in 0..4u32 { let c = (word >> (k * 8) & 255).to_f32() / 255.0; out[k.to_u64()] += (if k < 3 && t[1] >> 20 & 511 == SRGB8 { linear(c) } else { c }) * part_x * part_y * share }
+        } }
+    }
+    out
+}
+
+/// `image_sample_c_lz` on a depth, which is in rows here and not in the blocks of the hardware: see [[emulate_drawing]].
+priv fn Wave.compare_depth(mut w: Wave, more: u32, last: u32, regions: Vec<Region>) fails { Fault } {
+    let (texture, sampler, to) = ((more >> 16 & 31) * 4, (more >> 26 & 31) * 4, more >> 8 & 255)
+    let t: [u32; 4] = [0; 4]
+    for k in 0..4u32 { t[k.to_u64()] = w.read(texture + k, 0)? }
+    if t[1] >> 20 & 511 != DEPTH32 || t[3] >> 20 & 31 != DEPTH_BLOCKS || w.read(sampler, 0)? != 0x0800_3092 { fail .Unknown { word: t[3] } }
+    let (width, height) = ((t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1, (t[2] >> 14 & 0x3FFF) + 1)
+    let address = (t[0].to_u64() | (t[1] & 255).to_u64() << 32) << 8
+    let found: [u32; 32] = [0; 32]
+    for i in 0..WAVE {
+        if !w.is_on(i) { continue }
+        let z = std.f32.clamp(float(w.read(FIRST_VECTOR + (more & 255), i)?), 0.0, 1.0)
+        let u = float(w.read(FIRST_VECTOR + (last & 255), i)?) * width.to_f32() - 0.5
+        let v = float(w.read(FIRST_VECTOR + (last >> 8 & 255), i)?) * height.to_f32() - 0.5
+        let sum: f32 = 0.0
+        for (dx, part_x) in [(0i32, 1.0 - (u - u.floor())), (1, u - u.floor())] { for (dy, part_y) in [(0i32, 1.0 - (v - v.floor())), (1, v - v.floor())] {
+            // Outside, the last pixel goes on.
+            let (x, y) = (std.num.clamp(u.floor().to_i32_sat(), -2, width.to_i32()) + dx, std.num.clamp(v.floor().to_i32_sat(), -2, height.to_i32()) + dy)
+            let n = (std.num.clamp(y, 0, height.to_i32() - 1) * width.to_i32() + std.num.clamp(x, 0, width.to_i32() - 1)).to_u64()
+            let (r, at) = place(regions, address + n * 4)?
+            if z <= float(regions[r].words[at]) { sum += part_x * part_y }
+        } }
+        found[i] = sum.to_bits()
+    }
+    for i in 0..WAVE { if w.is_on(i) { w.write(to, i, found[i]) } }
+    w.coming.push(to)
+}
+
+/// `image_load` with a sample. The picture is in rows here, with all samples of a pixel one after the other: see [[emulate_drawing]].
+priv fn Wave.load_sample(mut w: Wave, more: u32, last: u32, regions: Vec<Region>) fails { Fault } {
+    let (texture, to) = ((more >> 16 & 31) * 4, more >> 8 & 255)
+    let t: [u32; 8] = [0; 8]
+    for k in 0..8u32 { t[k.to_u64()] = w.read(texture + k, 0)? }
+    if t[1] >> 20 & 511 != SRGB8 || t[3] >> 20 & 31 != SMOOTH_BLOCKS || t[3] >> 28 != 14 || t[3] & 0xFFF != 0xF2E { fail .Unknown { word: t[3] } }
+    let (width, height) = ((t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1, (t[2] >> 14 & 0x3FFF) + 1)
+    let address = (t[0].to_u64() | (t[1] & 255).to_u64() << 32) << 8
+    let found: [[u32; 4]; 32] = [[0; 4]; 32]
+    for i in 0..WAVE {
+        if !w.is_on(i) { continue }
+        let (x, y, sample) = (w.read(FIRST_VECTOR + (more & 255), i)?, w.read(FIRST_VECTOR + (last & 255), i)?, w.read(FIRST_VECTOR + (last >> 8 & 255), i)?)
+        // Outside there is nothing.
+        if x >= width || y >= height || sample >= 4 { continue }
+        let (r, at) = place(regions, address + (((y * width + x) * 4 + sample) * 4).to_u64())?
+        let word = regions[r].words[at]
+        for (k, shift) in [(0u64, 16u32), (1, 8), (2, 0), (3, 24)] { let c = (word >> shift & 255).to_f32() / 255.0; found[i][k] = (if k < 3 { linear(c) } else { c }).to_bits() }
+    }
+    for i in 0..WAVE { if w.is_on(i) { for k in 0..4u32 { w.write(to + k, i, found[i][k.to_u64()]) } } }
+    for k in 0..4u32 { w.coming.push(to + k) }
+}
+
+/// Does one instruction. Answers whether it was the last.
+fn Wave.step(mut w: Wave, code: [u32], mut regions: Vec<Region>) -> bool fails { Fault } {
+    let is_last = w.do_step(code, mut regions)?
+    if w.hurried is .Some(register) { fail .TooEarly { register } }
+    is_last
+}
+
+priv fn Wave.do_step(mut w: Wave, code: [u32], mut regions: Vec<Region>) -> bool fails { Fault } {
+    let word = w.fetch(code)?
+    let (low, second, to) = (word & 511, word >> 9 & 255, word >> 17 & 255)
+    if word >> 23 == 0x17F {
+        let by = (word & 0xFFFF).to_u16().to_i16().to_i64()
+        match word >> 16 & 127 {
+            0x30 => { return true }
+            // Only a hint.
+            0x07 => {}
+            0x09 => {
+                // Each kind has bits of its own, which are all on if it isn't waited for.
+                if word >> 10 & 63 == 0 { w.coming.clear() }
+                if word >> 4 & 63 == 0 { w.coming_scalars.clear() }
+                if word & 7 == 0 { w.leaving.clear() }
+            }
+            0x25 => if w.scalars[EXEC.to_u64()] == 0 { w.at = (w.at.to_i64() + by).to_u64() }
+            0x22 => if w.was_zero { w.at = (w.at.to_i64() + by).to_u64() }
+            0x26 => if w.scalars[EXEC.to_u64()] != 0 { w.at = (w.at.to_i64() + by).to_u64() }
+            _ => fail .Unknown { word }
+        }
+    } else if word >> 23 == 0x17E {
+        if word >> 16 & 127 != 6 { fail .Unknown { word } }
+        w.was_zero = w.read(word & 255, 0)? == w.read(word >> 8 & 255, 0)?
+    } else if word == 0xBC7C_0000 {
+    } else if word == 0xBEFE_1C7E {
+        let on = w.scalars[EXEC.to_u64()]
+        let all: u32 = 0
+        for q in 0..8u32 { if on >> (q * 4) & 15 != 0 { all = all | 15 << (q * 4) } }
+        w.scalars[EXEC.to_u64()] = all
+    } else if word >> 26 == 0x3E {
+        let more = w.fetch(code)?
+        for t in TARGETS {
+            if t.number().0 != word >> 4 & 63 { continue }
+            for i in 0..WAVE {
+                if !w.is_on(i) { continue }
+                let x = Sent { target: t, lane: i, values: [0; 4] }
+                for k in 0..4u32 { if word >> k & 1 == 1 { x.values[k.to_u64()] = w.read(FIRST_VECTOR + (more >> (k * 8) & 255), i)? } }
+                w.sent.push(x)
+            }
+            if w.scalars[EXEC.to_u64()] != 0 { for k in 0..4u32 { if word >> k & 1 == 1 { w.leaving.push(more >> (k * 8) & 255) } } }
+            return false
+        }
+        fail .Unknown { word }
+    } else if word >> 24 == 0xCE {
+        // The first three threads of each square get the three corners.
+        let n = (word >> 10 & 63).to_u64() * 4 + (word >> 8 & 3).to_u64()
+        if n >= w.parameters.len() { fail .Unknown { word } }
+        for i in 0..WAVE { if w.is_on(i) { w.write(word & 255, i, if i % 4 < 3 { w.parameters[n][i % 4].to_bits() } else { UNWRITTEN }) } }
+    } else if word >> 24 == 0xCD {
+        let more = w.fetch(code)?
+        let (a, b, c) = (more & 511, more >> 9 & 511, more >> 18 & 511)
+        let is_first = word >> 16 & 127 == 0
+        let out: [u32; 32] = [0; 32]
+        for i in 0..WAVE {
+            if !w.is_on(i) { continue }
+            let q = i / 4 * 4
+            let by = float(w.read(b, i)?)
+            out[i] = (if is_first { std.f32.fma(float(w.read(a, q + 1)?), by, float(w.read(c, q)?)) } else { std.f32.fma(float(w.read(a, q + 2)?), by, float(w.read(c, i)?)) }).to_bits()
+        }
+        for i in 0..WAVE { if w.is_on(i) { w.write(word & 255, i, out[i]) } }
+    } else if word >> 26 == 0x3D {
+        let more = w.fetch(code)?
+        let base = (word & 63).to_u64() * 2
+        let start = w.scalars[base].to_u64() | w.scalars[base + 1].to_u64() << 32
+        let count: u64 = match word >> 18 & 255 { 2 => 4, 3 => 8, _ => fail .Unknown { word } }
+        for k in 0..count { let (r, n) = place(regions, start + (more & 4095).to_u64() + k * 4)?; w.scalars[(word >> 6 & 127).to_u64() + k] = regions[r].words[n]; w.coming_scalars.push((word >> 6 & 127) + k.to_u32()) }
+    } else if word >> 26 == 0x3C {
+        let (more, last) = (w.fetch(code)?, w.fetch(code)?)
+        if word == 0xF090_0105 { w.compare_depth(more, last, regions)?; return false }
+        if word == 0xF000_0F99 { w.load_sample(more, last, regions)?; return false }
+        let largest = word == 0xF07C_0F05
+        if !largest && word != 0xF06C_0F05 { fail .Unknown { word } }
+        let (texture, sampler) = ((more >> 16 & 31) * 4, (more >> 26 & 31) * 4)
+        let t: [u32; 8] = [0; 8]
+        for k in 0..8u32 { t[k.to_u64()] = w.read(texture + k, 0)? }
+        // Only what [[Texture.description]] makes, and any of the samplers.
+        if t[3] >> 20 & 31 != 0 || !(t[1] >> 20 & 511 == SRGB8 || t[1] >> 20 & 511 == PLAIN8) || w.read(sampler + 2, 0)? >> 20 & 15 == 0 { fail .Unknown { word } }
+        let sharp = w.read(sampler,0)? == sampler_description(true)[0]
+        let found: [[u32; 4]; 32] = [[0; 4]; 32]
+        for i in 0..WAVE {
+            if !w.is_on(i) { continue }
+            let (x, y) = (float(w.read(FIRST_VECTOR + (more & 255), i)?), float(w.read(FIRST_VECTOR + (last & 255), i)?))
+            let shape = Footprint {}
+            if !largest {
+                // How far the next pixels to the right and below are, in pixels of the texture.
+                let q = i / 4 * 4
+                let (width, height) = (((t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1).to_f32(), ((t[2] >> 14 & 0x3FFF) + 1).to_f32())
+                let steps: [[f32;2];2] = [[0.0,0.0];2]
+                for n in [1u64, 2] {
+                    let du = float(w.read(FIRST_VECTOR + (more & 255), q+n)?) - float(w.read(FIRST_VECTOR + (more & 255),q)?)
+                    let dv = float(w.read(FIRST_VECTOR + (last & 255), q+n)?) - float(w.read(FIRST_VECTOR + (last & 255),q)?)
+                    steps[n-1] = [du,dv]
+                }
+                shape = footprint(steps[0],steps[1],width,height,(t[1] >> 16 & 15).to_f32(),sharp)
+            }
+            let color: [f32;4] = [0.0;4]
+            for k in 0..shape.taps {
+                let off = (k.to_f32()+0.5)/shape.taps.to_f32()-0.5
+                let part = sampled(t,x+shape.x*off,y+shape.y*off,shape.level,regions)?
+                for j in 0..4u64 { color[j] += part[j]/shape.taps.to_f32() }
+            }
+            for k in 0..4u64 { found[i][k] = color[k].to_bits() }
+        }
+        for i in 0..WAVE { if w.is_on(i) { for k in 0..4u32 { w.write((more >> 8 & 255) + k, i, found[i][k.to_u64()]) } } }
+        for k in 0..4u32 { w.coming.push((more >> 8 & 255) + k) }
+    } else if word >> 26 == 0x38 {
+        let more = w.fetch(code)?
+        let d = (more >> 16 & 31).to_u64() * 4
+        if word >> 18 & 127 != 26 || more >> 23 & 1 != 1 || w.scalars[d + 3] != 0x0043_FFAC { fail .Unknown { word } }
+        // Elements of 16 bytes, in which 32 threads lie beside each other.
+        for k in 0..4u64 { let _ = w.read((d + k).to_u32(), 0)? }
+        let ring = w.scalars[d].to_u64() | (w.scalars[d + 1] & 0xFFFF).to_u64() << 32
+        let stride = (w.scalars[d + 1] >> 16 & 0x3FFF).to_u64()
+        let (more_bytes, start) = ((word & 4095).to_u64(), w.scalars[(more >> 24).to_u64()].to_u64())
+        for i in 0..WAVE {
+            if !w.is_on(i) { continue }
+            let index = w.read(FIRST_VECTOR + (more & 255), i)?.to_u64()
+            if more_bytes >= stride { fail .Outside { address: ring + more_bytes } }
+            let at = ring + start + index / 32 * stride * 32 + more_bytes / 16 * 16 * 32 + index % 32 * 16 + more_bytes % 16
+            let (r, n) = place(regions, at)?
+            regions[r].words[n] = w.read(FIRST_VECTOR + (more >> 8 & 255), i)?
+        }
+    } else if word >> 23 == 0x17D {
+        let register = (word >> 16 & 127).to_u64()
+        if word & 255 == LITERAL { w.literal = w.fetch(code)? }
+        let x = w.read(word & 255, 0)?
+        match word >> 8 & 255 {
+            0 => w.scalars[register] = x
+            0x20 => { let on = w.scalars[EXEC.to_u64()]; w.scalars[register] = on; w.scalars[EXEC.to_u64()] = on & x }
+            _ => fail .Unknown { word }
+        }
+    } else if word >> 30 == 2 {
+        if word & 255 == LITERAL || word >> 8 & 255 == LITERAL { w.literal = w.fetch(code)? }
+        let (a, b) = (w.read(word & 255, 0)?, w.read(word >> 8 & 255, 0)?)
+        for o in SCALAR_OPS { if o.number().0 == word >> 23 & 127 { w.scalars[(word >> 16 & 127).to_u64()] = o.of(a, b); return false } }
+        fail .Unknown { word }
+    } else if word >> 26 == 0x35 {
+        let more = w.fetch(code)?
+        if word >> 16 & 1023 == 0x31F {
+            // How many threads come before each one, on or off.
+            let plus = w.read(more >> 9 & 511, 0)?
+            for i in 0..WAVE { if w.is_on(i) { w.write(word & 255, i, add(plus, i.to_u32())) } }
+            return false
+        }
+        if word >> 16 & 1023 == 0x12F {
+            for i in 0..WAVE { if w.is_on(i) { let x = half(w.read(more & 511, i)?) | half(w.read(more >> 9 & 511, i)?) << 16; w.write(word & 255, i, x) } }
+            return false
+        }
+        if more & 511 == LITERAL || more >> 9 & 511 == LITERAL || more >> 18 & 511 == LITERAL { w.literal = w.fetch(code)? }
+        for o in TRIPLE_OPS {
+            if o.number().0 != word >> 16 & 1023 { continue }
+            for i in 0..WAVE { if w.is_on(i) { let x = o.of(w.read(more & 511, i)?, w.read(more >> 9 & 511, i)?, w.read(more >> 18 & 511, i)?); w.write(word & 255, i, x) } }
+            return false
+        }
+        fail .Unknown { word }
+    } else if word >> 26 == 0x32 {
+        // Two at once: both read before either writes.
+        let more = w.fetch(code)?
+        if low == LITERAL || more & 511 == LITERAL { w.literal = w.fetch(code)? }
+        let to_x = more >> 24
+        let to_y = (more >> 17 & 127) << 1 | (if to_x % 2 == 0 { 1 } else { 0 })
+        let found: [[u32; 2]; 32] = [[0; 2]; 32]
+        for (n, number, a, b, d) in [(0u64, word >> 22 & 15, low, word >> 9 & 255, to_x), (1, word >> 17 & 31, more & 511, more >> 9 & 255, to_y)] {
+            let op: Option<HalfOp> = .None
+            for o in HALF_OPS { if o.number().0 == number { op = .Some(o) } }
+            let .Some(o) = op else { fail .Unknown { word } }
+            for i in 0..WAVE {
+                if !w.is_on(i) { continue }
+                let x = w.read(a, i)?
+                let y = if o is .Move { 0 } else { w.read(FIRST_VECTOR + b, i)? }
+                found[i][n] = match o {
+                    .AddProduct => std.f32.fma(float(x), float(y), float(w.read(FIRST_VECTOR + d, i)?)).to_bits()
+                    .MulFloat => VectorOp.MulFloat.of(x, y), .AddFloat => VectorOp.AddFloat.of(x, y), .SubFloat => VectorOp.SubFloat.of(x, y), .MaxFloat => VectorOp.MaxFloat.of(x, y), .MinFloat => VectorOp.MinFloat.of(x, y)
+                    .AddInt => VectorOp.AddInt.of(x, y), .ShiftLeft => VectorOp.ShiftLeft.of(x, y), .And => VectorOp.And.of(x, y), .Move => x
+                    .Pick => if w.scalars[VCC.to_u64()] >> i.to_u32() & 1 == 1 { y } else { x }
+                }
+            }
+        }
+        for i in 0..WAVE { if w.is_on(i) { w.write(to_x, i, found[i][0]); w.write(to_y, i, found[i][1]) } }
+    } else if word >> 26 == 0x37 {
+        let more = w.fetch(code)?
+        let base = (more >> 16 & 127).to_u64()
+        let start = (w.scalars[base].to_u64() | w.scalars[base + 1].to_u64() << 32) + (word & 4095).to_u64()
+        let op = word >> 18 & 127
+        let count = if op >= 20 && op <= 23 { op - 19 } else if op == 26 { 0 } else { fail .Unknown { word } }
+        let to = more >> 24
+        if to + count > 256 { fail .Unknown { word } }
+        for i in 0..WAVE {
+            if !w.is_on(i) { continue }
+            let address = start + w.read(FIRST_VECTOR + (more & 255), i)?.to_u64()
+            if op == 26 {
+                let (r, n) = place(regions, address)?
+                regions[r].words[n] = w.read(FIRST_VECTOR + (more >> 8 & 255), i)?
+            } else {
+                for k in 0..count {
+                    let (r, n) = place(regions, address + k.to_u64() * 4)?
+                    w.write(to + k, i, regions[r].words[n])
+                }
+            }
+        }
+        for k in 0..count { w.coming.push(to + k) }
+    } else if word >> 31 == 0 {
+        if low == LITERAL { w.literal = w.fetch(code)? }
+        let kind = word >> 25
+        if kind == 0x3F {
+            for o in MOVE_OPS {
+                if o.number().0 != second { continue }
+                for i in 0..WAVE { if w.is_on(i) { let x = o.of(w.read(low, i)?); w.write(to, i, x) } }
+                return false
+            }
+        } else if kind == 0x3E {
+            for k in KINDS { for r in RELATIONS {
+                if compare_number(k, r).0 != to { continue }
+                let found: u32 = 0
+                for i in 0..WAVE { if w.is_on(i) && r.of(k, w.read(low, i)?, w.read(FIRST_VECTOR + second, i)?) { found = found | 1 << i.to_u32() } }
+                w.scalars[VCC.to_u64()] = found
+                return false
+            } }
+        } else if kind == 1 {
+            for i in 0..WAVE { if w.is_on(i) { let x = w.read(if w.scalars[VCC.to_u64()] >> i.to_u32() & 1 == 1 { FIRST_VECTOR + second } else { low }, i)?; w.write(to, i, x) } }
+            return false
+        } else {
+            for o in VECTOR_OPS {
+                if o.number().0 != kind { continue }
+                for i in 0..WAVE { if w.is_on(i) { let x = o.of(w.read(low, i)?, w.read(FIRST_VECTOR + second, i)?); w.write(to, i, x) } }
+                return false
+            }
+        }
+        fail .Unknown { word }
+    } else { fail .Unknown { word } }
+    false
+}
+
+/// Runs all threads. Answers how many steps the longest wave took.
+pub fn emulate(t: Trial, mut regions: Vec<Region>) -> u64 fails { Fault } requires t.data.len() <= 16 && t.threads.0 > 0 && t.threads.1 > 0 {
+    let most: u64 = 0
+    let size = (t.threads.0 * t.threads.1).to_u64()
+    for gy in 0..t.groups.1 { for gx in 0..t.groups.0 { for first in 0..(size + WAVE - 1) / WAVE {
+        let w = Wave { scalars: Vec.filled(128, UNWRITTEN), vectors: Vec.filled(256 * WAVE, UNWRITTEN) }
+        for i in 0..t.data.len() { w.scalars[i] = t.data[i] }
+        w.scalars[t.data.len()] = gx
+        w.scalars[t.data.len() + 1] = gy
+        let on: u32 = 0
+        for i in 0..WAVE {
+            let n = first * WAVE + i
+            if n >= size { continue }
+            on = on | 1 << i.to_u32()
+            w.write(0, i, n.to_u32() % t.threads.0 | n.to_u32() / t.threads.0 << 10)
+        }
+        w.scalars[EXEC.to_u64()] = on
+        let steps: u64 = 0
+        loop {
+            if w.step(t.code, mut regions)? { break }
+            steps += 1
+            if steps > t.most_steps { fail .TooLong }
+        }
+        most = std.num.max(most, steps)
+    } } }
+    most
+}
+
+priv fn squares() -> Code {
+    let c = Code {}
+    c.vector(.And, 0, .Int(0x3FF), 0)
+    c.vector(.ShiftLeft, 1, .Int(2), 0)
+    c.triple(.MulLow, 2, .V(0), .V(0))
+    c.store(0, 1, 2)
+    c.end()
+    c
+}
+
+test "a shader writes what it does on a GPU, and nothing where it has no memory" {
+    let regions: Vec<Region> = [Region { address: 0x1_0000_0000, words: Vec.filled(40, 7u32) }]
+    let t = Trial { code: squares().words, threads: (32, 1), groups: (1, 1), data: [0, 1] }
+    let _ = emulate(t, mut regions)?
+    for i in 0..40u64 { assert regions[0].words[i] == (if i < 32 { (i * i).to_u32() } else { 7 }) }
+    let small: Vec<Region> = [Region { address: 0x1_0000_0000, words: Vec.filled(31, 0u32) }]
+    assert (try emulate(t, mut small)) == Result.Err(Fault.Outside { address: 0x1_0000_007C })
+}
+
+test "a wide read checks even the last address and waits for the last register" {
+    for n in 2..5u32 {
+        let regions: Vec<Region> = [Region { address: 0x1_0000_0000, words: [7, 8, 9, 10] }]
+        let c = Code {}
+        c.move_(.Move, 0, .Int(0))
+        c.load(1, 0, 0, (4 - n) * 4, n)
+        c.move_(.Move, 5, .V(n))
+        c.end()
+        let t = Trial { code: c.words, threads: (1, 1), groups: (1, 1), data: [0, 1] }
+        assert (try emulate(t, mut regions)) == Result.Err(Fault.TooEarly { register: n })
+        regions[0].words = [7, 8, 9]
+        assert (try emulate(t, mut regions)) == Result.Err(Fault.Outside { address: 0x1_0000_000C })
+    }
+}
+
+test "using a register too early is found" {
+    // Sends a register and writes to it, and loads one and reads it: each without a wait, and with one.
+    for waits in [false, true] {
+        let c = Code {}
+        c.send(.Triangle, [.Some(0), .None, .None, .None])
+        if waits { c.wait_for_sent() }
+        c.move_(.Move, 0, .Int(0))
+        c.load(1, 0, 0)
+        if waits { c.wait() }
+        c.move_(.Move, 2, .V(1))
+        c.end()
+        let r: Vec<Region> = [Region { address: 0x1_0000_0000, words: [7] }]
+        assert (try emulate(Trial { code: c.words, threads: (1, 1), groups: (1, 1), data: [0, 1] }, mut r)).is_ok() == waits
+    }
+}
+
+test "a loop without an end is found" {
+    let c = Code {}
+    c.jump(.AnyThread, -1)
+    c.end()
+    let none: Vec<Region> = []
+    assert (try emulate(Trial { code: c.words, threads: (1, 1), groups: (1, 1), data: [], most_steps: 1000 }, mut none)) == Result.Err(Fault.TooLong)
+    assert (try emulate(Trial { code: [0xBF89_03F7], threads: (1, 1), groups: (1, 1), data: [] }, mut none)) == Result.Err(Fault.NoEnd)
+}

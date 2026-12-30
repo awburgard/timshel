@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Render a 12-second loop, its web version and a separate walkthrough of the editor.
+set -euo pipefail
+program=${1:-build/pond}
+out=${2:-media}
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.film-pond.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
+"$program" --shot 0 "$stage/pond.png"
+ffmpeg -v error -y -i "$stage/pond.png" -vf scale=1280:720:flags=lanczos \
+  -c:v libwebp -quality 88 -frames:v 1 "$stage/pond-web.webp"
+
+# Downsample the original RGBA stream directly. No intermediate video or silent audio track.
+encode=(-an -c:v libx264 -pix_fmt yuv420p -preset slow -movflags +faststart
+        -color_primaries bt709 -colorspace bt709 -color_trc bt709)
+"$program" --film 720 3>/dev/null | ffmpeg -v error -y \
+  -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 60 -i - \
+  -map 0:v -vf scale=out_color_matrix=bt709 "${encode[@]}" -crf 17 "$stage/pond.mp4" \
+  -map 0:v -vf 'select=not(mod(n\,2)),scale=1280:720:flags=lanczos:out_color_matrix=bt709' \
+  -r 30 "${encode[@]}" -crf 24 "$stage/pond-web.mp4"
+
+# Keep the previous exports if rendering or encoding failed partway through.
+check_movie() {
+    local info
+    info=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,nb_frames \
+           -of csv=p=0 "$stage/$1")
+    if [[ "$info" != "$2" ]]; then
+        echo "Unexpected dimensions or frame count for $1 ($info)" >&2
+        exit 1
+    fi
+}
+check_movie pond.mp4 1920,1080,720
+check_movie pond-web.mp4 1280,720,360
+"$program" --film-editor 3>/dev/null | ffmpeg -v error -y \
+  -f rawvideo -pix_fmt rgba -s 1920x1080 -framerate 60 -i - \
+  -vf 'select=not(mod(n\,2)),scale=1280:720:flags=lanczos:out_color_matrix=bt709' \
+  -r 30 "${encode[@]}" -crf 22 "$stage/pond-editor-web.mp4"
+check_movie pond-editor-web.mp4 1280,720,300
+ffmpeg -v error -y -ss 4.9 -i "$stage/pond-editor-web.mp4" -frames:v 1 \
+  -c:v libwebp -quality 90 "$stage/pond-editor-web.webp"
+mv -- "$stage"/pond* "$out/"

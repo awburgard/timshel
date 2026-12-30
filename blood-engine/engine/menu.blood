@@ -1,0 +1,92 @@
+/// A list to choose from, with the arrows, the mouse or a gamepad.
+namespace engine
+
+priv const LEFT: f32 = 140.0
+priv const FIRST_ROW: f32 = 560.0
+priv const ROW: f32 = 92.0
+priv const SIZE: f32 = 60.0
+/// How far the pointer goes for each step of the mouse.
+priv const PACE: f32 = 1.4
+
+/// `at` is where the pointer is, in units of the [[Overlay]].
+pub struct Menu { pub items: Vec<str>, pub chosen: u64 = 0, priv at: [f32; 2] = [900.0, 700.0], priv pointer: bool = false }
+
+pub fn Menu.new(items: [str]) -> Menu requires items.len() > 0 { Menu { items: items.to_vec() } }
+
+/// The row at this height.
+priv fn Menu.row_at(m: Menu, y: f32) -> Option<u64> {
+    let n = (y - FIRST_ROW + SIZE) / ROW
+    if n < 0.0 || n >= m.items.len().to_f32() { .None } else { .Some(n.to_u64()) }
+}
+
+/// Takes one turn of input. Answers what was picked, if something was.
+pub fn Menu.hear(mut m: Menu, i: Input, wide: f32) -> Option<u64> requires m.items.len() > 0 {
+    let n = m.items.len()
+    if i.up { m.chosen = (m.chosen + n - 1) % n }
+    if i.down { m.chosen = (m.chosen + 1) % n }
+    if i.up || i.down { m.pointer = false }
+    if i.moved != [0.0, 0.0] {
+        m.pointer = true
+        m.at = [std.num.clamp(m.at[0] + i.moved[0] * PACE, 0.0, wide), std.num.clamp(m.at[1] + i.moved[1] * PACE, 0.0, HIGH)]
+        if m.row_at(m.at[1]) is .Some(row) { m.chosen = row }
+    }
+    if i.confirm || i.fire && m.row_at(m.at[1]) == .Some(m.chosen) { .Some(m.chosen) } else { .None }
+}
+
+/// The title and the rows, over a picture that is a little darker.
+pub fn Menu.draw(m: Menu, mut o: Overlay, f: Font, title: str) {
+    o.panel(0.0, 0.0, o.wide, HIGH, Color { r: 0.01, g: 0.02, b: 0.03, a: 0.5 })
+    o.text(f, title, LEFT, 340.0, 130.0, WHITE)
+    for n in 0..m.items.len() {
+        let y = FIRST_ROW + n.to_f32() * ROW
+        if n == m.chosen { o.panel(LEFT - 44.0, y - SIZE * 0.7, 12.0, SIZE * 0.7, ACCENT) }
+        o.text(f, m.items[n], LEFT, y, SIZE, if n == m.chosen { WHITE } else { WHITE.fade(0.55) })
+    }
+    o.panel(m.at[0] - 5.0, m.at[1] - 5.0, 10.0, 10.0, WHITE)
+}
+pub const ACCENT: Color = Color { r: 0.95, g: 0.5, b: 0.08 }
+
+/// The print and classic menus use the very same rows and pointer coordinates.
+pub fn Menu.print(m: Menu, mut o: Overlay, f: Font, first: str, second: str, help: str, note: str) {
+    let edge = if o.wide < 980.0 { o.wide } else { std.f32.min(766.0, o.wide*0.42) }
+    let left = edge*0.132
+    let room = edge-2.0*left
+    let k = std.f32.min(1.0,edge/685.0)
+    o.panel(0.0,0.0,edge,HIGH,PAPER)
+    o.icon(4,edge-3.0,0.0,23.0,HIGH,PAPER)
+    o.seal(left,68.0,69.0*k)
+    o.text(f,"Timshel",left+89.0*k,68.0+52.0*k,49.0*k,INK,.Left,true)
+    let size = std.f32.min(144.0,room/std.f32.max(f.width(first,1.0,true),f.width(second,1.0,true)))
+    o.text(f,first,left,288.0,size,INK,.Left,true)
+    if second != "" { o.text(f,second,left,288.0+0.94*size,size,RED,.Left,true) }
+    o.rule(left-5.0,450.0,room*0.53,8.0,INK)
+    for n in 0..m.items.len() {
+        let y = FIRST_ROW+n.to_f32()*ROW
+        if m.chosen==n { o.stone(left,y-32.0*k,38.0*k,21.0*k,SUN) }
+        o.text(f,m.items[n],left+66.0*k,y,SIZE*k,if m.chosen==n { RED } else { INK })
+    }
+    let small = std.f32.min(34.0,room/std.f32.max(f.width(help,1.0),f.width(note,1.0)))
+    o.text(f,help,left,927.0,small,INK)
+    o.text(f,note,left,972.0,small,INK)
+    if m.pointer {
+        o.stone(m.at[0]-10.0,m.at[1]-10.0,20.0,20.0,PAPER)
+        o.stone(m.at[0]-7.0,m.at[1]-7.0,14.0,14.0,RED)
+    }
+}
+
+test "a menu is used with keys" {
+    let m = Menu { items: ["a", "b", "c"] }
+    assert m.hear(Input { down: true }, 1920.0) == .None && m.chosen == 1
+    let _ = m.hear(Input { up: true }, 1920.0)
+    let _ = m.hear(Input { up: true }, 1920.0)
+    assert m.hear(Input { confirm: true }, 1920.0) == .Some(2)
+}
+
+test "a menu is used with the mouse" {
+    let m = Menu { items: ["a", "b", "c"] }
+    // From the third to the first row, and then above all of them, where a click picks nothing.
+    assert m.hear(Input { moved: [0.0, -100.0] }, 1920.0) == .None && m.chosen == 0
+    assert m.hear(Input { fire: true }, 1920.0) == .Some(0)
+    let _ = m.hear(Input { moved: [0.0, -200.0] }, 1920.0)
+    assert m.hear(Input { fire: true }, 1920.0) == .None
+}

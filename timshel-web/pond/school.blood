@@ -1,0 +1,23 @@
+/// The desktop and browser schools follow the same three paths and animation clocks.
+namespace pond
+
+pub fn path(which: u64, seconds: f32) -> math.Transform {
+    let a = seconds * TAU / 12.0
+    let (phase, width, length, height, size) = match which {
+        0 => (1.87f32, 2.09f32, 1.16f32, 0.09f32, 0.86f32)
+        1 => (5.11f32, 2.09f32, 1.24f32, -0.08f32, 0.70f32)
+        _ => (0.50f32, 1.06f32, 0.45f32, -0.50f32, 0.44f32)
+    }
+    let t = phase - a + 0.09 * sin(2.0 * a + phase)
+    let at = v(width * cos(t), height + 0.075 * cos(a * 3.0 + phase), length * sin(t))
+    let yaw = std.f32.atan2(length * cos(t), width * sin(t))
+    let turn = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(0.14 * sin(t + 0.54))).mul(math.Quat.from_rotation_z(0.034 * sin(3.0 * a)))
+    math.Transform.from_scale_rotation_translation(math.Vec3.splat(size), turn, at)
+}
+
+pub fn swim(seconds: f32, dart: f32) -> engine.Playback {
+    if dart >= 1.0 { return engine.Playback { clip: .Some(1), seconds } }
+    let p = engine.Playback { clip: .Some(0), seconds }
+    if dart > 0.0 { p.fade = .Some(engine.Crossfade { clip: .Some(1), seconds, weight: smooth(dart) }) }
+    p
+}

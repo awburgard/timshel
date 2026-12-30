@@ -1,0 +1,399 @@
+/// The same pictures as [[Renderer]] draws, but through our own driver: no Vulkan, and nothing between this and the kernel.
+/// What the GPU is given is a [[Plan]], which the emulator can also draw.
+namespace engine
+
+/// Why nothing is drawn.
+pub struct NotDrawn { pub message: str }
+
+priv const COMMANDS_AT: u64 = 0x1_0000_0000
+priv const COMMANDS_SIZE: u64 = 65536
+priv const FRAME_AT: u64 = 0x1_0010_0000
+/// Where the GPU writes down when each pass began and ended.
+priv const TIMES_AT: u64 = 0x1_0030_0000
+/// The words and panels in front.
+priv const OVERLAY_AT: u64 = 0x1_0040_0000
+priv const CONTENTS_AT: u64 = 0x1_1000_0000
+priv const INSTANCES_AT: u64 = 0x2_0000_0000
+priv const RING_AT: u64 = 0x2_1000_0000
+priv const SHADOWS_AT: u64 = 0x2_2000_0000
+/// The current pose uses a separate, growable allocation. Static scenes never allocate it.
+priv const POSED_AT: u64 = 0x2_3000_0000
+priv const SAMPLES_AT: u64 = 0x3_0000_0000
+priv const DEPTH_AT: u64 = 0x4_0000_0000
+/// What describes the samples to the shader that takes their mean, for it changes with the size.
+priv const SAMPLES_TABLE_AT: u64 = 0x1_0020_0000
+/// Pictures are here, one after the other in steps of [[PICTURE_ROOM]], which is enough for the largest.
+const PICTURES_AT: u64 = 0x5_0000_0000
+const PICTURE_ROOM: u64 = 0x1000_0000
+const MOST_SIZE: u32 = 8192
+/// Maximum instances in a native frame, across all objects and effects.
+pub const MOST_INSTANCES: u64 = 16384
+
+@derive(Copy) priv struct Stored { address: u64, size: u32 }
+@derive(Copy) priv struct StoredMesh { corners: Stored, order: Stored, count: u32 }
+/// A pair of shaders, and where its code is.
+priv struct Placed { pair: shade.Pair, vertex: u64, pixel: u64 }
+
+/// Everything that stays the same from picture to picture, and where the GPU finds it.
+pub struct Plan {
+    priv contents: Vec<amdgpu.Region>
+    priv dark: Placed
+    priv lit: Placed
+    priv glass: Placed
+    priv mean: Placed
+    priv over: Placed
+    priv meshes: Vec<StoredMesh>
+    /// For each texture, what the pixel shader finds in its table.
+    priv tables: Vec<u64>
+    priv ring: u64
+    /// The same for the words and panels in front: their table, and how the ring is described to them.
+    priv sheet: u64
+    priv over_ring: u64
+}
+
+/// A picture to draw, 4 bytes for each pixel with blue first. Rows are [[row]] pixels apart.
+@derive(Copy) pub struct Target { pub address: u64, pub width: u32, pub height: u32 }
+/// The GPU wants rows to be a multiple of 64 pixels. What is too much is drawn, but not shown.
+fn row(width: u32) -> u32 { (width + 63) / 64 * 64 }
+fn picture_size(width: u32, height: u32) -> u64 { pages(row(width).to_u64() * height.to_u64() * 4) }
+
+priv fn store(mut contents: Vec<amdgpu.Region>, move words: Vec<u32>) -> Stored {
+    let size = (words.len() * 4).to_u32()
+    let address = if contents.len() == 0 { CONTENTS_AT } else { let last = contents.len() - 1; contents[last].address + (contents[last].words.len() * 4 + 65535) / 65536 * 65536 }
+    contents.push(amdgpu.Region { address, words: move words })
+    Stored { address, size }
+}
+priv fn placed(mut contents: Vec<amdgpu.Region>, move pair: shade.Pair) -> Placed {
+    let (vertex, pixel) = (store(mut contents, pair.vertex.code.in_memory()).address, store(mut contents, pair.pixel.code.in_memory()).address)
+    Placed { pair: move pair, vertex, pixel }
+}
+priv fn words_of(bytes: [u8]) -> Vec<u32> requires bytes.len() % 4 == 0 { [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4] }
+
+/// A picture with its smaller copies, in rows as the GPU reads them.
+priv fn texture(mut contents: Vec<amdgpu.Region>, move p: Picture, is_bright: bool) -> amdgpu.Texture {
+    let levels = p.with_smaller()
+    let (width, height, count) = (levels[0].width.to_u32(), levels[0].height.to_u32(), levels.len().to_u32())
+    let (places, size) = amdgpu.texture_levels(width, height, count)
+    let words: Vec<u32> = Vec.filled(size / 4, 0u32)
+    for n in 0..levels.len() {
+        for y in 0..levels[n].height { for x in 0..levels[n].width { words[(places[n].start + y * places[n].stride) / 4 + x] = std.bytes.load_u32_le(levels[n].pixels, (y * levels[n].width + x) * 4) } }
+    }
+    amdgpu.Texture { address: store(mut contents, move words).address, width, height, levels: count, is_bright }
+}
+
+/// Samples and depths have their tables right after them.
+priv fn shadows() -> amdgpu.Depth { amdgpu.Depth { address: SHADOWS_AT, table: SHADOWS_AT + amdgpu.depth_size(SHADOW_SIZE, SHADOW_SIZE) } }
+priv fn depth(width: u32, height: u32) -> amdgpu.Depth { amdgpu.Depth { address: DEPTH_AT, table: DEPTH_AT + amdgpu.smooth_size(width, height) } }
+priv fn samples(width: u32, height: u32) -> amdgpu.Picture { amdgpu.Picture { address: SAMPLES_AT, width, height, is_bright: true, is_smooth: true, table: SAMPLES_AT + amdgpu.smooth_size(width, height) } }
+
+pub fn Plan.new(assets: Assets) -> Plan fails { NotDrawn } {
+    let (source, last) = (material_source(assets, FROM_BUFFERS), "${sky_source(assets)}$MEAN")
+    let contents: Vec<amdgpu.Region> = []
+    let (dark, lit, glass, mean, over) = try {
+        (placed(mut contents, shade.compile_vertex(source, "shadow_vertex")?), placed(mut contents, shade.compile_pair(source, "mesh_vertex", "mesh_fragment")?),
+         placed(mut contents, shade.compile_pair(source, "mesh_vertex", "glass_fragment")?), placed(mut contents, shade.compile_pair(last)?), placed(mut contents, shade.compile_pair("$OVER$OVER_FROM_BUFFERS")?))
+    } catch { shade.Error { message } => fail NotDrawn { message } }
+    let meshes: Vec<StoredMesh> = []
+    for m in assets.meshes {
+        let vertices = m.corners.len() / CORNER_SIZE
+        if m.corners.len() % CORNER_SIZE != 0 || m.corners.len() > std.u32.MAX.to_u64() || m.order.len() == 0 || m.order.len() % 3 != 0 || m.order.len() >= std.u32.MAX.to_u64() / 4 {
+            fail NotDrawn { message: "invalid indexed mesh size" }
+        }
+        for index in m.order { if index.to_u64() >= vertices { fail NotDrawn { message: "vertex index outside its mesh" } } }
+        let indices = m.order.clone()
+        indices.push(0)
+        meshes.push(StoredMesh { corners: store(mut contents, words_of(m.corners)), order: store(mut contents, move indices), count: m.order.len().to_u32() })
+    }
+    let tables: Vec<u64> = []
+    for t in assets.textures {
+        // In the order of their groups: the shadows, the color, the surface, and how the first and the others are read.
+        let table = shadows().description(SHADOW_SIZE, SHADOW_SIZE).to_vec()
+        for x in texture(mut contents, t.color.clone(), true).description() { table.push(x) }
+        for x in texture(mut contents, t.surface.clone(), false).description() { table.push(x) }
+        for x in amdgpu.compare_description() { table.push(x) }
+        for x in amdgpu.sampler_description(t.anisotropic) { table.push(x) }
+        tables.push(store(mut contents, move table).address)
+    }
+    let ring = store(mut contents, amdgpu.ring_description(RING_AT, lit.pair.links).to_vec()).address
+    let sheet_table = texture(mut contents, assets.sheet.clone(), false).description().to_vec()
+    for x in amdgpu.sampler_description(false) { sheet_table.push(x) }
+    let sheet = store(mut contents, move sheet_table).address
+    let over_ring = store(mut contents, amdgpu.ring_description(RING_AT, over.pair.links).to_vec()).address
+    if lit.pair.links != glass.pair.links { fail NotDrawn { message: "incompatible vertex layouts" } }
+    Plan { contents: move contents, dark: move dark, lit: move lit, glass: move glass, mean: move mean, over: move over, meshes: move meshes, tables: move tables, ring, sheet, over_ring }
+}
+
+/// The drawings of a picture: how far things are from the sun, what is seen, and the mean of its samples with the sky behind.
+/// `last` starts with that, and then come the words and panels in front, if there are any.
+pub struct Passes { pub dark: Vec<amdgpu.Drawing>, pub lit: Vec<amdgpu.Drawing>, pub last: Vec<amdgpu.Drawing> }
+
+/// One mesh in one of the first two passes.
+priv fn Plan.drawing(p: Plan, by: Placed, x: Draw, t: Target, is_dark: bool) -> amdgpu.Drawing {
+    let m = p.meshes[x.mesh.at]
+    let pair = by.pair
+    let corners = if x.posed is .Some(offset) { POSED_AT + offset } else { m.corners.address }
+    let given: [(u64, u32); 3] = [(FRAME_AT, FRAME_SIZE.to_u32()), (corners, m.corners.size), (INSTANCES_AT + x.first * INSTANCE_SIZE, (x.count * INSTANCE_SIZE).to_u32())]
+    let nothing: [(u64, u32); 0] = []
+    amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: by.vertex, vectors: pair.vertex.vectors, words: pair.vertex.code.words.len(), data: pair.vertex.data(given, if is_dark { .None } else { .Some(p.ring) }) }
+        pixel: amdgpu.Stage { program: by.pixel, vectors: pair.pixel.vectors, words: pair.pixel.code.words.len(), data: if is_dark { pair.pixel.data(nothing) } else { pair.pixel.data([given[0]], .Some(p.tables[x.texture.at])) } }
+        picture: if is_dark { amdgpu.Picture { address: 0, width: SHADOW_SIZE, height: SHADOW_SIZE } } else { samples(t.width, t.height) }
+        depth: .Some(if is_dark { shadows() } else { depth(t.width, t.height) }), bias: if is_dark { .Some(amdgpu.Bias { constant: 2.0, slope: 2.0 }) } else { .None }
+        corners: m.count, indices: .Some(m.order.address), copies: x.count.to_u32(), links: pair.links, wants: pair.wants, uses_instance: pair.uses_instance, ring: RING_AT, only_depth: is_dark, hides_backs: true, blends: x.blend
+    }
+}
+/// All words and panels at once.
+priv fn Plan.front(p: Plan, count: u64, t: Target) -> amdgpu.Drawing {
+    let pair = p.over.pair
+    let nothing: [(u64, u32); 0] = []
+    amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: p.over.vertex, vectors: pair.vertex.vectors, words: pair.vertex.code.words.len(), data: pair.vertex.data([(OVERLAY_AT, (count * PAINTED_SIZE).to_u32())], .Some(p.over_ring)) }
+        pixel: amdgpu.Stage { program: p.over.pixel, vectors: pair.pixel.vectors, words: pair.pixel.code.words.len(), data: pair.pixel.data(nothing, .Some(p.sheet)) }
+        picture: t.picture(), corners: 6, copies: count.to_u32(), links: pair.links, wants: pair.wants, uses_instance: pair.uses_instance, ring: RING_AT, blends: true
+    }
+}
+priv fn Target.picture(t: Target) -> amdgpu.Picture { amdgpu.Picture { address: t.address, width: row(t.width), height: t.height, is_bright: true, shown: t.width } }
+
+/// `over` has the words and panels as bytes.
+pub fn Plan.passes(p: Plan, draws: [Draw], over: [u8], t: Target) -> Passes {
+    let nothing: [(u64, u32); 0] = []
+    let mean = p.mean.pair
+    let last: Vec<amdgpu.Drawing> = [amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: p.mean.vertex, vectors: mean.vertex.vectors, words: mean.vertex.code.words.len(), data: mean.vertex.data(nothing) }, pixel: amdgpu.Stage { program: p.mean.pixel, vectors: mean.pixel.vectors, words: mean.pixel.code.words.len(), data: mean.pixel.data([(FRAME_AT, FRAME_SIZE.to_u32())], .Some(SAMPLES_TABLE_AT)) }
+        picture: t.picture(), corners: 3, wants: mean.wants, ring: RING_AT
+    }]
+    if painted(over) > 0 { last.push(p.front(painted(over), t)) }
+    let lit: Vec<amdgpu.Drawing> = []
+    for x in layers(draws) {
+        if x.blend { lit.push(p.drawing(p.glass, x, t, false)) } else { lit.push(p.drawing(p.lit, x, t, false)) }
+    }
+    Passes { dark: [p.drawing(p.dark, x, t, true) for x in draws if x.count > 0 && x.shadow && !x.blend], lit, last }
+}
+/// The code of all shaders, for `tools/check-shaders`.
+pub fn Plan.code(p: Plan) -> amdgpu.Code {
+    let all = amdgpu.Code {}
+    for c in [p.dark.pair.vertex.code.clone(), p.dark.pair.pixel.code.clone(), p.lit.pair.vertex.code.clone(), p.lit.pair.pixel.code.clone(), p.glass.pair.vertex.code.clone(), p.glass.pair.pixel.code.clone(), p.mean.pair.vertex.code.clone(), p.mean.pair.pixel.code.clone(), p.over.pair.vertex.code.clone(), p.over.pair.pixel.code.clone()] {
+        for w in c.words { all.words.push(w) }
+        for t in c.text { all.text.push(t.clone()) }
+    }
+    all
+}
+
+/// Blue comes first in memory, and red in a [[Picture]].
+fn picture_of(words: [u32], width: u32, height: u32) -> Picture {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height { for x in 0..width { let w = words[(y * row(width) + x).to_u64()]; for c in [w >> 16, w >> 8, w, 255] { pixels.push((c & 255).to_u8()) } } }
+    Picture { width: width.to_u64(), height: height.to_u64(), pixels }
+}
+
+/// A bad range must fail before any draw can address memory outside its allocation.
+priv fn Plan.validate(p: Plan, shown: Shown) fails { NotDrawn } {
+    let count = shown.instances.len() / INSTANCE_SIZE
+    if count > MOST_INSTANCES || shown.instances.len() % INSTANCE_SIZE != 0 { fail NotDrawn { message: "invalid instance data" } }
+    if shown.over.len() > MOST_PAINTED * PAINTED_SIZE || shown.over.len() % PAINTED_SIZE != 0 { fail NotDrawn { message: "invalid overlay data" } }
+    if shown.posed.len() > SAMPLES_AT - POSED_AT || shown.posed.len() % CORNER_SIZE != 0 { fail NotDrawn { message: "invalid animated geometry" } }
+    for d in shown.draws {
+        if d.count == 0 { continue }
+        if d.mesh.at >= p.meshes.len() || d.texture.at >= p.tables.len() || d.first > count || d.count > count - d.first { fail NotDrawn { message: "invalid draw range" } }
+        if d.posed is .Some(at) {
+            if at % CORNER_SIZE != 0 || at > shown.posed.len() || p.meshes[d.mesh.at].corners.size.to_u64() > shown.posed.len() - at { fail NotDrawn { message: "animated mesh outside its buffer" } }
+        }
+    }
+}
+
+/// Draws a picture on the CPU.
+pub fn Plan.emulate(p: Plan, shown: Shown, width: u32, height: u32) -> Picture fails { NotDrawn } {
+    p.validate(shown)?
+    let count = width.to_u64() * height.to_u64()
+    let far = 1.0f32.to_bits()
+    let regions: Vec<amdgpu.Region> = [
+        amdgpu.Region { address: PICTURES_AT, words: Vec.filled(row(width).to_u64() * height.to_u64(), 0u32) }, amdgpu.Region { address: SAMPLES_AT, words: Vec.filled(count * 4, 0u32) }
+        amdgpu.Region { address: SHADOWS_AT, words: Vec.filled(SHADOW_SIZE.to_u64() * SHADOW_SIZE.to_u64(), far) }, amdgpu.Region { address: DEPTH_AT, words: Vec.filled(count * 4, far) }
+        amdgpu.Region { address: FRAME_AT, words: words_of(shown.frame.bytes(width, height)) }, amdgpu.Region { address: INSTANCES_AT, words: words_of(shown.instances) }
+        amdgpu.Region { address: OVERLAY_AT, words: words_of(shown.over) }
+        amdgpu.Region { address: POSED_AT, words: words_of(shown.posed) }
+        amdgpu.Region { address: SAMPLES_TABLE_AT, words: samples(width, height).description().to_vec() }
+        amdgpu.Region { address: RING_AT, words: Vec.filled(amdgpu.RING_SIZE / 4, 0u32) }
+    ]
+    for c in p.contents { regions.push(amdgpu.Region { address: c.address, words: c.words.clone() }) }
+    let all = p.passes(shown.draws, shown.over, Target { address: PICTURES_AT, width, height })
+    try {
+        for d in all.dark { amdgpu.emulate_drawing(d, p.dark.pair.vertex.code.words, p.dark.pair.pixel.code.words, mut regions)? }
+        for d in all.lit {
+            if d.blends { amdgpu.emulate_drawing(d, p.glass.pair.vertex.code.words, p.glass.pair.pixel.code.words, mut regions)? }
+            else { amdgpu.emulate_drawing(d, p.lit.pair.vertex.code.words, p.lit.pair.pixel.code.words, mut regions)? }
+        }
+        for d in all.last { let by = if d.blends { p.over.pair.clone() } else { p.mean.pair.clone() }; amdgpu.emulate_drawing(d, by.vertex.code.words, by.pixel.code.words, mut regions)? }
+    } catch { why => fail NotDrawn { message: "a shader does something that it must not: $why" } }
+    picture_of(regions[0].words, width, height)
+}
+
+/// Memory for a picture, and where the GPU finds it.
+@derive(Copy) priv struct Placement { memory: amdgpu.Memory, address: u64 }
+
+/// The GPU with everything that a [[Plan]] asks for.
+pub struct Bare {
+    priv plan: Plan
+    gpu: amdgpu.Gpu
+    priv queue: amdgpu.Queue
+    /// Commands are put into one while the end of those in the other may still be read.
+    priv commands: [amdgpu.Both; 2]
+    priv turn: u64
+    priv sent: Option<amdgpu.Submission> = .None
+    priv frame: amdgpu.Both
+    priv instances: amdgpu.Both
+    priv posed: Option<amdgpu.Both> = .None
+    priv overlay: amdgpu.Both
+    priv table: amdgpu.Both
+    priv times: amdgpu.Both
+    /// All that the plan has, in one piece, for the kernel looks at every piece whenever something is sent.
+    priv kept: amdgpu.Both
+    /// Whether the tables were already cleared, after the last picture.
+    priv is_clear: bool = false
+    priv ring: Placement
+    priv shadows: Placement
+    /// The samples and their depth, which are as large as the picture.
+    priv sized: Vec<Placement> = []
+    priv size: (u32, u32)
+    /// How long the parts of each picture took, in nanoseconds: getting ready, and drawing with the way
+    /// there and back. In that, by the clock of the GPU: clearing, the shadows, what is seen, and the mean.
+    // A live window can run for hours. Only the benchmark needs a history.
+    spent: [u64; 6] = [0, 0, 0, 0, 0, 0]
+}
+
+fn pages(size: u64) -> u64 { (size + 4095) / 4096 * 4096 }
+priv fn placement(gpu: amdgpu.Gpu, size: u64, address: u64) -> Placement needs { amdgpu.Kernel } fails { amdgpu.Error } {
+    let memory = gpu.allocate(size, amdgpu.BLOCK)?
+    gpu.place(memory, address)?
+    Placement { memory, address }
+}
+
+/// If it fails, the kernel takes everything back with the closed GPU, and so does [[Bare.close]].
+pub fn Bare.open(move plan: Plan) -> Bare needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    let gpu = amdgpu.Gpu.open()?
+    errdefer gpu.close()
+    if gpu.engine_facts(.Graphics)?.major != 11 || gpu.facts()?.family != 150 { fail NotDrawn { message: "this only runs on GPUs of the generation GFX 11.5" } }
+    let end = plan.contents[plan.contents.len() - 1]
+    let kept = gpu.allocate_both(pages(end.address - CONTENTS_AT + end.words.len() * 4), CONTENTS_AT)?
+    for c in plan.contents { kept.write(c.words, c.address - CONTENTS_AT) }
+    Bare {
+        gpu, queue: gpu.open_queue()?, commands: [gpu.allocate_both(COMMANDS_SIZE, COMMANDS_AT)?, gpu.allocate_both(COMMANDS_SIZE, COMMANDS_AT + COMMANDS_SIZE)?], turn: 0, frame: gpu.allocate_both(4096, FRAME_AT)?, instances: gpu.allocate_both(pages(MOST_INSTANCES * INSTANCE_SIZE), INSTANCES_AT)?
+        overlay: gpu.allocate_both(pages(MOST_PAINTED * PAINTED_SIZE), OVERLAY_AT)?
+        table: gpu.allocate_both(4096, SAMPLES_TABLE_AT)?, times: gpu.allocate_both(4096, TIMES_AT)?, ring: placement(gpu, amdgpu.RING_SIZE, RING_AT)?, shadows: placement(gpu, amdgpu.depth_size(SHADOW_SIZE, SHADOW_SIZE) + amdgpu.table_size(SHADOW_SIZE, SHADOW_SIZE), SHADOWS_AT)?
+        plan: move plan, kept, size: (0, 0)
+    }
+}
+
+pub fn Bare.close(b: Bare) needs { amdgpu.Kernel } {
+    if b.sent is .Some(s) { let _ = try b.queue.wait(s) }
+    b.queue.close()
+    if b.posed is .Some(x) { b.gpu.free_both(x) }
+    for x in [b.kept, b.commands[0], b.commands[1], b.frame, b.instances, b.overlay, b.table, b.times] { b.gpu.free_both(x) }
+    b.gpu.close()
+}
+
+/// The completion timestamp precedes the final clears. Wait for the entire submission
+/// before retiring any allocation that those commands can still reach.
+fn Bare.drain(mut b: Bare) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    if b.sent is .Some(s) {
+        if b.queue.wait(s)? is .TimedOut { fail NotDrawn { message: "the GPU did not finish the previous frame" } }
+        b.sent = .None
+    }
+}
+
+/// Makes room for pictures of another size. Nothing is being drawn then.
+priv fn Bare.fit(mut b: Bare, width: u32, height: u32) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    if b.size == (width, height) { return }
+    b.drain()?
+    for x in b.sized { b.gpu.displace(x.memory, x.address); b.gpu.free(x.memory) }
+    b.sized = []
+    for at in [SAMPLES_AT, DEPTH_AT] { let made = placement(b.gpu, amdgpu.smooth_size(width, height) + amdgpu.table_size(width, height), at)?; b.sized.push(made) }
+    b.table.write(samples(width, height).description())
+    b.size = (width, height)
+    b.is_clear = false
+}
+
+priv fn Bare.upload_pose(mut b: Bare, bytes: [u8]) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    if bytes.len() == 0 { return }
+    if b.posed is .Some(old) {
+        if bytes.len() <= old.size { old.write_bytes(bytes); return }
+        b.drain()?
+        b.gpu.free_both(old)
+        b.posed = .None
+    }
+    let fresh = b.gpu.allocate_both(pages(std.num.min(bytes.len() * 2, SAMPLES_AT - POSED_AT)), POSED_AT)?
+    fresh.write_bytes(bytes)
+    b.posed = .Some(fresh)
+}
+
+/// Sends commands and waits for them, so what comes next finds everything done.
+priv fn Bare.run(b: Bare, e: amdgpu.Engine, words: Vec<u32>, reaches: [amdgpu.Memory], what: str) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    let outcome = b.queue.run(e, words, b.commands[0], reaches)?
+    if b.queue.was_reset()? { fail NotDrawn { message: "the GPU was reset: $what" } }
+    if outcome is .TimedOut { fail NotDrawn { message: "the GPU did not finish in time: $what" } }
+}
+
+/// Memory of the GPU for a picture at [[PICTURES_AT]], as windows have it.
+fn Bare.picture(b: Bare, width: u32, height: u32) -> amdgpu.Memory needs { amdgpu.Kernel } fails { amdgpu.Error } { placement(b.gpu, picture_size(width, height), PICTURES_AT)?.memory }
+/// Brings that picture to where the CPU can read it.
+fn Bare.read(mut b: Bare, memory: amdgpu.Memory, width: u32, height: u32) -> Picture needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } {
+    // The copy queue reuses the first command buffer. A timeout must stop the copy.
+    b.drain()?
+    let near = b.gpu.allocate_both(memory.size, PICTURES_AT + PICTURE_ROOM)?
+    defer b.gpu.free_both(near)
+    let words: Vec<u32> = []
+    amdgpu.copy(mut words, PICTURES_AT, near.gpu, memory.size)
+    b.run(.Copy, words, [memory, near.memory], "copying the picture")?
+    picture_of(near.read(), width, height)
+}
+
+/// Only the tables are cleared. Filled with 0, that of colors says that all of them are clear.
+priv fn clear(mut words: Vec<u32>, t: Target) {
+    amdgpu.fill_between(mut words, samples(t.width, t.height).table, amdgpu.table_size(t.width, t.height), 0, false)
+    amdgpu.fill_between(mut words, shadows().table, amdgpu.table_size(SHADOW_SIZE, SHADOW_SIZE), amdgpu.FAR_AWAY, false)
+    amdgpu.fill_between(mut words, depth(t.width, t.height).table, amdgpu.table_size(t.width, t.height), amdgpu.FAR_AWAY, true)
+}
+
+/// Draws into `memory`, which is at the address of the target and has its [[picture_size]].
+pub fn Bare.paint(mut b: Bare, shown: Shown, t: Target, memory: amdgpu.Memory) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn } requires t.width > 0 && t.height > 0 && t.width <= MOST_SIZE && t.height <= MOST_SIZE {
+    let began = std.perf.now_ns()
+    b.plan.validate(shown)?
+    b.fit(t.width, t.height)?
+    b.upload_pose(shown.posed)?
+    b.frame.write_bytes(shown.frame.bytes(t.width, t.height))
+    b.instances.write_bytes(shown.instances)
+    b.overlay.write_bytes(shown.over)
+    let all = b.plan.passes(shown.draws, shown.over, t)
+    let words: Vec<u32> = []
+    amdgpu.start(mut words)
+    amdgpu.write_time(mut words, TIMES_AT)
+    if !b.is_clear { clear(mut words, t) }
+    amdgpu.write_time(mut words, TIMES_AT + 32)
+    if all.dark.len() > 0 { amdgpu.draw(mut words, all.dark); amdgpu.finish(mut words, .Depth) }
+    amdgpu.write_time(mut words, TIMES_AT + 8)
+    // draw finishes solid geometry before glass, and the resolve before any overlay.
+    amdgpu.draw(mut words, all.lit)
+    amdgpu.finish(mut words, .Color)
+    amdgpu.write_time(mut words, TIMES_AT + 16)
+    amdgpu.draw(mut words, all.last)
+    amdgpu.write_time_when_done(mut words, TIMES_AT + 24)
+    // Nobody waits for this: it is for the next picture.
+    amdgpu.finish(mut words, .Color)
+    clear(mut words, t)
+    b.is_clear = true
+    let reaches: Vec<amdgpu.Memory> = [b.frame.memory, b.instances.memory, b.overlay.memory, b.table.memory, b.ring.memory, b.shadows.memory, b.times.memory, memory]
+    for x in b.sized { reaches.push(x.memory) }
+    if b.posed is .Some(x) { reaches.push(x.memory) }
+    reaches.push(b.kept.memory)
+    if words.len() * 4 + 32 > COMMANDS_SIZE { fail NotDrawn { message: "too many draws in one frame" } }
+    let ready = std.perf.now_ns()
+    b.times.write([0, 0], 24)
+    b.turn = 1 - b.turn
+    let s = b.queue.send(.Graphics, words, b.commands[b.turn], reaches)?
+    b.sent = .Some(s)
+    if b.queue.watch(s, b.times, 24)? is .TimedOut { fail NotDrawn { message: "the GPU did not finish in time: the picture" } }
+    let drawn = std.perf.now_ns()
+    let t = b.times.read()
+    let at = [t[i * 2].to_u64() | t[i * 2 + 1].to_u64() << 32 for i in 0..5u64]
+    b.spent = [ready - began, drawn - ready, (at[4] - at[0]) * 10, (at[1] - at[4]) * 10, (at[2] - at[1]) * 10, (at[3] - at[2]) * 10]
+}

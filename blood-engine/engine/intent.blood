@@ -1,0 +1,27 @@
+/// Window-independent player input and timing.
+namespace engine
+
+/// One frame of intent. Movement is -1..1 on each axis, look is in radians.
+@derive(Copy)
+pub struct Input {
+    pub walk: [f32; 3] = [0.0, 0.0, 0.0]
+    pub look: [f32; 2] = [0.0, 0.0]
+    pub fire: bool = false
+    pub reset: bool = false
+    pub quit: bool = false
+    /// For menus. `moved` is how far the mouse went.
+    pub up: bool = false
+    pub down: bool = false
+    pub confirm: bool = false
+    pub back: bool = false
+    pub moved: [f32; 2] = [0.0, 0.0]
+    /// One-shot commands used by the optional scene editor.
+    pub edit: bool = false, pub previous: bool = false, pub next: bool = false
+    pub save: bool = false, pub duplicate: bool = false, pub delete: bool = false
+    pub smaller: bool = false, pub larger: bool = false
+    pub undo: bool = false, pub redo: bool = false
+    pub held: bool = false, pub place: Option<u64> = .None
+}
+
+/// One turn of the loop: what the player wants, the nanoseconds since the last one, and the shape of the window.
+@derive(Copy) pub struct Turn { pub input: Input, pub elapsed: u64, pub width: u32, pub height: u32 }

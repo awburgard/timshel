@@ -1,0 +1,126 @@
+namespace studio
+
+fn profile(mut g: Grain, points: Vec<(f64,f64)>, noise: f64, step: f64) -> Vec<(f64,f64)> {
+    let pts = Vec.new<(f64,f64)>()
+    for i in 1..points.len() {
+        let (x,a) = points[i-1]
+        let (xx,b) = points[i]
+        let j = x
+        while j < xx {
+            pts.push((j,a+(b-a)*(j-x)/(xx-x)+g.r(-noise,noise)))
+            j += step
+        }
+    }
+    pts.push(points[points.len()-1])
+    pts
+}
+
+fn mountain(mut out: Sheet, mut g: Grain, points: Vec<(f64,f64)>, amount: f64, slant: f64, base: str, cut: str) {
+    let pts = profile(mut g,points,2.0,3.0)
+    let n = pts.len()-1
+    pts.push((1600.0,618.0))
+    pts.push((0.0,618.0))
+    out.poly(pts,base)
+    for i in 0..n {
+        let (x,y) = pts[i]
+        let h = amount*g.r(0.38,1.1)*(0.75+0.25*(x/23.0).sin())
+        let k = slant*(0.85+0.16*(x/83.0).sin())
+        let w = g.r(1.3,4.5)
+        out.poly([(x,y+2.0),(x+w,y+3.0),(x+k*h*0.43+2.0,y+h*0.42),(x+k*h,y+h)],cut)
+        if g.r(0.0,1.0) < 0.6 { out.poly([(x,y+h),(x+1.0,y+h),(x+k*15.0,y+h+13.0)],cut) }
+    }
+}
+
+fn fir(mut out: Sheet, mut g: Grain, x: f64, y: f64, h: f64) {
+    let w = h*g.r(0.10,0.16)
+    out.poly([(x-w*0.09,y),(x,y-h),(x+w*0.09,y)],INK)
+    for i in 0..8 {
+        let t = 0.18+i.to_f64()*0.092
+        let a = y-h+h*t
+        for s in SIDES {
+            let v = x+s*w*(t+0.14)*g.r(0.6,1.3)
+            out.poly([(x-s*0.6,a-h*0.17),(v,a),(x+s*w*0.21,a-h*0.02),(v+s*1.7,a+h*0.045),(x-s*0.9,a+h*0.02)],INK)
+        }
+    }
+}
+
+fn grove(mut out: Sheet, mut g: Grain, points: Vec<(f64,f64)>, h: f64) {
+    for (x,y) in profile(mut g,points,2.0,8.0) {
+        let size = h*g.r(0.17,0.99)
+        fir(mut out,mut g,x,y+5.0,size)
+    }
+}
+
+fn bank(mut g: Grain, edge: Vec<(f64,f64)>) -> Vec<(f64,f64)> {
+    let vertical = [(y,x) for (x,y) in edge]
+    [(x,y) for (y,x) in profile(mut g,vertical,0.85,1.0)]
+}
+
+fn scatter(mut out: Sheet, mut g: Grain, side: f64, shore: Vec<(f64,f64)>) {
+    for j in 0..shore.len() {
+        let (x,y) = shore[j]
+        let reach = g.r(8.0,134.0)*std.num.min(1.0,(y-342.0)/85.0)
+        if j%2 == 0 { out.poly([(x,y),(x+reach*side,y+g.r(1.0,12.0)),(x+side*g.r(1.0,15.0),y+g.r(0.5,2.0))],PAPER) }
+    }
+    for _ in 0..70 {
+        let index = g.word()>>25
+        while index >= 77 { index = g.word()>>25 }
+        let (x,y) = shore[133+index.to_u64()]
+        let a = x+side*g.r(0.0,50.0)
+        let h = g.r(8.0,38.0)
+        fir(mut out,mut g,a,y+2.0,h)
+    }
+}
+
+fn valley() -> Sheet {
+    let out = sheet("Valley",1600,840)
+    out.group = true
+    out.svg.push("<g>\n")
+    out.emit("M1112.5 21 C1158.064 21 1195 57.936 1195 103.5 C1195 149.064 1158.064 186 1112.5 186 C1066.936 186 1030 149.064 1030 103.5 C1030 57.936 1066.936 21 1112.5 21 Z",RED,"")
+    let g = grain(45)
+    mountain(mut out,mut g,[(0.0,80.0),(144.0,141.0),(210.0,115.0),(338.0,145.0),(510.0,75.0),(572.0,101.0),(613.0,83.0),(739.0,162.0),(796.0,142.0),(843.0,153.0),(967.0,94.0),(997.0,109.0),(1032.0,92.0),(1130.0,137.0),(1255.0,80.0),(1310.0,115.0),(1452.0,87.0),(1600.0,116.0)],86.0,-0.84,PAPER,INK)
+    mountain(mut out,mut g,[(0.0,110.0),(152.0,135.0),(246.0,109.0),(312.0,149.0),(355.0,131.0),(444.0,159.0),(545.0,119.0),(616.0,153.0),(661.0,139.0),(765.0,200.0),(891.0,164.0),(943.0,173.0),(1100.0,125.0),(1167.0,154.0),(1350.0,102.0),(1471.0,130.0),(1600.0,102.0)],73.0,1.1,INK,PAPER)
+    mountain(mut out,mut g,[(0.0,157.0),(185.0,129.0),(312.0,175.0),(440.0,169.0),(512.0,180.0),(566.0,174.0),(755.0,224.0),(859.0,199.0),(914.0,203.0),(1070.0,177.0),(1220.0,197.0),(1330.0,147.0),(1600.0,110.0)],50.0,-1.34,PAPER,INK)
+    let far: Vec<(f64,f64)> = [(0.0,98.0),(145.0,142.0),(222.0,147.0),(346.0,191.0),(415.0,195.0),(522.0,211.0),(691.0,249.0),(867.0,242.0),(953.0,223.0),(1030.0,219.0),(1124.0,198.0),(1236.0,164.0),(1288.0,168.0),(1484.0,117.0),(1600.0,133.0)]
+    mountain(mut out,mut g,far,34.0,1.25,INK,PAPER)
+    grove(mut out,mut g,far,15.0)
+    mountain(mut out,mut g,[(0.0,172.0),(133.0,192.0),(292.0,209.0),(411.0,247.0),(629.0,268.0),(737.0,261.0),(982.0,248.0),(1225.0,223.0),(1410.0,200.0),(1600.0,170.0)],15.0,-2.5,PAPER,INK)
+    let front: Vec<(f64,f64)> = [(0.0,138.0),(98.0,183.0),(211.0,203.0),(361.0,236.0),(422.0,264.0),(542.0,284.0),(721.0,310.0),(811.0,304.0),(972.0,283.0),(1190.0,243.0),(1304.0,215.0),(1421.0,185.0),(1600.0,143.0)]
+    mountain(mut out,mut g,front,72.0,2.1,INK,PAPER)
+    grove(mut out,mut g,front.slice(0,6),42.0)
+    grove(mut out,mut g,front.slice(9,front.len()),44.0)
+    let west = bank(mut g,[(555.0,342.0),(563.0,351.0),(592.0,363.0),(692.0,394.0),(818.0,430.0),(856.0,442.0),(873.0,452.0),(871.0,457.0),(842.0,467.0),(774.0,479.0),(708.0,489.0),(637.0,509.0),(596.0,530.0),(550.0,555.0),(493.0,618.0)])
+    let east = bank(mut g,[(694.0,343.0),(720.0,352.0),(1090.0,431.0),(1112.0,442.0),(1118.0,449.0),(1109.0,458.0),(1084.0,469.0),(1034.0,486.0),(1005.0,502.0),(999.0,511.0),(1006.0,525.0),(1041.0,546.0),(1163.0,618.0)])
+    let river: Vec<(f64,f64)> = [(727.0,260.0),(857.0,258.0),(760.0,269.0),(746.0,276.0),(892.0,285.0),(930.0,295.0),(908.0,310.0)]
+    for pt in east { river.push(pt) }
+    river.push((1172.0,624.0))
+    river.push((485.0,624.0))
+    for i in 0..west.len() { river.push(west[west.len()-i-1]) }
+    let bend: Vec<(f64,f64)> = [(581.0,332.0),(849.0,298.0),(854.0,293.0),(708.0,280.0),(702.0,274.0)]
+    for pt in bend { river.push(pt) }
+    out.poly(river,PAPER)
+    scatter(mut out,mut g,-1.0,west)
+    scatter(mut out,mut g,1.0,east)
+    for _ in 0..720 {
+        let x = g.r(0.0,1600.0)
+        let y = g.r(316.0,601.0)
+        if x < 450.0 || x > 1140.0 { out.poly([(x,y),(x+g.r(8.0,120.0),y-g.r(2.0,18.0)),(x+5.0,y+1.4)],PAPER) }
+    }
+    for i in 0..east.len() {
+        let (l,y) = west[i]
+        let r = east[i].0
+        if y >= 514.0 { break }
+        for _ in 0..2 {
+            let u = g.r(l,r)
+            out.poly([(u,y),(std.num.min(r,u+g.r(4.0,42.0)),y+g.r(-1.0,1.0)),(u+4.0,y+g.r(0.5,1.2))],INK)
+        }
+    }
+    for _ in 0..90 {
+        let y = g.r(266.0,341.0)
+        let x = 782.0+std.num.max(0.0,1.0-(y-294.0).abs()/19.0)*100.0-std.num.max(0.0,y-307.0)*4.8+g.r(-36.0,24.0)
+        out.poly([(x,y),(x+g.r(5.0,20.0),y-0.5),(x+3.0,y+0.7)],INK)
+    }
+    let trees: Vec<(f64,f64)> = [(12.0,249.0),(60.0,174.0),(100.0,220.0),(163.0,153.0),(210.0,104.0),(251.0,146.0),(303.0,95.0),(1233.0,75.0),(1328.0,144.0),(1370.0,93.0),(1414.0,201.0),(1482.0,160.0),(1520.0,261.0),(1589.0,210.0)]
+    for (x,h) in trees { fir(mut out,mut g,x,276.0,h) }
+    out
+}

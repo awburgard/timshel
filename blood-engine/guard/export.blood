@@ -1,0 +1,26 @@
+/// Export the actual game meshes and the printed color maps for small screens.
+/// Coordinates stay in model space so Guard and Avalanche can share the same
+/// avocado at their original scales. A fourth material holds the valley print.
+namespace guard
+
+fn export_props() needs { std.sys.Fs } fails { engine.BadModel, image.Error, std.sys.IoError } {
+    let p = engine.PrintSet {}
+    let fruit = engine.read_glb(std.sys.Fs.read("assets/avocado.glb")?)?
+    let cut = engine.Material.linocut(fruit.material()?)
+    p.prop("Avocado",fruit,move cut.color,512)?
+    let crate_ = engine.block_print()
+    p.prop("Crate",engine.Model.cuboid(math.Vec3.ONE),move crate_.color,192)?
+    let (stand,material) = plinth()
+    p.prop("Pedestal",stand,move material.color,512)?
+    let valley = image.png_decode(std.sys.Fs.read("assets/timshel/valley.png")?,image.Caps.default(),.Libpng)?
+    p.paint(move valley,1536,512)?
+    p.place(0,math.Vec3.Y,math.Vec3.splat(AVOCADO_SCALE))
+    p.place(1,math.Vec3.new(1.5,TOP+BOX,0.9),math.Vec3.splat(BOX))
+    p.place(2,math.Vec3.Y.scale(TOP-PEDESTAL.y),PEDESTAL)
+    let file = p.glb("Avocado by Khronos (CC0) with Timshel prints")
+    // Validate the self-contained assembly with the native scene loader.
+    let assets = engine.Assets {}
+    let check = assets.add_glb(file)?
+    assert check.primitive_count() == 3
+    std.sys.Fs.write("build/props.glb", file)?
+}

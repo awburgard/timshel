@@ -1,0 +1,4 @@
+/// Standalone exporter, separate from the live scene.
+namespace pond.generate
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } { pond.breed() }

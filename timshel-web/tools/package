@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Package the complete repository, including the desktop code used by the site.
+set -euo pipefail
+exec "$(dirname "$0")/../../tools/package" "$@"

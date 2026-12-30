@@ -1,0 +1,72 @@
+/// Use the desktop samples and mixer. Sound stays entirely out of the
+/// simulation until the visitor enables it.
+namespace live
+
+pub const SAMPLE_RATE: u64 = sound.RATE
+
+struct Effects {
+    mix: sound.Mixer = sound.Mixer.new([])
+    built: bool = false
+}
+
+fn Effects.prepare(mut e: Effects, pile: bool) {
+    if e.built { return }
+    let samples: Vec<Vec<f32>> = [sound.thud(),sound.whoosh()]
+    if !pile { samples.push(guard.splat()); samples.push(guard.won()); samples.push(guard.lost()) }
+    e.mix = sound.Mixer.new(samples)
+    e.built = true
+}
+
+// The desktop listener uses a three-metre near field and equal-power panning.
+priv fn Effects.spatial(mut e: Effects, c: View, id: u64, point: math.Vec3, volume: f32, speed: f32) {
+    let way = point.sub(c.eye)
+    let far = way.length()
+    let gain = volume * 3.0 / std.f32.max(far,3.0)
+    let pan = if far<0.01 { 0.0f32 } else { way.dot(c.right)*0.8/far }
+    e.mix.start(id,gain*(1.0-pan).sqrt(),gain*(1.0+pan).sqrt(),speed)
+}
+
+fn Effects.round(mut e: Effects, c: View, events: [guard.Noise]) {
+    for noise in events {
+        match noise {
+            .Throw => e.mix.start(1,0.5,0.5)
+            .Splat => e.spatial(c,2,math.Vec3.new(0.0,guard.TOP+0.9,0.0),1.6,1.0)
+            .Won => e.mix.start(3,0.7,0.7)
+            .Lost => e.mix.start(4,0.7,0.7)
+            .Knock { at,speed } => {
+                let pitch = 0.82+std.f32.min(speed*0.012,0.2)+((at.x*37.0).abs()%1.0)*0.3
+                e.spatial(c,0,at,std.f32.min(speed*speed/90.0,1.0),pitch)
+            }
+        }
+    }
+}
+
+fn Effects.fall(mut e: Effects, c: View, hits: [bbox3d.ContactHitEvent], thrown: bool) {
+    if thrown { e.mix.start(1,0.36,0.36) }
+    for hit in hits {
+        let at = math.Vec3.new(hit.point.x,hit.point.y,hit.point.z)
+        let pitch = 0.77+((at.x*11.0+at.z*23.0).abs()%1.0)*0.46
+        let gain = std.f32.min(0.22,hit.approach_speed*hit.approach_speed*0.0022)
+        e.spatial(c,0,at,gain,pitch)
+    }
+}
+
+pub fn Play.samples(mut p: Play) -> Vec<f32> { p.effects.mix.finish() }
+
+test "the position of an impact in the stereo field follows the camera" {
+    let e = Effects {}
+    e.prepare(false)
+    let hit = guard.Noise.Knock { at: math.Vec3.new(-3.0,1.0,0.0),speed: 9.0 }
+    for turn in [0.0f32,TURN*0.5] {
+        e.round(camera(turn,false),[hit])
+        let out = e.mix.finish()
+        let (left,right) = (0.0f32,0.0f32)
+        for i in 0..out.len()/2 { left += out[i*2].abs(); right += out[i*2+1].abs() }
+        assert left>0.0 && right>0.0
+        assert (left>right)==(turn==0.0)
+    }
+    for cue in [guard.Noise.Throw,.Splat,.Won,.Lost] {
+        e.round(camera(0.0,false),[cue])
+        assert e.mix.finish().len()>1000 && e.mix.finish().is_empty()
+    }
+}

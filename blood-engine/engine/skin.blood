@@ -1,0 +1,138 @@
+/// Linear blend skinning. Store the rest geometry, including its tangent basis, only for animated primitives.
+namespace engine
+
+@derive(Copy) struct Joint { node: u64, inverse_bind: math.Transform }
+struct Skin { joints: Vec<Joint> }
+
+fn Doc.skin(d: Doc, bin: [u8], index: u64, active: [bool]) -> Skin fails { BadModel } {
+    if index >= d.skins.len() { fail bad("a skin is missing") }
+    let s = d.skins[index]
+    let count = s.joints.len()
+    if count == 0 || count > 65536 { fail bad("invalid number of joints") }
+    let seen = Vec.filled(d.nodes.len(), false)
+    let joints: Vec<Joint> = Vec.with_capacity(count)
+    for node in s.joints {
+        if node >= active.len() || !active[node] || seen[node] { fail bad("a joint is missing from the scene or repeated") }
+        seen[node] = true
+        joints.push(Joint { node, inverse_bind: math.Transform.IDENTITY })
+    }
+    if s.inverse_bind_matrices is .Some(i) {
+        let values = floats(d, bin, i, 16)?
+        if values.len() < count * 16 { fail bad("a joint has no inverse bind matrix") }
+        for k in 0..count { joints[k].inverse_bind = affine(values[k * 16..k * 16 + 16])? }
+    }
+    Skin { joints: move joints }
+}
+
+/// The node with the mesh contributes no transform to a skinned glTF primitive.
+/// The joints already take it into the scene's coordinate system.
+fn Skin.palette(s: Skin, pose: [math.Transform]) -> Vec<math.Transform> {
+    [pose[j.node].mul(j.inverse_bind) for j in s.joints]
+}
+
+@derive(Copy) struct Influence { joints: [u32; 4], weights: [f32; 4] }
+@derive(Copy) struct BoundVertex {
+    p: math.Vec3, n: math.Vec3, uv: [f32; 2], tangent: math.Vec3, hand: f32
+    influence: Influence
+}
+struct Deform { vertices: Vec<BoundVertex>, boxes: Vec<Option<Bounds>> }
+
+priv fn influence(j: [f32], w: [f32]) -> Influence fails { BadModel } {
+    let weights = [w[0], w[1], w[2], w[3]]
+    let total: f32 = 0.0
+    for x in weights {
+        if x < 0.0 || x > 1.0 { fail bad("a joint weight is out of range") }
+        total += x
+    }
+    if total < 1.0e-10 { fail bad("a vertex has no weight") }
+    for i in 0..4u64 { weights[i] = weights[i] / total }
+    Influence { joints: [j[0].to_u32(), j[1].to_u32(), j[2].to_u32(), j[3].to_u32()], weights }
+}
+
+fn bind_mesh(doc: Doc, bin: [u8], m: Model, a: Attributes, joint_count: u64) -> Deform fails { BadModel } {
+    let (.Some(ji), .Some(wi)) = (a.joints, a.weights) else { fail bad("a skin needs joints and weights") }
+    if a.extra is .Some(_) { fail bad("more than four influences per vertex are not supported") }
+    let joints = floats(doc, bin, ji, 4, .Joint)?
+    let weights = floats(doc, bin, wi, 4, .Fraction)?
+    if joints.len() != m.positions.len() * 4 || weights.len() != joints.len() { fail bad("the skin does not match its vertices") }
+    let boxes: Vec<Option<Bounds>> = Vec.filled(joint_count, .None)
+    let ways = m.directions()
+    let vertices: Vec<BoundVertex> = Vec.with_capacity(m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let links = influence(joints[i * 4..i * 4 + 4], weights[i * 4..i * 4 + 4])?
+        for k in 0..4u64 {
+            let joint = links.joints[k].to_u64()
+            if joint >= joint_count { fail bad("a vertex refers to a missing joint") }
+            if links.weights[k] > 0.0 { boxes[joint] = .Some((boxes[joint] ?? Bounds.point(p)).include(p)) }
+        }
+        vertices.push(BoundVertex { p, n: m.normals[i], uv: m.uvs[i], tangent: ways[i].0, hand: ways[i].1, influence: links })
+    }
+    Deform { vertices: move vertices, boxes: move boxes }
+}
+
+/// Every blended point is inside the union's bounding box because its weights sum to one.
+/// Test this small set of boxes before spending any time deforming the actual vertices.
+fn Deform.bounds(d: Deform, palette: [math.Transform]) -> Bounds {
+    let box: Option<Bounds> = .None
+    for i in 0..d.boxes.len() {
+        if d.boxes[i] is .Some(b) {
+            let q = b.placed(palette[i])
+            box = .Some((box ?? q).include(q.low).include(q.high))
+        }
+    }
+    box ?? Bounds.point(math.Vec3.ZERO)
+}
+
+priv fn Influence.blend(inf: Influence, palette: [math.Transform]) -> math.Transform {
+    let (x, y, z, t) = (math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO)
+    for i in 0..4u64 {
+        let w = inf.weights[i]
+        if w == 0.0 { continue }
+        let m = palette[inf.joints[i].to_u64()]
+        if w == 1.0 { return m }
+        x = x.add(m.x_axis.scale(w))
+        y = y.add(m.y_axis.scale(w))
+        z = z.add(m.z_axis.scale(w))
+        t = t.add(m.translation.scale(w))
+    }
+    math.Transform.from_cols(x, y, z, t)
+}
+
+/// Normals follow the inverse transpose, tangents follow the blended linear transform.
+/// Normalization lets us use the cofactor matrix without dividing by a small determinant.
+fn Deform.write(d: Deform, palette: [math.Transform], mut bytes: Vec<u8>) {
+    for v in d.vertices {
+        let m = v.influence.blend(palette)
+        let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+        let co = math.Mat3.from_cols(y.cross(z), z.cross(x), x.cross(y))
+        let sign: f32 = if x.dot(co.x_axis) < 0.0 { -1.0 } else { 1.0 }
+        let n = co.mul_vec3(v.n).scale(sign).try_normalize() ?? v.n
+        let t = m.transform_vector3(v.tangent)
+        let along = t.sub(n.scale(n.dot(t))).try_normalize() ?? v.tangent
+        for q in [m.transform_point3(v.p), n] { push_f32(mut bytes, q.x); push_f32(mut bytes, q.y); push_f32(mut bytes, q.z) }
+        push_f32(mut bytes, v.uv[0]); push_f32(mut bytes, v.uv[1])
+        push_vec4(mut bytes, along, v.hand * sign)
+    }
+}
+
+test "inverse bind, a weighted bend and its tangent reach the vertex buffer" {
+    let root = math.Transform.from_translation(math.Vec3.X)
+    let joint = Joint { node: 1, inverse_bind: math.Transform.from_translation(math.Vec3.X.neg()) }
+    let s = Skin { joints: [Joint { node: 0, inverse_bind: math.Transform.IDENTITY }, joint] }
+    let links = influence([0.0, 1.0, 0.0, 0.0], [0.2, 0.2, 0.0, 0.0])?
+    let p = math.Vec3.X.scale(2.0)
+    let v = BoundVertex { p, n: math.Vec3.Y, uv: [0.25, 0.75], tangent: math.Vec3.X, hand: 1.0, influence: links }
+    let d = Deform { vertices: [v], boxes: [.Some(Bounds.point(p)), .Some(Bounds.point(p))] }
+    let rest = s.palette([math.Transform.IDENTITY, root])
+    assert links.blend(rest).transform_point3(p) == p
+    let bent = s.palette([math.Transform.IDENTITY, root.mul(math.Transform.from_rotation_z(std.f32.PI * 0.5))])
+    let bytes: Vec<u8> = []
+    d.write(bent, mut bytes)
+    assert bytes.len() == CORNER_SIZE
+    let f = [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..12u64]
+    assert triple(f, 0).sub(math.Vec3.new(1.5, 0.5, 0.0)).length() < 0.00001
+    assert triple(f, 3).dot(triple(f, 8)).abs() < 0.00001 && f[6] == 0.25 && f[11] == 1.0
+    assert d.bounds(bent).center().sub(triple(f, 0)).length() < 0.00001
+    assert (try influence([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])).is_err()
+}

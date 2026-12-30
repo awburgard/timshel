@@ -1,0 +1,199 @@
+/// The simplest triangle, drawn by Vulkan, to see what a finished driver does for it: `RADV_DEBUG=... reference [depth]`.
+namespace reference
+
+priv const SOURCE: str = """
+struct Out { @builtin(position) at: vec4f, @location(0) color: vec3f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Out {
+    var out: Out;
+    out.at = vec4f(f32(i) - 1.0, f32(i & 1u) * 1.5 - 0.75, 0.5, 1.0);
+    out.color = vec3f(f32(i == 0u), f32(i == 1u), f32(i == 2u));
+    return out;
+}
+@fragment fn pixel(in: Out) -> @location(0) vec4f { return vec4f(in.color, 1.0); }
+"""
+
+/// Two triangles that cut through each other, of which only what is nearer can be seen.
+priv const CROSSED: str = """
+struct Out { @builtin(position) at: vec4f, @location(0) color: vec3f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Out {
+    let n = i % 3u;
+    let second = i >= 3u;
+    let x = f32(n) * 0.8 - 0.8;
+    var out: Out;
+    out.at = vec4f(x, (f32(n & 1u) * 1.5 - 0.75) * select(1.0, -1.0, second), select(0.5 + x * 0.4, 0.5 - x * 0.4, second), 1.0);
+    out.color = select(vec3f(1.0, 0.2, 0.1), vec3f(0.1, 0.4, 1.0), second);
+    return out;
+}
+@fragment fn pixel(in: Out) -> @location(0) vec4f { return vec4f(in.color, 1.0); }
+"""
+
+/// A texture with smaller copies over the whole picture, repeated.
+priv const PICTURED: str = """
+@group(0) @binding(0) var skin: texture_2d<f32>;
+@group(0) @binding(1) var smooth_: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Out {
+    let p = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Out(vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.5, 1.0), p * 3.0);
+}
+@fragment fn pixel(in: Out) -> @location(0) vec4f { return textureSample(skin, smooth_, in.uv); }
+"""
+
+/// Copies of a triangle over a floor, which has their shadow from a picture of depth.
+priv const SHADED: str = """
+@group(0) @binding(0) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_sampler: sampler_comparison;
+struct Out { @builtin(position) at: vec4f, @location(0) place: vec3f, @location(1) color: vec3f }
+fn place(i: u32, n: u32) -> vec3f { return vec3f(f32(i) * 0.3 - 0.9 + f32(n) * 0.4, f32(i & 1u) * 0.6 - 0.3, 0.2 + f32(n) * 0.1); }
+@vertex fn dark(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f { return vec4f(place(i, n), 1.0); }
+@vertex fn corner(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Out {
+    let p = select(place(i, n), vec3f(f32(i & 1u) * 4.0 - 1.0, 1.0 - f32(i >> 1u) * 4.0, 0.9), n == 0u);
+    return Out(vec4f(p, 1.0), p, vec3f(f32(n * 3u + i) * 0.1, f32(n) * 0.25, f32(i * i) * 0.2 + f32(n)));
+}
+@fragment fn pixel(in: Out) -> @location(0) vec4f {
+    let light = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(in.place.x * 0.5 + 0.55, 0.5 - in.place.y * 0.5), in.place.z - 0.01);
+    return vec4f(in.color * (0.2 + light * 0.8), 1.0);
+}
+"""
+
+priv fn shadows(d: bgpu.Device, onto: bgpu.TextureView) needs { bgpu.Gpu, std.Log } {
+    let module = d.create_shader_module(source: .Wgsl(SHADED))
+    let seen = bgpu_types.ShaderStages.FRAGMENT
+    let layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: seen, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: false } }
+        .{ binding: 1, visibility: seen, ty: .Sampler(.Comparison) }
+    ])
+    let dark = d.create_render_pipeline(label: "dark", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [])), vertex: .{ module: module, entry_point: "dark", buffers: [] }
+        depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.Less), bias: bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } }))
+    let lit = d.create_render_pipeline(label: "lit", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(layout)])), vertex: .{ module: module, entry_point: "corner", buffers: [] }
+        fragment: .Some(.{ module: module, entry_point: "pixel", targets: [.Some(.{ format: .Bgra8Unorm })] })
+        depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }))
+    let size = bgpu_types.Extent3d { width: 256, height: 256 }
+    let map = d.create_view(d.create_texture(size: size, format: .Depth32Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
+    let far = d.create_view(d.create_texture(size: size, format: .Depth32Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+    let compare = d.create_sampler(mag_filter: .Linear, min_filter: .Linear, compare: .Some(.LessEqual))
+    let group = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .TextureView(map) }, .{ binding: 1, resource: .Sampler(compare) }])
+    let encoder = d.create_command_encoder()
+    let first = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: map, depth_ops: .Some(.{ load: .Clear(1.0), store: .Store }) }))
+    first.set_pipeline(dark)
+    first.draw(0..3, 1..4)
+    first.end(mut encoder)
+    let second = encoder.begin_render_pass(color_attachments: [.Some(.{ view: onto, ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })], depth_stencil_attachment: .Some(.{ view: far, depth_ops: .Some(.{ load: .Clear(1.0), store: .Store }) }))
+    second.set_pipeline(lit)
+    second.set_bind_group(0, group)
+    second.draw(0..3, 0..4)
+    second.end(mut encoder)
+    let _ = d.submit([encoder.finish()])
+    let _ = try d.poll()
+}
+
+/// The crossed triangles with four samples for each pixel, of which a second pass takes the mean.
+priv const SMOOTH: str = """
+@group(0) @binding(0) var samples: texture_multisampled_2d<f32>;
+@vertex fn all(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, 1.0 - f32(i >> 1u) * 4.0, 0.5, 1.0); }
+@fragment fn mean(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = vec2i(at.xy);
+    return (textureLoad(samples, p, 0) + textureLoad(samples, p, 1) + textureLoad(samples, p, 2) + textureLoad(samples, p, 3)) * 0.25;
+}
+"""
+
+priv fn smooth(d: bgpu.Device, onto: bgpu.TextureView, blend: bool) needs { bgpu.Gpu, std.Log } {
+    let (crossed, second) = (d.create_shader_module(source: .Wgsl(CROSSED)), d.create_shader_module(source: .Wgsl(SMOOTH)))
+    let layout = d.create_bind_group_layout(entries: [.{ binding: 0, visibility: bgpu_types.ShaderStages.FRAGMENT, ty: .Texture { sample_type: .Float { filterable: false }, view_dimension: .D2, multisampled: true } }])
+    let draw_ = d.create_render_pipeline(label: "crossed", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [])), vertex: .{ module: crossed, entry_point: "corner", buffers: [] }
+        fragment: .Some(.{ module: crossed, entry_point: "pixel", targets: [.Some(.{ format: .Bgra8UnormSrgb, blend: if blend { .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING) } else { .None } })] })
+        primitive: .{ cull_mode: .Some(.Back) }
+        depth_stencil: .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(!blend), depth_compare: .Some(.Less) }), multisample: .{ count: 4 })
+    let mean = d.create_render_pipeline(label: "mean", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(layout)])), vertex: .{ module: second, entry_point: "all", buffers: [] }
+        fragment: .Some(.{ module: second, entry_point: "mean", targets: [.Some(.{ format: .Bgra8Unorm })] }))
+    let size = bgpu_types.Extent3d { width: 256, height: 256 }
+    let samples = d.create_view(d.create_texture(size: size, sample_count: 4, format: .Bgra8UnormSrgb, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING))
+    let far = d.create_view(d.create_texture(size: size, sample_count: 4, format: .Depth32Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+    let group = d.create_bind_group(layout: layout, entries: [.{ binding: 0, resource: .TextureView(samples) }])
+    let encoder = d.create_command_encoder()
+    let first = encoder.begin_render_pass(color_attachments: [.Some(.{ view: samples, ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })], depth_stencil_attachment: .Some(.{ view: far, depth_ops: .Some(.{ load: .Clear(1.0), store: .Store }) }))
+    first.set_pipeline(draw_)
+    first.draw(0..6, 0..3)
+    first.end(mut encoder)
+    let last = encoder.begin_render_pass(color_attachments: [.Some(.{ view: onto, ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })])
+    last.set_pipeline(mean)
+    last.set_bind_group(0, group)
+    last.draw(0..3, 0..4)
+    last.end(mut encoder)
+    let _ = d.submit([encoder.finish()])
+    let _ = try d.poll()
+}
+
+/// The triangle, half clear, over what is there: its color counts as already multiplied with how much it covers.
+priv fn blended(d: bgpu.Device, onto: bgpu.TextureView) needs { bgpu.Gpu, std.Log } {
+    let module = d.create_shader_module(source: .Wgsl(SOURCE.replace("vec4f(in.color, 1.0)", "vec4f(in.color * 0.5, 0.5)")))
+    let part = bgpu_types.BlendComponent { src_factor: .One, dst_factor: .OneMinusSrcAlpha, operation: .Add }
+    let pipeline = d.create_render_pipeline(label: "blended", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [])), vertex: .{ module: module, entry_point: "corner", buffers: [] }
+        fragment: .Some(.{ module: module, entry_point: "pixel", targets: [.Some(.{ format: .Bgra8UnormSrgb, blend: .Some(bgpu_types.BlendState { color: part, alpha: part }) })] }))
+    let encoder = d.create_command_encoder()
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: onto, ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.5, a: 1.0 }) } })])
+    pass.set_pipeline(pipeline)
+    pass.draw(0..3)
+    pass.end(mut encoder)
+    let _ = d.submit([encoder.finish()])
+    let _ = try d.poll()
+}
+
+priv fn draw(kind: str) needs { bgpu.Gpu, std.Log, std.sys.Env, amdgpu.Kernel, std.Unsafe } fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = adapter.request_device()?
+    defer d.close()
+    let (with_depth, with_texture) = (kind == "depth", kind.starts_with("texture"))
+    let module = d.create_shader_module(source: .Wgsl(match kind { "depth" => CROSSED, "texture" | "texture-simple" => PICTURED, _ => SOURCE }))
+    let seen = bgpu_types.ShaderStages.FRAGMENT
+    let texture_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: seen, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+        .{ binding: 1, visibility: seen, ty: .Sampler(.Filtering) }
+    ])
+    let skin = d.create_texture(size: .{ width: 64, height: 32 }, mip_level_count: 7, format: .Rgba8UnormSrgb, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)
+    for level in 0..7u32 {
+        let (w, h) = (64u32 >> level, std.num.max(32u32 >> level, 1))
+        d.write_texture(.{ texture: skin, mip_level: level }, Vec.filled((w * h * 4).to_u64(), (level * 30 + 40).to_u8()), .{ bytes_per_row: .Some(w * 4), rows_per_image: .Some(h) }, .{ width: w, height: h })
+    }
+    let smooth_ = d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat, mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: if kind == "texture" { 8 } else { 1 })
+    let texture_group = d.create_bind_group(layout: texture_layout, entries: [.{ binding: 0, resource: .TextureView(d.create_view(skin)) }, .{ binding: 1, resource: .Sampler(smooth_) }])
+    let pipeline = d.create_render_pipeline(
+        label: "triangle", layout: .Some(d.create_pipeline_layout(bind_group_layouts: if with_texture { [.Some(texture_layout)] } else { [] })), vertex: .{ module: module, entry_point: "corner", buffers: [] }
+        fragment: .Some(.{ module: module, entry_point: "pixel", targets: [.Some(.{ format: .Bgra8Unorm })] })
+        depth_stencil: if with_depth { .Some(.{ format: .Depth32Float, depth_write_enabled: .Some(true), depth_compare: .Some(.Less) }) } else { .None }
+    )
+    // Memory with rows that follow each other, like that of our windows.
+    let gpu = try { amdgpu.Gpu.open()? } catch { amdgpu.Error { message, .. } => fail bgpu.Error { kind: .Unavailable, message } }
+    defer gpu.close()
+    let file = try { let m = gpu.allocate(262144)?; defer gpu.free(m); gpu.share(m)? } catch { amdgpu.Error { message, .. } => fail bgpu.Error { kind: .Unavailable, message } }
+    let size = bgpu_types.Extent3d { width: 256, height: 256 }
+    let format: bgpu_types.TextureFormat = if kind == "blend" { .Bgra8UnormSrgb } else { .Bgra8Unorm }
+    let raw = d.with_hal(|mut l: bgpu_core.Locked| -> Option<bgpu_hal.Texture> {
+        let none: [bgpu_types.TextureFormat; 0] = []
+        (try bgpu_hal.vulkan.texture_from_dmabuf_fd(l.gear[0].hal, file, bgpu_hal.TextureDescriptor { size, format, usage: bgpu_types.TextureUses.COLOR_TARGET, view_formats: none }, 0, 1024, 0)).ok()
+    })
+    let .Some(image) = raw else { fail bgpu.Error { kind: .Unavailable, message: "Vulkan can't draw in memory from the kernel" } }
+    let target = d.create_texture_from_hal(image, .{ size: size, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT }, bgpu_types.TextureUses.UNINITIALIZED, false)
+    if kind == "blend" { blended(d, d.create_view(target)); return }
+    if kind == "smooth" || kind == "glass" { smooth(d, d.create_view(target), kind == "glass"); return }
+    if kind == "shadow" { shadows(d, d.create_view(target)); return }
+    let deep = d.create_view(d.create_texture(size: size, format: .Depth32Float, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT))
+    let encoder = d.create_command_encoder()
+    let pass = encoder.begin_render_pass(color_attachments: [.Some(.{ view: d.create_view(target), ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })], depth_stencil_attachment: if with_depth { .Some(.{ view: deep, depth_ops: .Some(.{ load: .Clear(1.0), store: .Store }) }) } else { .None })
+    pass.set_pipeline(pipeline)
+    if with_texture { pass.set_bind_group(0, texture_group) }
+    pass.draw(0..(if with_depth { 6u64 } else { 3u64 }))
+    pass.end(mut encoder)
+    let _ = d.submit([encoder.finish()])
+    let _ = try d.poll()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, amdgpu.Kernel } {
+        try { draw(if std.os.args().len() > 0 { std.os.args()[0].clone() } else { "" })? } catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln(message); return 1 } }
+    } }
+    0
+}

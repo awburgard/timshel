@@ -1,0 +1,69 @@
+namespace demo.live
+
+/// The scene of `live`: a mirror ball over a checkered floor. Each thread makes one pixel, from four rays.
+priv const SCENE: str = """
+struct View {
+    size: vec2u, stride: u32, step: f32,
+    eye: vec3f, ball_height: f32,
+    // Cosine and sine of how far the view is turned around, and up.
+    turn: vec4f,
+}
+@group(0) @binding(0) var<storage, read_write> picture: array<u32>;
+@group(0) @binding(1) var<uniform> view: View;
+
+const SUN = vec3f(0.4495, 0.7990, 0.3995);
+const HAZE = vec3f(0.62, 0.70, 0.80);
+
+fn sky(way: vec3f) -> vec3f {
+    let blue = mix(HAZE, vec3f(0.10, 0.22, 0.48), sqrt(saturate(way.y)));
+    return blue + vec3f(3.0, 2.6, 1.8) * pow(saturate(dot(way, SUN)), 128.0);
+}
+
+/// The floor, with the shadow of the ball.
+fn ground(from_: vec3f, way: vec3f, ball: vec3f) -> vec3f {
+    let far = -from_.y / way.y;
+    let at = from_ + way * far;
+    let odd = fract((floor(at.x) + floor(at.z)) * 0.5) > 0.25;
+    let tile = select(vec3f(0.10, 0.02, 0.03), vec3f(0.70, 0.66, 0.60), odd);
+    // By how near the way to the sun comes to the middle of the ball.
+    let to_ball = ball - at;
+    let along = dot(to_ball, SUN);
+    let beside = sqrt(max(dot(to_ball, to_ball) - along * along, 0.0));
+    let light = select(1.0, saturate(beside * 2.5 - 2.0), along > 0.0);
+    let some = far * 0.03;
+    return mix(HAZE, tile * (light * 0.95 + 0.22), 1.0 / (some * some + 1.0));
+}
+
+fn surroundings(from_: vec3f, way: vec3f, ball: vec3f) -> vec3f {
+    if (way.y < -0.0005) { return ground(from_, way, ball); }
+    return sky(way);
+}
+
+fn ray(at: vec2f) -> vec3f {
+    let flat_ = (at - vec2f(view.size) * 0.5) * view.step;
+    let up = -flat_.y * view.turn.z + view.turn.w;
+    let ahead = view.turn.z + flat_.y * view.turn.w;
+    let way = normalize(vec3f(flat_.x * view.turn.x + ahead * view.turn.y, up, flat_.x * view.turn.y - ahead * view.turn.x));
+    let ball = vec3f(0.0, view.ball_height, 0.0);
+    let from_ball = view.eye - ball;
+    let b = dot(from_ball, way);
+    let inside = b * b - dot(from_ball, from_ball) + 1.0;
+    let distance = -b - sqrt(max(inside, 0.0));
+    if (inside <= 0.0 || distance <= 0.0) { return surroundings(view.eye, way, ball); }
+    // It goes on from the ball, mirrored. The ball is red, except near its rim.
+    let point = view.eye + way * distance;
+    let normal = point - ball;
+    let rim = saturate(dot(way, normal) + 1.0);
+    return surroundings(point, reflect(way, normal), ball) * mix(vec3f(0.85, 0.16, 0.18), vec3f(1.0, 0.95, 0.95), rim * rim);
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= view.size)) { return; }
+    let corner = vec2f(id.xy);
+    let limit = vec3f(1.5);
+    let sum = min(ray(corner + vec2f(0.125, 0.375)), limit) + min(ray(corner + vec2f(0.375, 0.875)), limit)
+        + min(ray(corner + vec2f(0.625, 0.125)), limit) + min(ray(corner + vec2f(0.875, 0.625)), limit);
+    // A square root is near enough to what screens expect. Blue comes first.
+    picture[id.y * view.stride + id.x] = pack4x8unorm(vec4f(sqrt(sum.zyx * 0.25), 0.0));
+}
+"""

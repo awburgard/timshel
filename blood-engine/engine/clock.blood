@@ -1,0 +1,39 @@
+/// Fixed-step clock: the simulation always advances by `STEP_NS`, whatever the display rate.
+namespace engine
+
+pub const STEP_NS: u64 = 16_666_667
+/// After a stall, drop time instead of trying to catch up.
+pub const MAX_STEPS: u64 = 4
+
+@derive(Copy)
+pub struct Clock { pub carry_ns: u64 = 0 }
+
+/// Steps to run this frame, and how far the frame lies between the last two steps (0..1).
+@derive(Copy)
+pub struct Tick { pub clock: Clock, pub steps: u64, pub blend: f32 }
+
+pub fn Clock.advance(c: Clock, elapsed_ns: u64) -> Tick {
+    let total = c.carry_ns + std.num.min(elapsed_ns, STEP_NS * MAX_STEPS)
+    let steps = std.num.min(total / STEP_NS, MAX_STEPS)
+    let carry = (total - steps * STEP_NS) % STEP_NS
+    Tick { clock: Clock { carry_ns: carry }, steps, blend: carry.to_f32() / STEP_NS.to_f32() }
+}
+
+test "a short frame carries its time over" {
+    let a = Clock {}.advance(STEP_NS / 2)
+    assert a.steps == 0
+    let b = a.clock.advance(STEP_NS / 2 + 1)
+    assert b.steps == 1
+    assert b.clock.carry_ns == 0
+}
+
+test "a long stall runs at most MAX_STEPS" {
+    let t = Clock { carry_ns: STEP_NS - 1 }.advance(5_000_000_000)
+    assert t.steps == MAX_STEPS
+    assert t.clock.carry_ns < STEP_NS
+}
+
+test "blend stays in 0..1" (ns: u64) {
+    let t = Clock {}.advance(ns)
+    assert t.blend >= 0.0 && t.blend < 1.0
+}

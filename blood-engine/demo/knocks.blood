@@ -1,0 +1,36 @@
+namespace demo
+
+/// Hundreds of contacts can arrive in a single tick. Keep just the strongest four
+/// across the whole picture, including any catch-up steps after a slow frame.
+fn World.knocks(w: World, thud: engine.SoundId, mut out: Vec<engine.Heard>) {
+    for hit in w.sim.contact_hit_events() {
+        let volume = std.f32.min(0.22, hit.approach_speed * hit.approach_speed * 0.0022)
+        let slot = out.len()
+        if slot >= 4 {
+            slot = 0
+            for i in 1..4u64 { if out[i].volume < out[slot].volume { slot = i } }
+            if out[slot].volume >= volume { continue }
+        }
+        let p = math.Vec3.new(hit.point.x, hit.point.y, hit.point.z)
+        let speed = 0.77 + ((p.x * 11.0 + p.z * 23.0).abs() % 1.0) * 0.46
+        let knock = engine.Heard { sound: thud, at: .Some(p), volume, speed }
+        if slot == out.len() { out.push(knock) } else { out[slot] = knock }
+    }
+}
+
+test "the avalanche only makes spatial knocks on impact and bounds simultaneous sounds" {
+    let a = engine.Assets {}
+    let thud = a.add_sound(sound.thud())
+    let w = World.new(engine.Model.cuboid(math.Vec3.splat(0.5)), 30)?
+    let peak = 0u64
+    for tick in 0..140u64 {
+        let out: Vec<engine.Heard> = []
+        w.step()?
+        w.knocks(thud, mut out)
+        if tick < 20 { assert out.len() == 0 }
+        assert out.len() <= 4
+        for h in out { assert h.at is .Some(_) && h.volume > 0.0 && h.volume <= 0.22 && h.speed >= 0.77 && h.speed <= 1.23 }
+        peak = std.num.max(peak, out.len())
+    }
+    assert peak == 4
+}

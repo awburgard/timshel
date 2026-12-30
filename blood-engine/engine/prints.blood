@@ -1,0 +1,99 @@
+/// A binary glTF writer for the web examples. Keep one copy per mesh and
+/// store each placement as a node. The extra textures are alternative inks.
+namespace engine
+
+pub struct PrintSet {
+    bytes: Vec<u8> = [], views: Vec<str> = [], accessors: Vec<str> = []
+    meshes: Vec<str> = [], images: Vec<str> = [], materials: Vec<str> = [], nodes: Vec<str> = []
+}
+
+priv fn PrintSet.view(mut p: PrintSet, first: u64) -> u64 {
+    let id = p.views.len()
+    let size = p.bytes.len()-first
+    p.views.push("{\"buffer\":0,\"byteOffset\":$first,\"byteLength\":$size}")
+    while p.bytes.len()%4 != 0 { p.bytes.push(0) }
+    id
+}
+
+priv fn PrintSet.field(mut p: PrintSet, begin: u64, count: u64, shape: str, low_high: str = "") -> u64 {
+    let id = p.accessors.len()
+    let view_ = p.view(begin)
+    let kind: u32 = if shape == "SCALAR" { 5125 } else { 5126 }
+    p.accessors.push("{\"bufferView\":$view_,\"componentType\":$kind,\"type\":\"$shape\",\"count\":$count$low_high}")
+    id
+}
+
+pub fn PrintSet.paint(mut p: PrintSet, move pic: image.Image, width: u32, height: u32) fails { image.Error } {
+    let n = p.images.len()
+    let small = image.resize(pic,width,height)?
+    let start = p.bytes.len()
+    p.bytes.push_bytes(image.png_encode(small)?)
+    let view_ = p.view(start)
+    p.images.push("{\"mimeType\":\"image/png\",\"bufferView\":$view_}")
+    p.materials.push("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":$n},\"metallicFactor\":0}}")
+}
+
+pub fn PrintSet.prop(mut p: PrintSet, name: str, m: Model, move color: Picture, size: u32) fails { image.Error } {
+    let count = m.positions.len()
+    assert count>0 && m.normals.len()==count && m.uvs.len()==count
+    assert !m.order.is_empty() && m.order.len()%3==0
+    let (lo,hi) = (m.positions[0],m.positions[0])
+    let start = p.bytes.len()
+    for v in m.positions {
+        lo = lo.min(v); hi = hi.max(v)
+        for c in [v.x,v.y,v.z] { push_f32(mut p.bytes,c) }
+    }
+    let limits = ",\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]"
+    let pos = p.field(start,count,"VEC3",limits)
+    start = p.bytes.len()
+    for v in m.normals { for c in [v.x,v.y,v.z] { push_f32(mut p.bytes,c) } }
+    let normal = p.field(start,count,"VEC3")
+    start = p.bytes.len()
+    for uv in m.uvs { for c in uv { push_f32(mut p.bytes,c) } }
+    let uv = p.field(start,count,"VEC2")
+    start = p.bytes.len()
+    for n in m.order { p.bytes.push_u32_le(n) }
+    let indices = p.field(start,m.order.len(),"SCALAR")
+    let material = p.images.len()
+    p.paint(image.Image { w: color.width.to_u32(), h: color.height.to_u32(), pixels: move color.pixels },size,size)?
+    p.meshes.push("""
+        {"name":${std.json.encode(name)},"primitives":[{"attributes":{"POSITION":$pos,"NORMAL":$normal,"TEXCOORD_0":$uv},"indices":$indices,"material":$material}]}
+        """)
+}
+
+pub fn PrintSet.place(mut p: PrintSet, mesh: u64, at: math.Vec3, scale: math.Vec3, yaw: f32 = 0.0) {
+    assert mesh < p.meshes.len()
+    let turn = math.Quat.from_rotation_y(yaw)
+    p.nodes.push("""
+        {"mesh":$mesh,"translation":[${at.x},${at.y},${at.z}],"scale":[${scale.x},${scale.y},${scale.z}],"rotation":[0,${turn.y},0,${turn.w}]}
+        """)
+}
+
+pub fn PrintSet.glb(p: PrintSet, credit: str) -> Vec<u8> {
+    let ids = ["$i" for i in 0..p.nodes.len()]
+    let textures = ["{\"source\":$i}" for i in 0..p.images.len()]
+    let doc = """
+        {"asset":{"version":"2.0","generator":"Timshel","copyright":${std.json.encode(credit)}},
+         "scene":0,"scenes":[{"nodes":[${std.text.join(ids,",")}]}],"nodes":[${std.text.join(p.nodes,",")}],
+         "buffers":[{"byteLength":${p.bytes.len()}}],"bufferViews":[${std.text.join(p.views,",")}],
+         "accessors":[${std.text.join(p.accessors,",")}],"meshes":[${std.text.join(p.meshes,",")}],
+         "textures":[${std.text.join(textures,",")}],"images":[${std.text.join(p.images,",")}],"materials":[${std.text.join(p.materials,",")}]}
+        """
+    pack_glb(doc,p.bytes)
+}
+
+test "a web print keeps its mesh shared, both transforms and the extra color map" {
+    let p = PrintSet {}
+    p.prop("Test \"block\"", Model.cuboid(math.Vec3.ONE),Picture.solid(32,31,27),2)?
+    p.place(0,math.Vec3.Y,math.Vec3.ONE)
+    p.place(0,math.Vec3.X,math.Vec3.splat(2.0),0.7)
+    p.paint(image.Image { w: 1,h: 1,pixels: [197,49,26,255u8] },1,1)?
+    let file = p.glb("Timshel")
+    let (doc,start,end) = unpack_glb(file)?
+    assert doc.meshes.len()==1 && doc.materials.len()==2 && doc.nodes.len()==2
+    assert doc.nodes[0].mesh==.Some(0) && doc.nodes[1].mesh==.Some(0)
+    assert doc.nodes[1].scale==[2.0f32,2.0,2.0] && doc.nodes[0].translation==[0.0f32,1.0,0.0]
+    let a = Assets {}
+    let scene = a.add_glb(file)?
+    assert start<end && scene.primitive_count()==1 && scene.instance_count()==2
+}

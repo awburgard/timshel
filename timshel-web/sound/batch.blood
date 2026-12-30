@@ -1,0 +1,23 @@
+namespace sound
+
+/// Render the full decay of this frame's impacts. Web Audio can then play
+/// the tails even if the next frame takes a long time or the simulation sleeps.
+pub fn Mixer.finish(mut m: Mixer) -> Vec<f32> {
+    let frames = 0u64
+    for v in m.voices {
+        let span = m.sounds[v.sound].len().to_f64()/v.speed
+        frames = std.num.max(frames,span.to_u64()+1)
+    }
+    if frames==0 { return [] }
+    m.next(frames)
+}
+
+test "the slowest voice rings out once, with no PCM for an idle frame" {
+    let mix = Mixer.new([Vec.filled(100,0.25f32)])
+    assert mix.finish().is_empty()
+    mix.start(0,1.0,0.0,2.0)
+    mix.start(0,0.0,1.0,0.5)
+    let samples = mix.finish()
+    assert samples.len()==402 && samples[200]==0.0 && samples[201]>0.0
+    assert mix.finish().is_empty()
+}

@@ -1,0 +1,40 @@
+/// Small, editable level files use stable asset names, never GPU handles. Each game supplies
+/// its own palette of known assets. A failed edit cannot invalidate a running scene.
+namespace engine
+
+@derive(std.Json) pub struct Object {
+    pub asset: str
+    pub x: f32, pub y: f32 = 0.0, pub z: f32
+    pub yaw: f32 = 0.0, pub scale: f32 = 1.0
+}
+
+pub fn Object.transform(o: Object) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(math.Vec3.splat(o.scale), math.Quat.from_rotation_y(o.yaw), math.Vec3.new(o.x, o.y, o.z))
+}
+
+@derive(std.Json) pub struct Level {
+    pub version: u64 = 1
+    pub objects: Vec<Object>
+}
+
+pub fn Level.decode(text: str, palette: [str], capacity: u64 = MOST_INSTANCES) -> Level fails { BadModel } {
+    let level = try { std.json.decode<Level>(text)? } catch { _ => fail bad("invalid level JSON") }
+    if level.version != 1 { fail bad("unknown level version") }
+    if level.objects.len() > capacity { fail bad("too many objects (limit $capacity)") }
+    for o in level.objects {
+        let known = false
+        for name in palette { if name == o.asset { known = true; break } }
+        if !known { fail bad("unknown asset ${o.asset}") }
+        for n in [o.x, o.y, o.z, o.yaw, o.scale] {
+            if !std.f32.is_finite(n) || n.abs() > 1.0e6 { fail bad("an object has an invalid transform") }
+        }
+        if o.scale <= 0.0 { fail bad("object scale must be positive") }
+    }
+    level
+}
+
+/// Keep a line per object so that a single change is easy to review.
+pub fn Level.encode(l: Level) -> str {
+    let rows = [std.json.encode(o) for o in l.objects]
+    "{\n  \"version\": ${l.version},\n  \"objects\": [\n    ${std.text.join(rows, ",\n    ")}\n  ]\n}\n"
+}

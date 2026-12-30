@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Take a reproducible snapshot of the Blood code and prints used in the games.
+# Only needed when the desktop engine, pond or recordings change.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+films=false
+check=false
+case ${1:-} in
+    --films) films=true; shift ;;
+    --check) check=true; shift ;;
+esac
+if (( $# > 1 )) || [[ ${1:-} == -* ]]; then
+    echo "Usage: tools/import [--check | --films] [ENGINE_DIRECTORY]" >&2
+    exit 2
+fi
+engine=$(realpath "${1:-$root/../blood-engine}")
+cd "$root"
+# Use the default printed assets even if another launch selected a local garden.
+unset TIMSHEL_POND
+export TIMSHEL_STYLE=woodcut
+stage=$(mktemp -d .import.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage"/{engine,demo,guard,pond,sound,assets/films,vendor}
+shared=(
+    engine/{animation,camera,changes,document,engraving,glb,glb_animation,intent,picture,skin,visibility}.blood
+    pond/{paint,school}.blood guard/{rules,noises}.blood demo/world.blood assets/koi.glb
+    sound/{effects,mixer}.blood
+)
+for name in "${shared[@]}"; do cp -- "$engine/$name" "$stage/$name"; done
+# Keep dependency updates explicit. Export only the files already selected
+# for the web edition, including fixture images and the license texts.
+while IFS= read -r -d '' file; do
+    case "$file" in
+        vendor/bbox3d/*) src="$engine/third_party/systole/${file#vendor/}" ;;
+        *) src="$engine/third_party/blood/${file#vendor/}" ;;
+    esac
+    [[ -f "$src" && ! -L "$src" ]] || { echo "Missing dependency: $file" >&2; exit 1; }
+    mkdir -p "$stage/$(dirname "$file")"
+    cp -- "$src" "$stage/$file"
+done < <(find vendor -type f \( -name '*.blood' -o -name 'LICENSE' -o -name 'README.md' \
+    -o -name 'THIRD-PARTY-NOTICES.md' -o -name 'UNICODE-LICENSE.txt' -o -path 'vendor/image/fixtures/*.jpg' \
+    -o -path 'vendor/image/fixtures/*.gif' -o -path 'vendor/image/fixtures/*.webp' \) -print0)
+# Asset exports run the native model loader for validation, without starting a GPU.
+"$engine/dev" props
+"$engine/dev" garden
+cp -- "$engine"/build/{props,garden}.glb "$stage/assets/"
+
+clip() {
+    local name=$1 seconds=$2 input=$3
+    local base="$stage/assets/films/$name-web"
+    local -a audio=(-an)
+    if [[ $name == guard || $name == avalanche ]]; then
+        # Keep the Blood mix with its original picture. Fade at the cut,
+        # which can otherwise land halfway through a wooden impact.
+        audio=(-map 0:a:0 -af "afade=t=out:st=$((seconds-1)).88:d=0.12" -c:a aac -b:a 160k)
+    fi
+    # One independently decodable fragment per second. This also lets the
+    # single-file edition hand a complete MP4 to a local MediaSource. Keep
+    # decode and presentation order identical for seeking through the ink.
+    ffmpeg -v error -xerror -i "$engine/media/$input.mp4" -t "$seconds" -map 0:v:0 "${audio[@]}" \
+        -vf 'fps=30,scale=960:540:flags=lanczos:out_color_matrix=bt709' \
+        -c:v libx264 -crf 27 -g 30 -bf 0 -threads 5 -preset slow -pix_fmt yuv420p -color_primaries bt709 \
+        -colorspace bt709 -color_trc bt709 -movflags +frag_keyframe+default_base_moof+delay_moov+global_sidx "$base.mp4"
+    magick "$engine/media/$name-web.webp" -resize 960x540 -quality 87 "$base.webp"
+    local info
+    info=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=profile,level,width,height,has_b_frames,duration,nb_read_packets -of csv=p=0 "$base.mp4")
+    [[ $info == "High,31,960,540,0,$seconds.000000,$((seconds*30))" && $(magick identify -format '%wx%h' "$base.webp") == 960x540 ]] || {
+        echo "Unexpected codec, length or size for $name ($info)" >&2
+        exit 1
+    }
+    if [[ $name == guard || $name == avalanche ]]; then
+        info=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,duration -of csv=p=0 "$base.mp4")
+        [[ $info == "aac,48000,2,$seconds.000000" ]] || { echo "Unexpected audio for $name ($info)" >&2; exit 1; }
+    fi
+    echo "$name ($seconds seconds)"
+}
+if $films; then
+    clip pond 12 pond
+    clip pond-editor 10 pond-editor-web
+    clip guard 11 guard
+    clip avalanche 8 avalanche
+fi
+# Do not disturb the previous export on a compilation or transcoding failure.
+while IFS= read -r -d '' src; do
+    file=${src#"$stage/"}
+    if $check; then
+        cmp -- "$src" "$file" || { echo "Stale snapshot. Run timshel-web/tools/import." >&2; exit 1; }
+    elif ! cmp -s -- "$src" "$file"; then
+        mkdir -p "$(dirname "$file")"
+        mv -- "$src" "$file"
+    fi
+done < <(find "$stage" -type f -print0)
+for name in "${shared[@]}"; do cmp -- "$name" "$engine/$name"; done
+for name in garden props; do cmp -- "assets/$name.glb" "$engine/build/$name.glb"; done
+echo "Verified shared modules, dependencies, fish and printed models."

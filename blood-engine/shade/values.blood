@@ -1,0 +1,194 @@
+/// Types as rows of 32-bit numbers, and where those are in memory.
+namespace shade
+
+/// What every part of the compiler reads.
+struct Source { m: bnaga.Module, i: bnaga.ModuleInfo, entry: u64 = 0 }
+
+fn Source.inner(s: Source, ty: bnaga.TypeId) -> bnaga.TypeInner { s.m.types.inner(ty) }
+fn Source.resolved(s: Source, r: bnaga.Resolution) -> bnaga.TypeInner { match r { .Stored(ty) => s.inner(ty), .Value(inner) => inner } }
+
+fn kind_of(s: bnaga.Scalar) -> amdgpu.Kind fails { Error } {
+    if s.width > 4 || s.width == 2 { fail error("only numbers of 32 bits are supported") }
+    match s.kind { .Float => .Float, .Sint => .Int, .Uint | .Bool => .Uint, _ => fail error("a number without a type of its own") }
+}
+
+/// How many numbers a value of this type has.
+fn Source.count(s: Source, ty: bnaga.TypeInner) -> u32 fails { Error } {
+    match ty {
+        .Scalar(x) => { let _ = kind_of(x)?; 1 }
+        .Vector { size, scalar } => { let _ = kind_of(scalar)?; size.count() }
+        .Matrix { columns, rows, scalar } => { let _ = kind_of(scalar)?; columns.count() * rows.count() }
+        .Array { base, size, .. } => {
+            let .Some(n) = s.m.array_length(size) else { fail error("an array without a size can only be in a buffer") }
+            let each = s.count(s.inner(base))?
+            if n.to_u64() * each.to_u64() > 4096 { fail error("an array is too large for registers") }
+            n * each
+        }
+        .Struct { members, .. } => { let sum: u32 = 0; for i in 0..members.len { sum += s.count(s.inner(s.m.types.member(members, i).ty))? }; sum }
+        .Atomic(_) => fail error("atomics are not supported yet")
+        _ => fail error("textures and samplers are not supported yet")
+    }
+}
+
+/// Where each number of the type is in memory, in bytes from `at`.
+fn Source.places(s: Source, ty: bnaga.TypeInner, at: u32, mut out: Vec<u32>) fails { Error } {
+    match ty {
+        .Vector { size, .. } => for i in 0..size.count() { out.push(at + i * 4) }
+        .Matrix { columns, rows, .. } => { let step: u32 = if rows is .Bi { 8 } else { 16 }; for c in 0..columns.count() { for r in 0..rows.count() { out.push(at + c * step + r * 4) } } }
+        .Array { base, size, stride } => {
+            let _ = s.count(ty)?
+            for i in 0..s.m.array_length(size) ?? 0 { s.places(s.inner(base), at + i * stride, mut out)? }
+        }
+        .Struct { members, .. } => for i in 0..members.len { s.places(s.inner(s.m.types.member(members, i).ty), at + s.m.types.member(members, i).offset, mut out)? }
+        _ => { let _ = s.count(ty)?; out.push(at) }
+    }
+}
+
+/// What a pointer points to.
+@derive(Copy) struct Place {
+    ty: bnaga.TypeInner
+    /// The buffer, or `None` for variables in registers.
+    slot: Option<u32>
+    /// The first register, or bytes from the start of the buffer.
+    base: u32
+    /// What is only known later, and has to be added: numbers for registers, bytes for buffers.
+    moving: Option<Val> = .None
+    /// For registers, how far that can go, and in steps of what.
+    reach: u32 = 0
+    step: u32 = 1
+    /// It went through an array without a size, so it could be past the end of the buffer.
+    is_open: bool = false
+}
+
+enum Piece { Vals(Vec<Val>), At(Place) }
+
+/// Follows a pointer to member or element `n`, or to one that is only known later.
+fn Maker.enter(mut k: Maker, s: Source, p: Place, index: Val) -> Place fails { Error } {
+    let to = p
+    let known: Option<u32> = if index is .C(n) { .Some(n) } else { .None }
+    let (each, limit): (u32, Option<u32>) = match p.ty {
+        .Struct { members, .. } => {
+            let n = known ?? 0
+            to.ty = s.inner(s.m.types.member(members, n).ty)
+            if p.slot is .Some(_) { to.base += s.m.types.member(members, n).offset } else { for i in 0..n { to.base += s.count(s.inner(s.m.types.member(members, i).ty))? } }
+            return to
+        }
+        .Vector { size, scalar } => { to.ty = .Scalar(scalar); (if p.slot is .Some(_) { 4 } else { 1 }, .Some(size.count())) }
+        .Matrix { columns, rows, scalar } => { to.ty = .Vector { size: rows, scalar }; (if p.slot is .Some(_) { if rows is .Bi { 8 } else { 16 } } else { rows.count() }, .Some(columns.count())) }
+        .Array { base, size, stride } => { to.ty = s.inner(base); (if p.slot is .Some(_) { stride } else { s.count(s.inner(base))? }, s.m.array_length(size)) }
+        _ => fail error("this can't be indexed")
+    }
+    // An index that is too large takes the last one there is.
+    let index = if limit is .Some(n) { k.two(.MinUint, .C(n - 1), index) } else { to.is_open = true; index }
+    if index is .C(n) {
+        if n.to_u64() * each.to_u64() > 0x7FFF_FFFF { fail error("an index is too large") }
+        to.base += n * each
+        return to
+    }
+    let by = k.three(.MulLow, index, .C(each))
+    to.moving = .Some(if p.moving is .Some(before) { k.two(.AddInt, before, by) } else { by })
+    if p.slot is .None {
+        to.step = each
+        to.reach = p.reach + ((limit ?? 1) - 1) * each
+        if to.reach / each > 256 { fail error("an array is too large for indices that are only known later") }
+    }
+    to
+}
+
+/// Which scalar register has the size of a buffer.
+fn Maker.size_of(k: Maker, slot: u32) -> Val { .S(k.at + k.slots.len().to_u32() * 2 + slot) }
+
+/// The register with the address of a place in a buffer, without `base`, and what is left to add.
+priv fn Maker.address(mut k: Maker, s: Source, p: Place) -> (u32, u32, u32) fails { Error } {
+    let slot = p.slot ?? 0
+    let at = p.moving ?? .C(0)
+    if p.is_open {
+        let all: Vec<u32> = []
+        s.places(p.ty, 0, mut all)?
+        let size = all[all.len() - 1] + 4
+        // Whatever the index was, this ends within the buffer.
+        let whole = k.two(.AddInt, .C(p.base), at)
+        let last = k.two(.AddInt, .C((-size.to_i32()).to_u32()), k.size_of(slot))
+        let safe = k.two(.MinUint, last, whole)
+        return (k.at + slot * 2, k.held(safe), 0)
+    }
+    if p.base > amdgpu.MOST_OFFSET / 2 { let whole = k.two(.AddInt, .C(p.base), at); return (k.at + slot * 2, k.held(whole), 0) }
+    (k.at + slot * 2, k.held(at), p.base)
+}
+
+/// Numbers of a uniform buffer in scalar registers, which are loaded four at a time and only once. They stay until the end, for the code
+/// runs from start to end but for loops, and those run at least once. `None` if there are no registers left.
+priv fn Maker.shared(mut k: Maker, slot: u32, places: Vec<u32>) -> Option<Vec<Val>> {
+    let out: Vec<Val> = []
+    for x in places {
+        let four = x / 16 * 16
+        if four > amdgpu.MOST_OFFSET { return .None }
+        let at: Option<u32> = .None
+        for (a, b, to) in k.uniforms { if a == slot && b == four { at = .Some(to) } }
+        if at is .None {
+            // Enough is left for branches.
+            if k.first_uniform < k.next_scalar + 24 { return .None }
+            k.first_uniform -= 4
+            k.steps.push(.LoadFour { to: k.first_uniform, base: k.at + slot * 2, more: four })
+            k.uniforms.push((slot, four, k.first_uniform))
+            at = .Some(k.first_uniform)
+        }
+        out.push(.S((at ?? 0) + (x - four) / 4))
+    }
+    .Some(out)
+}
+
+fn Maker.load(mut k: Maker, s: Source, p: Place) -> Vec<Val> fails { Error } {
+    let out: Vec<Val> = []
+    if p.slot is .Some(slot) {
+        if k.slots[slot.to_u64()].is_uniform && p.moving is .None && !p.is_open {
+            let all: Vec<u32> = []
+            s.places(p.ty, p.base, mut all)?
+            if k.shared(slot, all) is .Some(found) { return found }
+        }
+        let (base, at, more) = k.address(s, p)?
+        let all: Vec<u32> = []
+        s.places(p.ty, 0, mut all)?
+        for x in all {
+            let to = k.new_register()
+            if more + x <= amdgpu.MOST_OFFSET { k.steps.push(.Load { to, base, at, more: more + x }) } else { let far = k.two(.AddInt, .C(more + x), .R(at)); let far = k.held(far); k.steps.push(.Load { to, base, at: far, more: 0 }) }
+            out.push(.R(to))
+        }
+        return out
+    }
+    for i in 0..s.count(p.ty)? {
+        // A copy, for the variable can change before this is used.
+        let found: Val = .R(k.variable(.R(p.base + i)))
+        if p.moving is .Some(at) {
+            for n in 1..p.reach / p.step + 1 { let here = k.compare(.Uint, .Equal, at, .C(n * p.step)); found = k.pick(here, .R(p.base + i + n * p.step), found) }
+        }
+        out.push(found)
+    }
+    out
+}
+
+fn Maker.store(mut k: Maker, s: Source, p: Place, value: Vec<Val>) fails { Error } {
+    if p.slot is .Some(slot) {
+        k.slots[slot.to_u64()].is_written = true
+        let (base, at, more) = k.address(s, p)?
+        let all: Vec<u32> = []
+        s.places(p.ty, 0, mut all)?
+        for i in 0..all.len() {
+            let v = k.held(value[i])
+            let x = more + all[i]
+            if x <= amdgpu.MOST_OFFSET { k.steps.push(.Store { base, at, value: v, more: x }) } else { let far = k.two(.AddInt, .C(x), .R(at)); let far = k.held(far); k.steps.push(.Store { base, at: far, value: v, more: 0 }) }
+        }
+        return
+    }
+    for i in 0..s.count(p.ty)? {
+        let v = value[i.to_u64()]
+        let .Some(at) = p.moving else { k.steps.push(.One { o: .Move, to: p.base + i, a: v }); continue }
+        for n in 0..p.reach / p.step + 1 {
+            let to = p.base + i + n * p.step
+            let here = k.compare(.Uint, .Equal, at, .C(n * p.step))
+            k.ask(here)
+            let yes = k.held(v)
+            k.steps.push(.Pick { to, no: .R(to), yes })
+        }
+    }
+}

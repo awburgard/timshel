@@ -1,0 +1,318 @@
+/// Pairs of shaders that are compiled and then draw in the emulator.
+namespace shade
+
+priv const PICTURE: u64 = 0x1_0000_0000
+priv const RING: u64 = 0x2_0000_0000
+priv const DESCRIPTION: u64 = 0x3_0000_0000
+priv const BUFFER: u64 = 0x4_0000_0000
+priv const TABLE: u64 = 0x5_0000_0000
+priv const TEXTURE: u64 = 0x6_0000_0000
+priv const EMPTY: u32 = 0x1234_5678
+
+/// Draws on 64 by 64 pixels.
+priv fn drawn(source: str, corners: u32, move buffer: Vec<u32>, has_depth: bool = false, indices: [u32] = [], ring_words: u64 = 65536, copies: u32 = 1) -> Vec<u32> fails { Error, amdgpu.Fault } {
+    let p = compile_pair(source)?
+    let size = (buffer.len() * 4).to_u32()
+    let d = amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: 0, vectors: p.vertex.vectors, data: p.vertex.data([(BUFFER, size) for _ in p.vertex.slots], if p.links > 0 { .Some(DESCRIPTION) } else { .None }) }
+        pixel: amdgpu.Stage { program: 0, vectors: p.pixel.vectors, data: p.pixel.data([(BUFFER, size) for _ in p.pixel.slots], if p.pixel.textures.len() > 0 { .Some(TABLE) } else { .None }) }
+        picture: amdgpu.Picture { address: PICTURE, width: 64, height: 64 }, corners, copies, links: p.links, wants: p.wants, uses_instance: p.uses_instance, ring: RING
+        depth: if has_depth { .Some(amdgpu.Depth { address: 0 }) } else { .None }
+    }
+    let regions: Vec<amdgpu.Region> = [amdgpu.Region { address: PICTURE, words: Vec.filled(4096, EMPTY) }, amdgpu.Region { address: RING, words: Vec.filled(ring_words, 0u32) }]
+    if indices.len() > 0 {
+        d.indices = .Some(0x7_0000_0000)
+        regions.push(amdgpu.Region { address: 0x7_0000_0000, words: indices.to_vec() })
+    }
+    if p.links > 0 { regions.push(amdgpu.Region { address: DESCRIPTION, words: amdgpu.ring_description(RING, p.links).to_vec() }) }
+    if p.pixel.textures.len() > 0 {
+        // The buffer is a texture then, of 16 by 8 pixels with all its levels.
+        let table = amdgpu.Texture { address: TEXTURE, width: 16, height: 8, levels: 5 }.description().to_vec()
+        for x in amdgpu.sampler_description(false) { table.push(x) }
+        regions.push(amdgpu.Region { address: TABLE, words: table })
+        regions.push(amdgpu.Region { address: TEXTURE, words: buffer.clone() })
+    }
+    if buffer.len() > 0 { regions.push(amdgpu.Region { address: BUFFER, words: move buffer }) }
+    amdgpu.emulate_drawing(d, p.vertex.code.words, p.pixel.code.words, mut regions)?
+    regions[0].words.clone()
+}
+priv fn channel(word: u32, shift: u32) -> f32 { (word >> shift & 255).to_f32() / 255.0 }
+
+test "a triangle of one color covers what it should" {
+    let source = """
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * -4.0 + 1.0, 0.5, 1.0); }
+@fragment fn pixel() -> @location(0) vec4f { return vec4f(1.0, 0.5, 0.0, 1.0); }
+"""
+    // Larger than the picture, so that it covers all of it.
+    for word in drawn(source, 3, [])? { assert word == 0xFFFF_8000 || word == 0xFFFF_7F00 }
+    let half = "@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * -2.0 + 1.0, 0.5, 1.0); }\n@fragment fn pixel() -> @location(0) vec4f { return vec4f(1.0); }"
+    let got = drawn(half, 3, [])?
+    // Of the pixels on the slope, none is counted for a side that is neither at the top nor on the left.
+    for y in 0..64u64 { for x in 0..64u64 { if x + y < 63 { assert got[y * 64 + x] == 0xFFFF_FFFF } else if x + y > 63 { assert got[y * 64 + x] == EMPTY } } }
+}
+
+test "indexed draws reuse vertices and the last index must be in memory" {
+    let source = """
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 2.0 - 1.0, f32(i >> 1u) * -2.0 + 1.0, 0.5, 1.0);
+}
+@fragment fn pixel() -> @location(0) vec4f { return vec4f(1.0); }
+"""
+    let order = [0u32, 1, 2, 2, 1, 3]
+    for pixel in drawn(source, 6, [], false, order)? { assert pixel == 0xFFFF_FFFF }
+    let short = try { let _ = drawn(source, 6, [], false, order[0..5])?; false } catch {
+        amdgpu.Fault.Outside { address } => address == 0x7_0000_0014
+        _ => false
+    }
+    assert short
+}
+
+test "links are mixed between corners, in perspective" {
+    let source = """
+struct Link { @builtin(position) at: vec4f, @location(0) color: vec3f, @location(2) more: vec2f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    let x = f32(i & 1u) * 2.0;
+    let y = f32(i >> 1u) * 2.0;
+    // Farther away on the right.
+    let w = 1.0 + x;
+    var out: Link;
+    out.at = vec4f((x * 2.0 - 1.0) * w, (1.0 - y * 2.0) * w, 0.25 * w, w);
+    out.color = vec3f(x, y, 0.5);
+    out.more = vec2f(x * 0.5, w);
+    return out;
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f { return vec4f(in.color.x, in.color.y, in.more.x, in.at.x / 64.0); }
+"""
+    let got = drawn(source, 3, [])?
+    for y in 0..64u64 { for x in 0..64u64 {
+        let word = got[y * 64 + x]
+        // Shares of the corners on the screen, and then with how near they are.
+        let (b, c) = ((x.to_f32() + 0.5) / 128.0, (y.to_f32() + 0.5) / 128.0)
+        let (pa, pb, pc) = (1.0 - b - c, b / 3.0, c)
+        let share = pb / (pa + pb + pc)
+        assert (channel(word, 16) - share * 2.0).abs() < 0.01
+        assert (channel(word, 8) - std.f32.min(pc / (pa + pb + pc) * 2.0, 1.0)).abs() < 0.01
+        assert (channel(word, 0) - share).abs() < 0.01
+        assert (channel(word, 24) - (x.to_f32() + 0.5) / 64.0).abs() < 0.01
+    } }
+}
+
+test "many triangles from a buffer, over several waves" {
+    // 100 squares of two triangles each, of which each colors a tile of the picture.
+    let source = """
+@group(0) @binding(0) var<storage, read> colors: array<u32>;
+struct Link { @builtin(position) at: vec4f, @location(0) color: vec4f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    var steps = array<vec2u, 6>(vec2u(0u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 1u), vec2u(0u, 1u));
+    let tile = vec2u(i / 6u % 10u, i / 60u) + steps[i % 6u];
+    return Link(vec4f(vec2f(tile) * vec2f(0.1875, -0.1875) + vec2f(-1.0, 1.0), 0.5, 1.0), unpack4x8unorm(colors[i / 6u]));
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f { return in.color; }
+"""
+    let colors: Vec<u32> = [(i * 0x0102_0305).to_u32() | 0xFF00_0000 for i in 0..100u64]
+    let got = drawn(source, 600, colors.clone())?
+    // Reuse a single 512-byte slot twenty times. The next wave must not overwrite a live triangle.
+    assert drawn(source, 600, colors.clone(), false, [], 128)? == got
+    let short = try { let _ = drawn(source, 600, colors.clone(), false, [], 32)?; false } catch {
+        amdgpu.Fault.Outside { address } => address >= RING + 128
+        _ => false
+    }
+    assert short
+    for y in 0..64u64 { for x in 0..64u64 {
+        let word = got[y * 64 + x]
+        if x >= 60 || y >= 60 { assert word == EMPTY; continue }
+        let c = colors[y / 6 * 10 + x / 6]
+        for (from_, to_) in [(0u32, 16u32), (8, 8), (16, 0)] { assert (channel(word, to_) - (c >> from_ & 255).to_f32() / 255.0).abs() < 0.006 }
+    } }
+}
+
+test "reusing the ring preserves instance numbers, indices and depth between batches" {
+    let source = """
+struct Link { @builtin(position) at: vec4f, @location(0) color: vec4f }
+@vertex fn corner(@builtin(vertex_index) i: u32, @builtin(instance_index) j: u32) -> Link {
+    let p = vec2f(f32(i & 1u), f32(i >> 1u)) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+    let z = select(0.75, 0.25, j == 1u);
+    return Link(vec4f(p, z, 1.0), vec4f(f32(j == 0u), f32(j == 1u), f32(j == 2u), 1.0));
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f { return in.color; }
+"""
+    let order = [0u32, 1, 2, 2, 1, 3]
+    for pixel in drawn(source, 6, [], true, order, 128, 3)? { assert pixel == 0xFF00_FF00 }
+    for pixel in drawn(source, 6, [], false, order, 128, 3)? { assert pixel == 0xFF00_00FF }
+}
+
+test "loops and branches in both stages" {
+    let source = """
+struct Link { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    var x = -1.0;
+    for (var n = 0u; n < (i & 1u); n++) { x += 4.0; }
+    if (i == 2u) { return Link(vec4f(x, -3.0, 0.5, 1.0), vec2f(0.0, 2.0)); }
+    return Link(vec4f(x, 1.0, 0.5, 1.0), vec2f(x * 0.5 + 0.5, 0.0));
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f {
+    var count = 0u;
+    while (f32(count) < in.uv.x * 8.0) { count++; if (count == 6u) { break; } }
+    if (in.uv.y > 0.5) { return vec4f(0.0, 0.0, 1.0, 1.0); }
+    return vec4f(f32(count) / 10.0, 0.0, 0.0, 1.0);
+}
+"""
+    let got = drawn(source, 3, [])?
+    for x in 0..64u64 {
+        assert (channel(got[64 * 5 + x], 16) - std.num.min(x / 8 + 1, 6).to_f32() / 10.0).abs() < 0.01
+        assert got[64 * 40 + x] & 0xFF_FFFF == 0xFF
+    }
+}
+
+test "what is nearer hides what is behind it, in any order" {
+    // Three large triangles: one that is level, one that goes from near to far across the picture, and one behind both.
+    let source = """
+struct Link { @builtin(position) at: vec4f, @location(0) color: vec3f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    let x = f32(i % 3u & 1u) * 4.0 - 1.0;
+    let y = f32(i % 3u >> 1u) * -4.0 + 1.0;
+    let which = (i / 3u + ORDERu) % 3u;
+    let z = select(select(0.9, 0.5 + x * 0.25, which == 1u), 0.5, which == 0u);
+    return Link(vec4f(x, y, z, 1.0), vec3f(f32(which == 0u), f32(which == 1u), f32(which == 2u)));
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f { return vec4f(in.color, 1.0); }
+"""
+    for order in 0..3u64 {
+        let got = drawn(source.replace("ORDER", "$order"), 9, [], true)?
+        for y in 0..64u64 { for x in 0..64u64 { assert got[y * 64 + x] == (if x < 32 { 0xFF00_FF00u32 } else { 0xFFFF_0000 }) } }
+        // Without depth, the last one covers all.
+        assert drawn(source.replace("ORDER", "$order"), 9, [])?[0] == [0xFF00_00FFu32, 0xFFFF_0000, 0xFF00_FF00][order]
+    }
+}
+
+test "textures are read between pixels and from the right level" {
+    // Each level is grey all over, and the largest has white columns.
+    let (levels, bytes) = amdgpu.texture_levels(16, 8, 5)
+    let words: Vec<u32> = Vec.filled(bytes / 4, 0u32)
+    for n in 0..5u64 { for y in 0..levels[n].height.to_u64() { for x in 0..levels[n].width.to_u64() {
+        words[(levels[n].start + y * levels[n].stride) / 4 + x] = if n == 0 && x % 2 == 0 { 0xFFFF_FFFF } else { 0xFF00_0000 | [0u32, 60, 110, 160, 210][n] * 0x0001_0101 }
+    } } }
+    // `SCALE` pixels of the texture for each of the picture.
+    let source = """
+@group(0) @binding(0) var skin: texture_2d<f32>;
+@group(0) @binding(1) var smooth_: sampler;
+struct Link { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    let p = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Link(vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.5, 1.0), p * 64.0 * SCALE / vec2f(16.0, 8.0));
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f { return textureSample(skin, smooth_, in.uv); }
+"""
+    for (scale, want) in [("2.0", 60.0f32), ("4.0", 110.0), ("8.0", 160.0), ("16.0", 210.0), ("99.0", 210.0)] {
+        let c = std.f32.pow((want / 255.0 + 0.055) / 1.055, 2.4)
+        for word in drawn(source.replace("SCALE", scale), 3, words.clone())? { assert (channel(word, 8) - c).abs() < 0.01 }
+    }
+    // Eight pixels of the picture for each of the texture: white in the middle of even columns, and half between them.
+    let got = drawn(source.replace("SCALE", "0.125"), 3, words.clone())?
+    for x in 0..64u64 {
+        let u = (x.to_f32() + 0.5) / 8.0 - 0.5
+        let n = u.floor()
+        let part = u - n
+        let is_white = n.to_i32() % 2 == 0
+        assert (channel(got[64 * 30 + x], 8) - (if is_white { 1.0 - part } else { part })).abs() < 0.01
+    }
+}
+
+/// Draws a picture with a shadow: first the depth of `dark`, then `corner` and `pixel` with it as a texture.
+priv fn shaded(source: str, copies: u32) -> Vec<u32> fails { Error, amdgpu.Fault } {
+    let (dark, p) = (compile_vertex(source, "dark")?, compile_pair(source, "corner", "pixel")?)
+    let nothing: [(u64, u32); 0] = []
+    let picture = amdgpu.Picture { address: PICTURE, width: 64, height: 64 }
+    let table = amdgpu.Depth { address: TEXTURE }.description(64, 64).to_vec()
+    for x in amdgpu.compare_description() { table.push(x) }
+    let regions: Vec<amdgpu.Region> = [
+        amdgpu.Region { address: PICTURE, words: Vec.filled(4096, EMPTY) }, amdgpu.Region { address: RING, words: Vec.filled(65536, 0u32) }, amdgpu.Region { address: DESCRIPTION, words: amdgpu.ring_description(RING, p.links).to_vec() }
+        amdgpu.Region { address: TABLE, words: move table }, amdgpu.Region { address: TEXTURE, words: Vec.filled(4096, ONE) }
+    ]
+    let first = amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: 0, vectors: dark.vertex.vectors, data: dark.vertex.data(nothing) }, pixel: amdgpu.Stage { program: 0, vectors: 1, data: [] }
+        picture, corners: 3, copies, uses_instance: dark.uses_instance, depth: .Some(amdgpu.Depth { address: TEXTURE }), only_depth: true
+    }
+    amdgpu.emulate_drawing(first, dark.vertex.code.words, dark.pixel.code.words, mut regions)?
+    for word in regions[0].words { assert word == EMPTY }
+    let second = amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: 0, vectors: p.vertex.vectors, data: p.vertex.data(nothing, .Some(DESCRIPTION)) }, pixel: amdgpu.Stage { program: 0, vectors: p.pixel.vectors, data: p.pixel.data(nothing, .Some(TABLE)) }
+        picture, corners: 3, links: p.links, wants: p.wants, uses_instance: p.uses_instance, ring: RING
+    }
+    amdgpu.emulate_drawing(second, p.vertex.code.words, p.pixel.code.words, mut regions)?
+    regions[0].words.clone()
+}
+
+test "copies are told apart, and their shadow falls where they are" {
+    // Each copy covers a square block of the depth, with a triangle that reaches past its lower right.
+    let source = """
+@group(0) @binding(0) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_sampler: sampler_comparison;
+struct Link { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn dark(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(n) * 0.5 - 1.0 + f32(i & 1u) * 0.5, 1.0 - f32(n) * 0.5 - f32(i >> 1u) * 0.5, 0.2 + f32(n) * 0.2, 1.0);
+}
+@vertex fn corner(@builtin(vertex_index) i: u32) -> Link {
+    let p = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Link(vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.5, 1.0), p);
+}
+@fragment fn pixel(in: Link) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(shadow_map));
+    return vec4f(textureSampleCompareLevel(shadow_map, shadow_sampler, in.uv, 0.5), size.x / 128.0, size.y / 128.0, 1.0);
+}
+"""
+    let got = shaded(source, 4)?
+    for y in 0..64u64 { for x in 0..64u64 {
+        let word = got[y * 64 + x]
+        assert (channel(word, 8) - 0.5).abs() < 0.01 && (channel(word, 0) - 0.5).abs() < 0.01
+        // The copies are at depths 0.2, 0.4, 0.6 and 0.8, so only the first two are nearer than 0.5.
+        let is_dark = x / 16 == y / 16 && x / 16 < 2 && x % 16 + y % 16 < 15
+        if x % 16 + y % 16 != 15 { assert channel(word, 16) == (if is_dark { 0.0 } else { 1.0 }) }
+    } }
+}
+
+test "pairs that don't fit together are refused" {
+    assert (try compile_pair("@vertex fn a() -> @builtin(position) vec4f { return vec4f(0.0); } @fragment fn b(@location(1) x: f32) -> @location(0) vec4f { return vec4f(x); }")).is_err()
+    assert (try compile_pair("@vertex fn a() -> @builtin(position) vec4f { return vec4f(0.0); }")).is_err()
+    assert (try compile_pair("@vertex fn a(@location(0) x: vec3f) -> @builtin(position) vec4f { return vec4f(x, 1.0); } @fragment fn b() -> @location(0) vec4f { return vec4f(1.0); }")).is_err()
+}
+
+/// Draws one triangle with four samples for each pixel onto black, and takes their mean.
+priv fn smoothed(corners: str, hides_backs: bool = false) -> Vec<u32> fails { Error, amdgpu.Fault } {
+    let (p, m) = (compile_pair("@vertex fn a(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { $corners } @fragment fn b() -> @location(0) vec4f { return vec4f(1.0); }")?, compile_pair(MEAN)?)
+    let nothing: [(u64, u32); 0] = []
+    let picture = amdgpu.Picture { address: TEXTURE, width: 64, height: 64, is_bright: true, is_smooth: true }
+    let regions: Vec<amdgpu.Region> = [amdgpu.Region { address: PICTURE, words: Vec.filled(4096, EMPTY) }, amdgpu.Region { address: TEXTURE, words: Vec.filled(16384, 0xFF00_0000u32) }, amdgpu.Region { address: TABLE, words: picture.description().to_vec() }]
+    let first = amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: 0, vectors: p.vertex.vectors, data: [] }, pixel: amdgpu.Stage { program: 0, vectors: p.pixel.vectors, data: [] }
+        picture, corners: 3, wants: p.wants, depth: .Some(amdgpu.Depth { address: RING }), hides_backs
+    }
+    amdgpu.emulate_drawing(first, p.vertex.code.words, p.pixel.code.words, mut regions)?
+    let second = amdgpu.Drawing {
+        vertex: amdgpu.Stage { program: 0, vectors: m.vertex.vectors, data: [] }, pixel: amdgpu.Stage { program: 0, vectors: m.pixel.vectors, data: m.pixel.data(nothing, .Some(TABLE)) }
+        picture: amdgpu.Picture { address: PICTURE, width: 64, height: 64 }, corners: 3, wants: m.wants
+    }
+    amdgpu.emulate_drawing(second, m.vertex.code.words, m.pixel.code.words, mut regions)?
+    regions[0].words.clone()
+}
+
+test "a pixel that is half covered gets half the light" {
+    // It ends at 32.5 pixels, with two samples of four on each side.
+    let got = smoothed("return vec4f(1.015625 - 4.0 * f32(i & 1u) - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);")?
+    for y in 0..64u64 { for x in 0..64u64 {
+        let want: f32 = if x < 32 { 1.0 } else if x == 32 { 0.5 } else { 0.0 }
+        if y > 0 { assert (channel(got[y * 64 + x], 8) - want).abs() < 0.01 }
+    } }
+}
+
+test "only what goes around the other way than a clock is a front" {
+    let (way, other) = ("return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);", "return vec4f(f32(i >> 1u) * 4.0 - 1.0, f32(i & 1u) * 4.0 - 1.0, 0.5, 1.0);")
+    assert smoothed(way, true)?[2000] == std.u32.MAX && smoothed(other, false)?[2000] == std.u32.MAX
+    assert smoothed(other, true)?[2000] == 0xFF00_0000
+}
+
+test "what is behind the eye is cut off" {
+    // A floor from far before the eye to far behind it. It fills the lower half of the picture, and none of the upper one.
+    let got = smoothed("let p = vec2f(f32(i & 1u) * 400.0 - 200.0, 100.0 - f32(i >> 1u) * 400.0); return vec4f(p.x, -1.0, p.y * 1.001 - 0.1, p.y);")?
+    assert got[60 * 64 + 32] == std.u32.MAX && got[40 * 64 + 32] == std.u32.MAX && got[4 * 64 + 32] == 0xFF00_0000
+}

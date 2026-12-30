@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Bundle only the previews, posters and usage notes. No site files are touched.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+stage=$(mktemp -d build/.web-pack.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+media=media
+archive=blood-engine-web.zip
+if [[ ${TIMSHEL_STYLE:-woodcut} == classic ]]; then
+    media=media/classic
+    archive=blood-engine-classic-web.zip
+fi
+files=("$media/WEB.md" "$media"/{pond,pond-editor,guard,avalanche}-web.{mp4,webp})
+for file in "${files[@]}"; do
+    [[ -s $file ]] || { echo "Missing $file. Run ./dev film-pond and ./dev web-clips first." >&2; exit 1; }
+done
+zip -0 -q -X "$stage/$archive" "${files[@]}"
+unzip -tq "$stage/$archive"
+mv -- "$stage/$archive" build/
+echo "Wrote build/$archive"

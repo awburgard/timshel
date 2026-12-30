@@ -1,0 +1,115 @@
+/// Makes fewer instructions of the same steps: a product and a sum become one, and two steps that have nothing to do with each other are
+/// done at once.
+namespace shade
+
+/// Whether it only calculates, or brings something into registers. Everything else decides who is on and what comes next.
+fn Step.is_plain(s: Step) -> bool {
+    match s { .One { .. } | .Two { .. } | .Three { .. } | .Compare { .. } | .Pick { .. } | .Load { .. } | .Store { .. } | .Sample { .. } | .CompareDepth { .. } | .LoadSample { .. } | .LoadFour { .. } | .Keep { .. } => true, _ => false }
+}
+
+/// Whether an instruction with three sources takes these: one number that has to be written out, and with it two shared ones in all.
+fn go_together(all: [Val]) -> bool {
+    let (numbers, shared): (Vec<Val>, u64) = ([], 0)
+    let scalars: Vec<Val> = []
+    for x in all {
+        if x is .S(_) && !scalars.contains(x) { scalars.push(x) }
+        if x is .C(bits) && source_of(bits).encode_needs_word() && !numbers.contains(x) { numbers.push(x) }
+    }
+    shared = scalars.len() + numbers.len()
+    numbers.len() <= 1 && shared <= 2
+}
+
+/// `a * b + c` in one step, wherever nobody else wants the product.
+fn with_products_added(mut steps: Vec<Step>, registers: u32) {
+    let (writes, reads, made): (Vec<u32>, Vec<u32>, Vec<u64>) = (Vec.filled(registers.to_u64(), 0), Vec.filled(registers.to_u64(), 0), Vec.filled(registers.to_u64(), 0))
+    for i in 0..steps.len() {
+        let (x, n) = steps[i].written()
+        for k in x..x + n { writes[k.to_u64()] += 1; made[k.to_u64()] = i }
+        for r in steps[i].read() { if r is .Some(x) { reads[x.to_u64()] += 1 } }
+    }
+    for j in 0..steps.len() {
+        let .Two { o: .AddFloat, to, a, b } = steps[j] else { continue }
+        for (product, other) in [(a, Val.R(b)), (Val.R(b), a)] {
+            let .R(p) = product else { continue }
+            if writes[p.to_u64()] != 1 || reads[p.to_u64()] != 1 { continue }
+            let i = made[p.to_u64()]
+            if i >= j { continue }
+            let .Two { o: .MulFloat, to: _, a: x, b: y } = steps[i] else { continue }
+            if !go_together([x, .R(y), other]) { continue }
+            // What is multiplied has to be the same later on, for the same threads.
+            let is_safe = true
+            for k in i + 1..j {
+                if !steps[k].is_plain() { is_safe = false }
+                let (first, count) = steps[k].written()
+                for r in first..first + count { if x == .R(r) || y == r { is_safe = false } }
+                if !is_safe { break }
+            }
+            if !is_safe { continue }
+            steps[j] = .Three { o: .MulAdd, to, a: x, b: .R(y), c: other }
+            // Nobody reads the product now.
+            reads[p.to_u64()] = 0
+            break
+        }
+    }
+}
+
+/// The step as one half of an instruction, if it can be.
+priv fn Step.half(s: Step, real: Vec<u32>) -> Option<amdgpu.Half> {
+    match s {
+        .One { o: .Move, to, a } => if a.real(real) == .V(real[to.to_u64()]) { .None } else { .Some(amdgpu.Half { o: .Move, to: real[to.to_u64()], a: a.real(real) }) }
+        .Two { o, to, a, b } => {
+            let half_: Option<amdgpu.HalfOp> = match o { .MulFloat => .Some(.MulFloat), .AddFloat => .Some(.AddFloat), .SubFloat => .Some(.SubFloat), .MaxFloat => .Some(.MaxFloat), .MinFloat => .Some(.MinFloat), .AddInt => .Some(.AddInt), .ShiftLeft => .Some(.ShiftLeft), .And => .Some(.And), _ => .None }
+            let .Some(o) = half_ else { return .None }
+            .Some(amdgpu.Half { o, to: real[to.to_u64()], a: a.real(real), b: real[b.to_u64()] })
+        }
+        .Pick { to, no, yes } => .Some(amdgpu.Half { o: .Pick, to: real[to.to_u64()], a: no.real(real), b: real[yes.to_u64()] })
+        .Three { o: .MulAdd, to, a, b, c } => {
+            // It adds to what is there.
+            if c.real(real) != .V(real[to.to_u64()]) { return .None }
+            if b is .R(x) { return .Some(amdgpu.Half { o: .AddProduct, to: real[to.to_u64()], a: a.real(real), b: real[x.to_u64()] }) }
+            if a is .R(x) { return .Some(amdgpu.Half { o: .AddProduct, to: real[to.to_u64()], a: b.real(real), b: real[x.to_u64()] }) }
+            .None
+        }
+        _ => .None
+    }
+}
+/// With its sources the other way around, if that is the same.
+priv fn turned(h: amdgpu.Half) -> amdgpu.Half {
+    if !(h.o is .MulFloat | .AddFloat | .MaxFloat | .MinFloat | .AddProduct | .AddInt | .And) { return h }
+    let .V(a) = h.a else { return h }
+    amdgpu.Half { o: h.o, to: h.to, a: .V(h.b), b: a }
+}
+
+/// Whether `later` can't be done before `earlier`.
+priv fn Step.holds_up(earlier: Step, later: Step, real: Vec<u32>) -> bool {
+    let ((a, m), (b, n)) = (earlier.written(), later.written())
+    for k in a..a + m {
+        let w = real[k.to_u64()]
+        for r in later.read() { if r is .Some(x) && real[x.to_u64()] == w { return true } }
+        for q in b..b + n { if real[q.to_u64()] == w { return true } }
+    }
+    for r in earlier.read() { if r is .Some(x) { for q in b..b + n { if real[q.to_u64()] == real[x.to_u64()] { return true } } } }
+    earlier is .Compare { .. } && later is .Pick { .. }
+}
+
+/// How far ahead a partner is looked for.
+priv const AHEAD: u64 = 24
+
+/// Finds a later step that can be done together with step `i`. `done` has those that already were.
+fn partner(steps: Vec<Step>, i: u64, done: Vec<bool>, real: Vec<u32>, waits: (Step) -> bool) -> Option<(u64, amdgpu.Half, amdgpu.Half)> {
+    let .Some(first) = steps[i].half(real) else { return .None }
+    for j in i + 1..std.num.min(i + AHEAD, steps.len()) {
+        if !steps[j].is_plain() { return .None }
+        if done[j] { continue }
+        let .Some(second) = steps[j].half(real) else { continue }
+        if waits(steps[j]) { continue }
+        let is_free = true
+        for k in i..j { if !done[k] && steps[k].holds_up(steps[j], real) { is_free = false; break } }
+        if !is_free { continue }
+        for a in [first, turned(first)] { for b in [second, turned(second)] {
+            if amdgpu.fit(a, b) { return .Some((j, a, b)) }
+            if amdgpu.fit(b, a) { return .Some((j, b, a)) }
+        } }
+    }
+    .None
+}

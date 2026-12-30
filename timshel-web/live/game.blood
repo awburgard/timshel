@@ -1,0 +1,101 @@
+/// Run exactly the desktop physics and level rules. Browser input and the
+/// presentation are the only adaptations. Keep a 60 Hz simulation even when
+/// the worker renders fewer pictures on a slow screen.
+namespace live
+
+const COUNT: u64 = 300
+enum Game { Empty, Guard(guard.Game), Avalanche(demo.World) }
+pub struct Play {
+    game: Game, props: engine.Props, cam: View, scenery: Sheet, pub frame: Sheet
+    effects: Effects = Effects {}
+    carry: f32 = 0.0, waiting: f32 = 0.0
+    pub left: i32 = 0, pub level: i32 = 1, pub throws: i32 = 10, pub phase: i32 = 0
+}
+
+fn Play.arrange(mut p: Play, angle: f32, pile: bool) {
+    p.cam = camera(angle,pile)
+    let a = p.props
+    p.scenery.landscape(p.cam,a.maps[3])
+    if !pile {
+        p.scenery.draw(p.cam,a.models[2],a.maps[2],math.Vec3.new(0.0,guard.TOP-guard.PEDESTAL.y,0.0),math.Quat.IDENTITY,guard.PEDESTAL,.Stand)
+    }
+    let height = if pile { 0.0f32 } else { guard.TOP }
+    p.scenery.draw(p.cam,a.models[0],a.maps[0],math.Vec3.Y.scale(height),math.Quat.IDENTITY,math.Vec3.ONE,.Fruit,true,!pile)
+}
+
+pub fn game(file: [u8], pile: bool) -> Play fails { engine.BadModel, bbox3d.WorldError } {
+    let props = engine.Props.open(file)?
+    let scale = if pile { demo.MODEL_SCALE } else { guard.AVOCADO_SCALE }
+    props.models[0] = props.models[0].clone().grounded(scale)
+    let g: Game = if pile { .Avalanche(demo.World.new(props.models[0],COUNT)?) } else { .Guard(guard.Game.new(props.models[0],0)?) }
+    let p = Play { game: move g, props: move props, cam: camera(0.0,pile), scenery: Sheet.blank(), frame: Sheet.blank() }
+    p.arrange(0.0,pile)
+    p
+}
+
+pub fn Play.advance(mut p: Play, seconds: f32, action: i32, x: f32, y: f32, listen: bool = false) fails { bbox3d.WorldError } {
+    let pile = p.game is .Avalanche(_)
+    if listen { p.effects.prepare(pile) }
+    if action == 2 || action == 3 {
+        let delta = if action == 2 { -1.0f32 } else { 1.0f32 }
+        p.arrange((p.cam.angle+delta*TURN/24.0)%TURN,pile)
+    }
+    if action == 4 { p.arrange(0.0,pile); p.carry = 0.0 }
+    let target = p.cam.aim(x,y)
+    let origin = p.cam.eye.add(target.sub(p.cam.eye).normalize_or_zero().scale(0.8))
+    let way = guard.aimed(origin,target)
+    let elapsed = std.num.clamp(seconds,0.0,0.075)
+    p.carry += elapsed*60.0
+    let steps = p.carry.floor().to_u64()
+    p.carry -= steps.to_f32()
+    p.waiting += elapsed
+    if action != 0 { p.waiting = 0.0 }
+    p.frame.restore(p.scenery)
+    let g = std.mem.replace(mut p.game,Game.Empty)
+    match move g {
+        .Empty => fail bbox3d.WorldError.InvalidInput
+        .Guard(sim) => {
+            if action == 4 { sim.again()? }
+            if action == 1 { sim.throw(origin,way)? }
+            for _ in 0..steps { sim.step()? }
+            let events = sim.take_noises()
+            if listen { p.effects.round(p.cam,events) }
+            p.left = sim.left().to_i32()
+            p.level = sim.level.to_i32()+1
+            p.throws = sim.throws.to_i32()
+            p.phase = match sim.phase { .Playing => 0, .Won => 1, .Lost => if sim.is_hit { 2 } else { 3 } }
+            if p.phase != 0 { p.waiting = 0.0 }
+            for b in sim.seen(p.carry) {
+                let paint: Paint = if b.is_thrown { .Dark } else if b.is_up { .Target } else { .Pale }
+                p.frame.draw(p.cam,p.props.models[1],p.props.maps[1],b.pose.at,b.pose.turn,math.Vec3.splat(guard.BOX),paint,true,b.pose.at.y>=guard.TOP)
+            }
+            p.game = .Guard(move sim)
+        }
+        .Avalanche(sim) => {
+            if action == 4 { sim = demo.World.new(p.props.models[0],COUNT)? }
+            let thrown = action==1 && sim.count()<COUNT+40
+            if thrown { sim.add_box(origin,way.scale(22.0))? }
+            let hits: Vec<bbox3d.ContactHitEvent> = []
+            for _ in 0..steps {
+                sim.step()?
+                if listen { sim.impacts(mut hits) }
+            }
+            if listen { p.effects.fall(p.cam,hits,thrown) }
+            p.level = 0
+            p.left = sim.count().to_i32()
+            p.throws = (COUNT+40-sim.count()).to_i32()
+            for i in 0..sim.count() {
+                let b = sim.pose(i,p.carry)
+                let paint: Paint = if i%7==0 || i>=COUNT { .Target } else if i%5==0 { .Dark } else { .Pale }
+                p.frame.draw(p.cam,p.props.models[1],p.props.maps[1],b.at,b.turn,math.Vec3.splat(demo.BOX_HALF),paint)
+            }
+            p.game = .Avalanche(move sim)
+        }
+    }
+}
+
+// The opening Guard position is still. Let the worker sleep after the
+// last motion has settled and wake on the next input.
+pub fn Play.idle(p: Play) -> bool {
+    if p.level == 0 { p.waiting>14.0 } else { p.throws==10 || p.waiting>9.0 }
+}

@@ -1,0 +1,7 @@
+/// Draws one triangle with Vulkan, to see which commands and shaders a finished driver makes: `./dev reference`.
+Package {
+    name: "reference"
+    entry: "reference.main"
+    deps: [Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }, Dep { name: "bgpu_types", caps: [.Env] }, Dep { name: "bgpu_core", allow_ffi: true, caps: [.Env] }, Dep { name: "bgpu_hal", allow_ffi: true, caps: [.Env] }, Dep { name: "amdgpu", allow_ffi: true }]
+    ffi: Ffi {}
+}

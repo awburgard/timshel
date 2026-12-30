@@ -1,0 +1,4 @@
+Package {
+    name: "live"
+    deps: [Dep { name: "engine" }, Dep { name: "math" }, Dep { name: "bbox3d" }, Dep { name: "guard" }, Dep { name: "demo" }, Dep { name: "pond" }, Dep { name: "sound" }]
+}

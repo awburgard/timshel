@@ -1,0 +1,81 @@
+/// Our own machine code on the GPU: `shader empty | numbers | squares`, and `shader samples` for `tools/check-shaders`.
+namespace demo.shader
+
+priv const COMMANDS_AT: u64 = 0x1_0000_0000
+priv const PROGRAM_AT: u64 = 0x1_0010_0000
+priv const DATA_AT: u64 = 0x1_0100_0000
+priv const BEFORE: u32 = 0xCAFE_DEAD
+priv const THREADS: u32 = 64
+
+/// Each thread writes its number, or the square of it, to its own place in the memory at `s[0:1]`.
+priv fn program(step: str) -> amdgpu.Code {
+    let c = amdgpu.Code {}
+    if step != "empty" {
+        // The number of the thread among all: that of its group (s2) times 64, and its own in the group.
+        c.scalar(.ShiftLeft, 2, .S(2), .Int(6))
+        // A group is 32 across and 2 down.
+        c.vector(.ShiftRight, 1, .Int(10), 0)
+        c.vector(.And, 0, .Int(0x3FF), 0)
+        c.vector(.ShiftLeft, 1, .Int(5), 1)
+        c.vector(.AddInt, 0, .V(1), 0)
+        c.vector(.AddInt, 0, .S(2), 0)
+        c.vector(.ShiftLeft, 1, .Int(2), 0)
+        if step == "squares" { c.triple(.MulLow, 2, .V(0), .V(0)) } else { c.move_(.Move, 2, .V(0)) }
+        c.store(0, 1, 2)
+    }
+    c.end()
+    c
+}
+
+priv fn go(step: str) -> str needs { amdgpu.Kernel } fails { amdgpu.Error } {
+    let groups: u32 = match step { "empty" | "numbers" => 1, "squares" => 1024, _ => { return "usage: shader empty | numbers | squares | samples" } }
+    let gpu = amdgpu.Gpu.open()?
+    defer gpu.close()
+    if gpu.engine_facts(.Compute)?.major != 11 || gpu.facts()?.family != 150 { return "WRONG: this GPU is of another generation" }
+    let commands = gpu.allocate_both(4096, COMMANDS_AT)?
+    defer gpu.free_both(commands)
+    let code = gpu.allocate_both(4096, PROGRAM_AT)?
+    defer gpu.free_both(code)
+    let data = gpu.allocate_both(1 << 20, DATA_AT)?
+    defer gpu.free_both(data)
+    data.write(Vec.filled(data.size / 4, BEFORE))
+    let made = program(step)
+    code.load_program(made)
+    let q = gpu.open_queue()?
+    defer q.close()
+    // The memory begins a little further in, so that a write before it would be seen.
+    let first: u64 = 1024
+    let at = data.gpu + first * 4
+    let words: Vec<u32> = []
+    amdgpu.dispatch(mut words, amdgpu.Launch { program: code, threads: (THREADS / 2, 2), groups: (groups, 1), vectors: 3, data: [at.to_u32(), (at >> 32).to_u32()] })
+    let began = std.perf.now_ns()
+    let outcome = q.run(.Compute, words, commands, [code.memory, data.memory])?
+    let took = (std.perf.now_ns() - began) / 1000
+    if q.was_reset()? { return "WRONG: the GPU was reset" }
+    if outcome is .TimedOut { return "WRONG: the GPU did not finish in time" }
+    let count = if step == "empty" { 0u64 } else { (groups * THREADS).to_u64() }
+    let (missing, stray) = (0u64, 0u64)
+    let found = data.read()
+    for i in 0..found.len() {
+        if i >= first && i < first + count {
+            let n = i - first
+            if found[i] != (if step == "squares" { (n * n).to_u32() } else { n.to_u32() }) { missing += 1 }
+        } else if found[i] != BEFORE { stray += 1 }
+    }
+    if missing + stray > 0 { return "WRONG: $missing of $count results, and $stray changed that should not be" }
+    "ok: ${made.words.len()} words of code, ${groups * THREADS} threads, $count results right, nothing else touched, $took us"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let step = if args.len() == 1 { args[0].clone() } else { "" }
+    if step == "samples" {
+        std.sys.Stdio.write_out(amdgpu.samples().listing())?
+        return 0
+    }
+    provide { amdgpu.Kernel } {
+        let said = try { go(step)? } catch { amdgpu.Error { message, code } => "WRONG: $message (error $code)" }
+        std.sys.Stdio.eprintln(said)
+        if said.starts_with("WRONG") { 1 } else { 0 }
+    }
+}

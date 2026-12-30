@@ -1,0 +1,41 @@
+/// Meshes and their ink maps in a self-contained Timshel print. The garden
+/// uses the exported placements. The rigid body games place their own props.
+namespace engine
+
+@derive(Copy) pub struct Place {
+    pub kind: u64, pub at: math.Vec3, pub scale: math.Vec3, pub turn: math.Quat
+}
+pub struct Props { pub models: Vec<Model>, pub maps: Vec<Picture>, pub items: Vec<Place> }
+
+pub fn Props.open(bytes: [u8], garden: bool = false) -> Props fails { BadModel } {
+    let (d,from_,end) = unpack_glb(bytes)?
+    let bin = bytes[from_..end]
+    let count = if garden { 7u64 } else { 4u64 }
+    if d.meshes.len() != 3 || d.materials.len() != count || d.nodes.len()>128 { fail bad("Expected Timshel game props") }
+    let items: Vec<Place> = []
+    for node in d.nodes {
+        let .Some(index) = node.mesh else { fail bad("Missing garden mesh") }
+        let t = node.local()?
+        if index>=3 || t.matrix is .Some(_) || !node.children.is_empty() { fail bad("Invalid placement") }
+        items.push(Place { kind: index,at: t.position,scale: t.scale,turn: t.rotation })
+    }
+    let meshes: Vec<Model> = []
+    for mesh in d.meshes {
+        if mesh.primitives.len() != 1 { fail bad("Expected a single primitive per prop") }
+        meshes.push(geometry(d,bin,mesh.primitives[0])?)
+    }
+    let maps: Vec<Picture> = []
+    for i in 0..count {
+        let holder = Model { positions: [], normals: [], uvs: [], order: [] }
+        let _ = holder.appearance(d,bin,.Some(i))?
+        let .Some(png) = holder.color else { fail bad("Missing print") }
+        let image_ = try { image.png_decode(png,image.Caps.default(),.Libpng)? } catch { _ => fail bad("Invalid print") }
+        maps.push(Picture { width: image_.w.to_u64(), height: image_.h.to_u64(), pixels: move image_.pixels })
+    }
+    Props { models: move meshes, maps: move maps, items: move items }
+}
+
+test "unusable game props return a model error" {
+    assert (try Props.open([])).is_err()
+    assert (try Props.open(pack_glb("{}",[]))).is_err()
+}

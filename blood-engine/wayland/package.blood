@@ -1,0 +1,6 @@
+/// A Wayland client that speaks the protocol itself, without libwayland. Linux only.
+Package {
+    name: "wayland"
+    caps: []
+    ffi: Ffi { symbols: ["socket", "connect", "sendmsg", "recvmsg", "poll", "close", "mmap", "munmap", "memcpy", "memfd_create", "ftruncate"] }
+}

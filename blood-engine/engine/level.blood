@@ -1,0 +1,127 @@
+/// Saving and reloading a document on the desktop.
+namespace engine
+
+// A maximum-sized scene is about 2 MiB in the editor's representation.
+// Never follow a replacement link, block on a pipe or read a whole device.
+priv fn read_document(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path,4*1024*1024)?.to_str()?
+}
+
+pub fn Level.save(l: Level, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, l.encode())?
+}
+
+/// Watches one document. The accepted contents are kept separately from the last observed
+/// text, so an invalid intermediate file produces just one diagnostic and no visual change.
+pub struct LevelFile {
+    pub path: str
+    pub level: Level
+    pub message: str = ""
+    pub dirty: bool = false
+    priv palette: Vec<str>
+    priv limit: u64 = MOST_INSTANCES
+    priv accepted: str
+    priv observed: str
+    priv deferred: bool = false
+    priv since: u64 = 0
+}
+
+/// Games can reserve space for their actors and effects by setting a lower object limit.
+pub fn LevelFile.open(path: str, palette: [str], capacity: u64 = MOST_INSTANCES) -> LevelFile needs { std.sys.Fs } fails { BadModel } {
+    let text = try { read_document(path)? } catch { _ => fail bad("can't open level (expected a regular UTF-8 file up to 4 MiB)") }
+    let level = Level.decode(text, palette, capacity)?
+    LevelFile { path: path.clone(), level: move level, palette: palette.to_vec(), limit: capacity, accepted: text.clone(), observed: move text }
+}
+
+pub fn LevelFile.capacity(f: LevelFile) -> u64 { f.limit }
+
+/// Compare canonical forms after undo or redo, even when the source file omitted defaults.
+fn LevelFile.matches_saved(f: LevelFile) -> bool {
+    let saved = try { Level.decode(f.accepted, f.palette, f.limit)? } catch { _ => return false }
+    saved.encode() == f.level.encode()
+}
+
+priv fn LevelFile.accept(mut f: LevelFile, move text: str, force: bool) -> bool {
+    // If undo removes the last local change, reconsider an external edit even when
+    // the other editor has not written the file a second time.
+    if !force && text == f.observed && !(f.deferred && !f.dirty) { return false }
+    f.observed = move text
+    f.deferred = f.dirty && !force && f.observed != f.accepted
+    if f.dirty && !force {
+        f.message = if f.deferred { "File changed. Reload to discard your edits." } else { "Unsaved" }
+        return false
+    }
+    let next = try { Level.decode(f.observed, f.palette, f.limit)? } catch { BadModel { why } => { f.message = "Kept last scene. $why"; return false } }
+    f.level = move next
+    f.accepted = f.observed.clone()
+    f.dirty = false
+    f.message = "Reloaded"
+    true
+}
+
+pub fn LevelFile.poll(mut f: LevelFile, elapsed: u64, force: bool = false) -> bool needs { std.sys.Fs } {
+    f.since += std.num.min(elapsed, 300_000_000)
+    if f.since < 300_000_000 && !force { return false }
+    f.since = 0
+    let text = try { read_document(f.path)? } catch { _ => { f.message = "Level unavailable. Kept last scene."; return false } }
+    f.accept(move text, force)
+}
+
+pub fn LevelFile.save(mut f: LevelFile) -> bool needs { std.sys.Fs } {
+    let current = try { read_document(f.path)? } catch { _ => { f.message = "Can't check the level on disk."; return false } }
+    if current != f.accepted { f.message = "File changed. Reload before saving."; return false }
+    let text = f.level.encode()
+    if (try Level.decode(text, f.palette, f.limit)).is_err() { f.message = "Invalid level. Check your changes."; return false }
+    try { std.sys.Fs.write_atomic(f.path, text)? } catch { _ => { f.message = "Save failed."; return false } }
+    f.dirty = false
+    f.deferred = false
+    f.observed = text.clone()
+    f.accepted = move text
+    f.message = "Saved"
+    true
+}
+
+test "a level round trips with defaults and rejects broken or unknown objects" {
+    let palette = ["reed", "rock"]
+    let file = r#"{"objects":[{"asset":"reed","x":2,"z":-3.25},{"asset":"rock","x":0,"z":0,"scale":0.25}]}"#
+    let l = Level.decode(file, palette)?
+    let restored = Level.decode(l.encode(), palette)?
+    assert restored.objects.len() == 2 && restored.objects[0].transform().translation.z == -3.25
+    assert restored.objects[0].scale == 1.0 && restored.objects[1].asset == "rock"
+    assert (try Level.decode(file, ["rock"])).is_err()
+    assert (try Level.decode(r#"{"objects":[{"asset":"reed","x":0,"z":0,"scale":0}]}"#, palette)).is_err()
+    assert (try Level.decode(r#"{"version":42,"objects":[]}"#, palette)).is_err()
+}
+
+test "an overfull level leaves room for live actors and keeps the last valid file" {
+    let valid = r#"{"objects":[{"asset":"pad","x":1,"z":2}]}"#
+    let extra = r#"{"objects":[{"asset":"pad","x":1,"z":2},{"asset":"pad","x":3,"z":4}]}"#
+    assert (try Level.decode(extra, ["pad"], 1)).is_err()
+    let f = LevelFile { path: "", level: Level.decode(valid, ["pad"], 1)?, palette: ["pad"], limit: 1, observed: valid.clone(), accepted: valid.clone() }
+    assert !f.accept(extra.clone(), false) && f.level.objects.len() == 1 && f.matches_saved()
+    assert !f.accept(extra, true) && f.accepted == valid && f.capacity() == 1
+    assert f.accept(r#"{"objects":[]}"#, false) && f.level.objects.len() == 0
+}
+
+test "live reload keeps valid geometry through a partial file and protects unsaved edits" {
+    let valid = r#"{"objects":[{"asset":"pad","x":1,"z":2}]}"#
+    let empty = r#"{"objects":[]}"#
+    let f = LevelFile { path: "", level: Level.decode(valid, ["pad"])?, palette: ["pad"], observed: valid.clone(), accepted: valid.clone() }
+    assert !f.accept("{", false) && f.level.objects.len() == 1
+    assert f.accept(empty, false) && f.level.objects.len() == 0
+    f.dirty = true
+    assert !f.accept(valid.clone(), false) && f.level.objects.len() == 0
+    assert f.accept(valid, true) && !f.dirty && f.level.objects.len() == 1
+}
+
+test "undoing all local changes picks up a deferred disk edit on the next poll" {
+    let saved = r#"{"objects":[]}"#
+    let newer = r#"{"objects":[{"asset":"pad","x":1,"z":2}]}"#
+    let f = LevelFile { path: "", level: Level.decode(saved, ["pad"])?, palette: ["pad"], observed: saved.clone(), accepted: saved.clone(), dirty: true }
+    assert !f.accept(newer.clone(), false) && f.deferred && f.level.objects.len() == 0
+    assert !f.accept(saved, false) && !f.deferred && f.dirty
+    assert !f.accept(newer.clone(), false) && f.deferred
+    f.dirty = false
+    assert f.accept(newer.clone(), false) && !f.deferred && f.level.objects.len() == 1
+    assert !f.accept(newer, false)
+}

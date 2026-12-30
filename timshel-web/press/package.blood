@@ -1,0 +1,5 @@
+Package {
+    name: "press"
+    deps: [Dep { name: "flight" }]
+    ffi: Ffi { symbols: ["web_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

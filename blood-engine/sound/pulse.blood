@@ -1,0 +1,199 @@
+/// The sound server's own protocol, as in `tagstruct.c` and `protocol-native.c` of PulseAudio. Everything has its most significant byte first.
+namespace sound
+
+/// `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct Waiting { file: i32, events: i16, found: i16 = 0 }
+
+pub extern service Kernel {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(file: i32, @ptr address: [u8], size: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn send(file: i32, @ptr bytes: [u8], count: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(file: i32, @ptr mut bytes: [u8], count: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn poll(mut files: Waiting, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn close(file: i32) -> i32 = "close"
+}
+
+/// The version that this speaks. Newer ones only have more to say.
+priv const VERSION: u32 = 13
+priv const COMMANDS: u32 = std.u32.MAX
+priv const NOTHING: u32 = std.u32.MAX
+priv const REPLY: u32 = 2
+priv const CREATE_STREAM: u32 = 3
+priv const AUTH: u32 = 8
+priv const SET_NAME: u32 = 9
+priv const REQUEST: u32 = 61
+priv const HEAD: u64 = 20
+/// Both numbers of a moment, 4 bytes for each.
+priv const FRAME: u64 = 8
+/// So much is sent ahead: 45 thousandths of a second.
+priv const AHEAD: u64 = RATE * 45 / 1000 * FRAME
+/// The most in one packet.
+priv const MOST_SENT: u64 = 32768
+
+priv fn put_u32(mut out: Vec<u8>, x: u32) { for k in [24u32, 16, 8, 0] { out.push((x >> k & 255).to_u8()) } }
+priv fn get_u32(b: [u8], at: u64) -> u32 requires at < b.len() && b.len() - at >= 4 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+
+// Each value has a letter before it.
+priv fn number(mut out: Vec<u8>, x: u32) { out.push(76); put_u32(mut out, x) }
+priv fn text(mut out: Vec<u8>, s: str) { out.push(116); for b in std.bytes.of_str(s) { out.push(b) }; out.push(0) }
+priv fn yes_no(mut out: Vec<u8>, x: bool) { out.push(if x { 49 } else { 48 }) }
+priv fn bytes(mut out: Vec<u8>, b: [u8]) { out.push(120); put_u32(mut out, b.len().to_u32()); for x in b { out.push(x) } }
+/// What the desktop shows, for instance in its volume settings.
+priv fn named(mut out: Vec<u8>, key: str, name: str) {
+    out.push(80)
+    text(mut out, key)
+    let value: Vec<u8> = []
+    for b in std.bytes.of_str(name) { value.push(b) }
+    value.push(0)
+    number(mut out, value.len().to_u32())
+    bytes(mut out, value)
+    out.push(78)
+}
+
+/// A packet: how long it is, for which stream, and where in it to write (nowhere special).
+priv fn packet(channel: u32, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(HEAD + content.len())
+    put_u32(mut out, content.len().to_u32())
+    put_u32(mut out, channel)
+    for _ in 0..3u64 { put_u32(mut out, 0) }
+    for b in content { out.push(b) }
+    out
+}
+priv fn command(what: u32, tag: u32) -> Vec<u8> { let out: Vec<u8> = []; number(mut out, what); number(mut out, tag); out }
+
+priv fn create_stream(name: str, to_: str) -> Vec<u8> {
+    let c = command(CREATE_STREAM, 2)
+    // Numbers with a point, the least significant byte first (5), for two sides (1 and 2).
+    c.push(97); c.push(5); c.push(2); put_u32(mut c, RATE.to_u32())
+    c.push(109); c.push(2); c.push(1); c.push(2)
+    // To wherever sound goes, if it isn't said.
+    number(mut c, NOTHING)
+    if to_ == "" { c.push(78) } else { text(mut c, to_) }
+    number(mut c, NOTHING)
+    yes_no(mut c, false)
+    number(mut c, AHEAD.to_u32())
+    // It begins at once, and the server says how much it wants at a time.
+    number(mut c, 0); number(mut c, NOTHING)
+    number(mut c, 0)
+    // As loud as the desktop has it.
+    c.push(118); c.push(2); put_u32(mut c, 0x10000); put_u32(mut c, 0x10000)
+    for _ in 0..7u64 { yes_no(mut c, false) }
+    yes_no(mut c, false)
+    yes_no(mut c, true)
+    named(mut c, "media.name", name)
+    c
+}
+
+/// A way to the speakers. `wanted` is how many bytes the server still asks for.
+pub struct Speaker { file: i32, incoming: Vec<u8> = [], out: Vec<u8> = [], stream: u32 = 0, wanted: u64 = 0, is_gone: bool = false }
+
+/// Finds the speakers, or those that are called `to_`. `None` if there is no sound server.
+pub fn Speaker.open(runtime_dir: str, name: str, to_: str = "") -> Option<Speaker> needs { Kernel } {
+    let path = "$runtime_dir/pulse/native"
+    if path.len() > 107 { return .None }
+    let address: Vec<u8> = [1, 0]
+    for b in std.bytes.of_str(path) { address.push(b) }
+    address.push(0)
+    let file = try { Kernel.socket(1, 0x80001, 0)? } catch { _ => return .None }
+    let s = Speaker { file }
+    try { let _ = Kernel.connect(file, address, address.len().to_u32())? } catch { _ => { s.line().close(); return .None } }
+    let hello = command(AUTH, 0)
+    number(mut hello, VERSION)
+    // PipeWire knows us by the socket. The cookie is for others.
+    bytes(mut hello, Vec.filled(256, 0u8))
+    let me = command(SET_NAME, 1)
+    named(mut me, "application.name", name)
+    for (tag, c) in [(0u32, hello), (1, me), (2, create_stream(name, to_))] {
+        for b in packet(COMMANDS, c) { s.out.push(b) }
+        let .Some(answer) = s.answer(tag) else { s.line().close(); return .None }
+        if tag == 2 {
+            // The stream, its number for others, and how much it wants.
+            if answer.len() < 25 { s.line().close(); return .None }
+            s.stream = get_u32(answer, 11)
+            s.wanted = get_u32(answer, 21).to_u64()
+        }
+    }
+    .Some(s)
+}
+/// Only the connection, to close it in the end.
+@derive(Copy) pub struct Line { file: i32 }
+pub fn Speaker.line(s: Speaker) -> Line { Line { file: s.file } }
+pub fn Line.close(l: Line) needs { Kernel } { let _ = Kernel.close(l.file) }
+
+/// Waits for the reply with this tag, a second at most.
+priv fn Speaker.answer(mut s: Speaker, tag: u32) -> Option<Vec<u8>> needs { Kernel } {
+    for _ in 0..50u64 {
+        s.talk()
+        while s.packet() is .Some((channel, content)) {
+            if channel != COMMANDS || content.len() < 10 || get_u32(content, 6) != tag { continue }
+            return if get_u32(content, 1) == REPLY { .Some(content) } else { .None }
+        }
+        if s.is_gone { return .None }
+        let _ = try Kernel.poll(mut Waiting { file: s.file, events: 1 }, 1, 20)
+    }
+    .None
+}
+
+/// Sends and takes in what is possible without waiting.
+priv fn Speaker.talk(mut s: Speaker) needs { Kernel } {
+    // Neither wait, nor end the program if nobody listens.
+    let flags: i32 = 0x4040
+    while s.out.len() > 0 && !s.is_gone {
+        let n = try { Kernel.send(s.file, s.out, s.out.len(), flags)? } catch { std.os.Errno { code } => { if code != 11 && code != 4 { s.is_gone = true }; break } }
+        s.out = s.out[n.to_u64()..].to_vec()
+    }
+    let part: Vec<u8> = Vec.filled(4096, 0u8)
+    while !s.is_gone {
+        let n = try { Kernel.recv(s.file, mut part, 4096, flags)? } catch { std.os.Errno { code } => { if code != 11 && code != 4 { s.is_gone = true }; break } }
+        if n <= 0 { s.is_gone = true; break }
+        for i in 0..n.to_u64() { s.incoming.push(part[i]) }
+    }
+}
+
+/// The next whole packet: for which stream, and its content.
+priv fn Speaker.packet(mut s: Speaker) -> Option<(u32, Vec<u8>)> {
+    if s.incoming.len() < HEAD { return .None }
+    let (long, channel) = (get_u32(s.incoming, 0).to_u64(), get_u32(s.incoming, 4))
+    if s.incoming.len() - HEAD < long { return .None }
+    let content = s.incoming[HEAD..HEAD + long].to_vec()
+    s.incoming = s.incoming[HEAD + long..].to_vec()
+    .Some((channel, content))
+}
+
+/// Gives the server what it asked for since the last call, which should be less than 30 thousandths of a second ago. If the server went away,
+/// it stays silent.
+pub fn Speaker.feed(mut s: Speaker, mut m: Mixer) needs { Kernel } {
+    if s.is_gone { return }
+    s.talk()
+    while s.packet() is .Some((channel, content)) {
+        // How much more, for our only stream.
+        if channel == COMMANDS && content.len() >= 20 && get_u32(content, 1) == REQUEST { s.wanted += get_u32(content, 16).to_u64() }
+    }
+    while s.wanted >= FRAME {
+        let size = std.num.min(s.wanted, MOST_SENT) / FRAME * FRAME
+        s.wanted -= size
+        let content: Vec<u8> = Vec.with_capacity(size)
+        for x in m.next(size / FRAME) { content.push_u32_le(x.to_bits()) }
+        for b in packet(s.stream, content) { s.out.push(b) }
+    }
+    s.talk()
+}
+
+test "values have their letters, and packets their size" {
+    let c = command(AUTH, 7)
+    assert c == [76, 0, 0, 0, 8, 76, 0, 0, 0, 7]
+    let p = packet(COMMANDS, c)
+    assert p.len() == 30 && get_u32(p, 0) == 10 && get_u32(p, 4) == std.u32.MAX && get_u32(p, 16) == 0
+    let n: Vec<u8> = []
+    named(mut n, "a", "bc")
+    assert n == [80, 116, 97, 0, 76, 0, 0, 0, 3, 120, 0, 0, 0, 3, 98, 99, 0, 78]
+}
+
+test "packets are taken apart wherever they were cut" {
+    let s = Speaker { file: -1 }
+    let all = packet(3, [1, 2, 3])
+    for b in packet(4, [9]) { all.push(b) }
+    for i in 0..all.len() { s.incoming.push(all[i]); if i < 22 { assert s.packet().is_none() } else if i == 22 { assert s.packet() == .Some((3, [1u8, 2, 3])) } }
+    assert s.packet() == .Some((4, [9u8])) && s.packet().is_none()
+}

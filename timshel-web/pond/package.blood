@@ -1,0 +1,4 @@
+Package {
+    name: "pond"
+    deps: [Dep { name: "math" }, Dep { name: "engine" }]
+}

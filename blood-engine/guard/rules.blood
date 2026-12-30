@@ -1,0 +1,197 @@
+/// The game without its looks: an avocado on a pedestal, boxes stacked around it, and ten throws to knock them all off. A thrown box that
+/// touches the avocado loses. Boxes that fall on it don't.
+namespace guard
+
+/// Half the size of a box and of the pedestal, whose top is at [[TOP]].
+pub const BOX: f32 = 0.22
+pub const PEDESTAL: math.Vec3 = math.Vec3 { x: 2.4, y: 0.5, z: 1.8 }
+pub const TOP: f32 = 1.0
+pub const THROWS: u32 = 10
+pub const AVOCADO_SCALE: f32 = 30.0
+pub const THROW_SPEED: f32 = 20.0
+/// In steps of the clock: how long the end of a level is shown, and how long after the last throw it is lost if boxes are left.
+priv const SHOWN: u32 = 150
+priv const LAST_CHANCE: u32 = 240
+
+@derive(Copy, Eq, Show) pub enum Phase { Playing, Won, Lost }
+
+/// Where to aim from here for a throw to come by there, with what it falls on the way.
+pub fn aimed(from_: math.Vec3, at: math.Vec3) -> math.Vec3 {
+    let way = at.sub(from_)
+    let time = way.length() / THROW_SPEED
+    way.add(math.Vec3.Y.scale(4.9 * time * time)).normalize_or_zero()
+}
+
+/// Boxes on top of each other.
+@derive(Copy) pub struct Tower { pub x: f32, pub z: f32, pub height: u32 }
+
+/// Levels have more towers first, and then higher ones.
+pub fn level(n: u32) -> Vec<Tower> {
+    let places: [(f32, f32); 6] = [(-1.5, 0.9), (1.5, 0.9), (0.0, 1.3), (-1.5, -0.9), (1.5, -0.9), (0.0, -1.3)]
+    let count = std.num.min(n + 2, 6)
+    let height = std.num.min(3 + n / 3, 7)
+    [Tower { x: places[i.to_u64()].0, z: places[i.to_u64()].1, height } for i in 0..count]
+}
+
+@derive(Copy) pub struct Pose { pub at: math.Vec3, pub turn: math.Quat }
+@derive(Copy) struct Box { body: bbox3d.BodyId, shape: bbox3d.ShapeId, is_thrown: bool, before: Pose, after: Pose }
+
+/// Something that was heard, and where. A knock has the speed at which two things met.
+@derive(Copy, Eq) pub enum Noise { Knock { at: math.Vec3, speed: f32 }, Throw, Splat, Won, Lost }
+/// So many knocks at most in one step, the fastest.
+priv const MOST_KNOCKS: u64 = 6
+
+/// What a frame shows of a box.
+@derive(Copy) pub struct Seen { pub pose: Pose, pub is_thrown: bool, pub is_up: bool }
+pub struct Game {
+    pub level: u32
+    pub throws: u32 = THROWS
+    pub phase: Phase = .Playing
+    /// Whether a throw hit the avocado.
+    pub is_hit: bool = false
+    /// Steps since the phase began, or since the last throw.
+    priv since: u32 = 0
+    sim: bbox3d.World
+    avocado: bbox3d.ShapeId
+    boxes: Vec<Box> = []
+    /// Since they were last taken.
+    noises: Vec<Noise> = []
+    model: engine.Model
+}
+
+priv fn vec(v: math.Vec3) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v.x, y: v.y, z: v.z } }
+
+/// `model` has to stand on its floor, as large as it is seen.
+pub fn Game.new(model: engine.Model, number: u32) -> Game fails { bbox3d.WorldError } {
+    let sim = bbox3d.World.new(bbox3d.WorldDef { gravity: bbox3d.Vec3 { x: 0.0, y: -9.81, z: 0.0 } })?
+    for (at, half) in [(math.Vec3.new(0.0, -0.5, 0.0), math.Vec3.new(60.0, 0.5, 60.0)), (math.Vec3.new(0.0, TOP - PEDESTAL.y, 0.0), PEDESTAL)] {
+        let still = sim.create_body(bbox3d.BodyDef { position: bbox3d.Pos.new(at.x, at.y, at.z) })?
+        let _ = sim.create_hull(still, bbox3d.ShapeDef {}, bbox3d.Hull.from_box(half.x, half.y, half.z))?
+    }
+    let corners = [vec(p) for p in model.positions]
+    let .Some(mesh) = bbox3d.Mesh.from_triangles(corners, model.order, bbox3d.MeshOptions { weld_tolerance: 0.0001, identify_edges: true }) else { fail bbox3d.WorldError.InvalidInput }
+    let stand = sim.create_body(bbox3d.BodyDef { position: bbox3d.Pos.new(0.0, TOP, 0.0) })?
+    let avocado = sim.create_mesh(stand, bbox3d.ShapeDef { enable_contact_events: true }, mesh, bbox3d.Vec3.ONE)?
+    let g = Game { level: number, sim: move sim, avocado, model: model.clone() }
+    for t in level(number) { for i in 0..t.height { g.add(math.Vec3.new(t.x, TOP + BOX + i.to_f32() * BOX * 2.0, t.z), math.Vec3.ZERO, false)? } }
+    g
+}
+
+priv fn Game.add(mut g: Game, at: math.Vec3, velocity: math.Vec3, is_thrown: bool) fails { bbox3d.WorldError } {
+    let body = g.sim.create_body(bbox3d.BodyDef { body_type: .Dynamic, position: bbox3d.Pos.new(at.x, at.y, at.z), linear_velocity: vec(velocity) })?
+    // Thrown ones are heavier, so that a good hit takes a whole tower along.
+    let shape = g.sim.create_hull(body, bbox3d.ShapeDef { density: if is_thrown { 240.0 } else { 60.0 }, enable_contact_events: is_thrown, enable_hit_events: true }, bbox3d.Hull.from_cube(BOX))?
+    let pose = Pose { at, turn: math.Quat.IDENTITY }
+    g.boxes.push(Box { body, shape, is_thrown, before: pose, after: pose })
+}
+
+/// Starts the level over.
+pub fn Game.again(mut g: Game) fails { bbox3d.WorldError } { g = Game.new(g.model, g.level)? }
+/// Throws a box from here, if one is left.
+pub fn Game.throw(mut g: Game, from_: math.Vec3, way: math.Vec3) fails { bbox3d.WorldError } {
+    if !(g.phase is .Playing) || g.throws == 0 { return }
+    g.throws -= 1
+    g.since = 0
+    g.add(from_, way.scale(THROW_SPEED), true)?
+    g.noises.push(.Throw)
+}
+
+priv fn Box.is_up(b: Box) -> bool { !b.is_thrown && b.after.at.y > TOP && b.after.at.x.abs() < PEDESTAL.x + BOX && b.after.at.z.abs() < PEDESTAL.z + BOX }
+/// How many boxes are still on the pedestal.
+pub fn Game.left(g: Game) -> u64 { let n: u64 = 0; for b in g.boxes { if b.is_up() { n += 1 } }; n }
+
+/// One step of the clock.
+pub fn Game.step(mut g: Game) fails { bbox3d.WorldError } {
+    g.sim.step(1.0 / 60.0, 4)?
+    for i in 0..g.boxes.len() {
+        let t = g.sim.body_transform(g.boxes[i].body)?
+        g.boxes[i].before = g.boxes[i].after
+        g.boxes[i].after = Pose { at: math.Vec3.new(t.p.x, t.p.y, t.p.z), turn: math.Quat { x: t.q.v.x, y: t.q.v.y, z: t.q.v.z, w: t.q.s } }
+    }
+    let knocks: Vec<Noise> = []
+    for e in g.sim.contact_hit_events() { knocks.push(.Knock { at: math.Vec3.new(e.point.x, e.point.y, e.point.z), speed: e.approach_speed }) }
+    knocks.sort_by { a, b => (b.speed() * 1000.0).to_i64().cmp((a.speed() * 1000.0).to_i64()) }
+    for i in 0..std.num.min(knocks.len(), MOST_KNOCKS) { g.noises.push(knocks[i]) }
+    g.since += 1
+    if g.phase is .Playing {
+        let is_hit = false
+        for e in g.sim.contact_begin_events() {
+            for (a, b) in [(e.shape_a, e.shape_b), (e.shape_b, e.shape_a)] { if a == g.avocado { for x in g.boxes { if x.is_thrown && x.shape == b { is_hit = true } } } }
+        }
+        let next: Phase = if is_hit { .Lost } else if g.left() == 0 { .Won } else if g.throws == 0 && g.since >= LAST_CHANCE { .Lost } else { .Playing }
+        if is_hit { g.is_hit = true; g.noises.push(.Splat) }
+        if next != g.phase { g.phase = next; g.since = 0; g.noises.push(if next is .Won { .Won } else { .Lost }) }
+        return
+    }
+    if g.since < SHOWN { return }
+    let number = if g.phase is .Won { g.level + 1 } else { g.level }
+    g = Game.new(g.model, number)?
+}
+
+priv fn Noise.speed(n: Noise) -> f32 { if n is .Knock { speed, .. } { speed } else { 0.0 } }
+/// What was heard since the last call.
+pub fn Game.take_noises(mut g: Game) -> Vec<Noise> { std.mem.replace(mut g.noises, []) }
+
+/// All boxes, `blend` of the way through the latest step.
+pub fn Game.seen(g: Game, blend: f32) -> Vec<Seen> { [Seen { pose: between(b.before, b.after, blend), is_thrown: b.is_thrown, is_up: b.is_up() } for b in g.boxes] }
+priv fn between(a: Pose, b: Pose, blend: f32) -> Pose {
+    Pose { at: a.at.add(b.at.sub(a.at).scale(blend)), turn: a.turn.slerp(b.turn, blend) }
+}
+
+/// About as large as the avocado, for tests that have no file.
+priv fn stand_in() -> engine.Model { engine.Model.cuboid(math.Vec3.new(0.64, 0.94, 0.41)).grounded(1.0) }
+test "towers stand by themselves, in every level" {
+    for n in 0..16u32 {
+        let g = Game.new(stand_in(), n)?
+        let all = g.left()
+        for _ in 0..200u64 { g.step()? }
+        assert g.left() == all && g.phase is .Playing && g.throws == THROWS
+    }
+}
+
+test "a thrown box that touches the avocado loses, and the level starts again" {
+    let g = Game.new(stand_in(), 0)?
+    let from_ = math.Vec3.new(0.0, 2.0, 9.0)
+    g.throw(from_, aimed(from_, math.Vec3.new(0.0, 1.9, 0.0)))?
+    for _ in 0..90u64 { g.step()? }
+    assert g.phase is .Lost && g.is_hit && g.throws == 9
+    let heard = g.take_noises()
+    assert heard[0] == .Throw && heard.contains(.Splat) && heard.contains(.Lost) && !heard.contains(.Won) && g.take_noises().len() == 0
+    for _ in 0..150u64 { g.step()? }
+    assert g.phase is .Playing && g.level == 0 && g.throws == THROWS
+}
+
+test "boxes left after the last throw lose" {
+    let g = Game.new(stand_in(), 0)?
+    for _ in 0..12u64 { g.throw(math.Vec3.new(0.0, 2.0, 9.0), math.Vec3.new(0.0, 0.3, 1.0).normalize_or_zero())? }
+    assert g.throws == 0
+    for _ in 0..200u64 { g.step()? }
+    assert g.phase is .Playing
+    for _ in 0..60u64 { g.step()? }
+    assert g.phase is .Lost && !g.is_hit
+}
+
+/// Throws at the highest tower from outside, so far past its middle and at this part of its height.
+priv fn played(n: u32, past: f32, part: f32) -> Game fails { bbox3d.WorldError } {
+    let g = Game.new(stand_in(), n)?
+    for _ in 0..THROWS {
+        let target: Option<math.Vec3> = .None
+        for b in g.boxes { if b.is_up() && (match target { .Some(t) => b.after.at.y > t.y, .None => true }) { target = .Some(b.after.at) } }
+        let .Some(t) = target else { break }
+        let low = math.Vec3.new(t.x, TOP + (t.y - TOP) * part, t.z)
+        // Across the pedestal's edge, past the avocado.
+        let side: f32 = if t.z >= 0.0 { 1.0 } else { -1.0 }
+        let from_ = if t.x.abs() < 0.7 { math.Vec3.new(9.0, 2.0, t.z + side * past) } else { math.Vec3.new(t.x + (if t.x > 0.0 { past } else { -past }), 2.0, side * 9.0) }
+        g.throw(from_, aimed(from_, low))?
+        for _ in 0..150u64 { g.step()?; if !(g.phase is .Playing) { return g } }
+    }
+    g
+}
+
+test "the first levels can be won" {
+    for n in 0..5u32 {
+        let is_won = false
+        for (past, part) in [(0.8f32, 0.6f32), (0.8, 0.9), (0.3, 0.8), (1.6, 0.7), (-0.4, 0.8), (2.5, 0.9)] { if !is_won && played(n, past, part)?.phase is .Won { is_won = true } }
+        assert is_won
+    }
+}

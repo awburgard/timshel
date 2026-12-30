@@ -1,0 +1,108 @@
+/// Tileable cellular ridges, perturbed by two waves. One copy is painted on the stones,
+/// the others drift across the water, so their intersections brighten and fade.
+namespace pond
+
+priv fn caustic(u: f32, t: f32, scale: u64) -> f32 {
+    let x = u * scale.to_f32() + 0.36 * sin(TAU * (2.0 * t + u)) + 0.13 * cos(TAU * (3.0 * u - 5.0 * t))
+    let y = t * scale.to_f32() + 0.31 * sin(TAU * (2.0 * u + t)) + 0.10 * cos(TAU * (4.0 * t + 3.0 * u))
+    let (a, b) = (std.f32.floor(x), std.f32.floor(y))
+    let (near, next) = (10.0f32, 10.0f32)
+    for i in 0..3u64 { for j in 0..3u64 {
+        let (cx, cy) = (a + i.to_f32() - 1.0, b + j.to_f32() - 1.0)
+        let (ix, iy) = ((cx + scale.to_f32()).to_u64() % scale, (cy + scale.to_f32()).to_u64() % scale)
+        let d = square(x - cx - 0.12 - 0.76 * grain(ix, iy, 3)) + square(y - cy - 0.12 - 0.76 * grain(ix, iy, 7))
+        if d < near { next = near; near = d } else if d < next { next = d }
+    } }
+    let delta = next.sqrt() - near.sqrt()
+    let thin = unit(1.0 - delta * 16.0)
+    let soft = unit(1.0 - delta * 4.0)
+    (square(thin) * 0.68 + square(soft) * 0.32) * (0.6 + 0.4 * sin((x - y + 0.6) * TAU))
+}
+
+fn water_paint(floor: bool) -> engine.Material {
+    let size: u64 = if floor { 1024 } else { 768 }
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    let surface: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for j in 0..size { for i in 0..size {
+        let (u, t) = (i.to_f32() / size.to_f32(), j.to_f32() / size.to_f32())
+        let wave = sin(TAU * (u * 4.0 - t * 2.0)) * 0.02 + sin(TAU * (u * 12.0 + t * 19.0)) * 0.004
+        let shine = caustic(u, t, if floor { 7 } else { 9 })
+        if floor {
+            let light = unit(0.43 + 0.31 * sin(TAU * (2.0 * u + t)) + 0.21 * cos(TAU * (u - t)) + 0.22 * wave + 0.10 * grain(i, j))
+            let stone = v(0.036, 0.131, 0.165).lerp(v(0.082, 0.344, 0.344), light)
+            pixel(mut pixels, stone.scale(0.78 + 0.25 * grain(i, j, 1) + 0.36 * shine))
+            pixel(mut surface, v(0.502 + 0.06 * (grain(i, j, 4) - 0.5), 0.502 + 0.06 * (grain(i, j, 5) - 0.5), 0.98), 0.0)
+        } else {
+            let a = TAU * (2.0 * u + t * 5.0 + wave * 6.0)
+            let b = TAU * (7.0 * u - 3.0 * t - wave * 3.0)
+            let light = unit(0.5 + 0.24 * cos(a) + 0.18 * sin(b) + 0.14 * cos(a + b))
+            let alpha = 0.042 + light * 0.067 + 0.27 * shine
+            pixel(mut pixels, v(0.046, 0.315, 0.36).lerp(v(0.42, 0.88, 0.88), smooth(shine * 1.6) * 0.77), alpha)
+            pixel(mut surface, v(0.502 + 0.093 * sin(a), 0.502 + 0.104 * cos(b), 0.29 + wave), 0.13)
+        }
+    } }
+    engine.Material {
+        color: engine.Picture { width: size, height: size, pixels }
+        surface: engine.Picture { width: size, height: size, pixels: surface }
+    }
+}
+
+fn sprite(ring: bool) -> engine.Material {
+    let size: u64 = 128
+    let pixels: Vec<u8> = []
+    for j in 0..size { for i in 0..size {
+        let (x, y) = ((i.to_f32() + 0.5) / 64.0 - 1.0, (j.to_f32() + 0.5) / 64.0 - 1.0)
+        let r = (x * x + y * y).sqrt()
+        let a = if ring {
+            let d = r + 0.006 * cos(x * 12.0) * sin(y * 14.0)
+            square(unit(1.0 - (d - 0.83).abs() * 24.0)) + square(unit(1.0 - (d - 0.64).abs() * 20.0)) * 0.44
+        } else {
+            0.08 * unit(1.0 - r) + smooth((0.12 - square(x + 0.30) - square(y + 0.35)) * 12.0) + square(unit(1.0 - (r - 0.73).abs() * 6.0)) * (0.66 - y * 0.25)
+        }
+        pixel(mut pixels, v(0.84, 1.0, 1.0), a)
+    } }
+    engine.Material.plain(engine.Picture { width: size, height: size, pixels }, 0.35)
+}
+
+struct Water { plane: engine.MeshId, sheet: engine.MeshId, film: engine.TextureId, ring: engine.TextureId, bubble: engine.TextureId, print: bool }
+
+fn Water.load(mut a: engine.Assets) -> Water {
+    Water {
+        plane: a.add_model(engine.Model.plane()), sheet: a.add_model(engine.Model.plane(6.0))
+        film: a.add_material(if a.woodcut { print_water(false) } else { water_paint(false) })
+        ring: a.add_material(if a.woodcut { print_sprite(true) } else { sprite(true) })
+        bubble: a.add_material(if a.woodcut { print_sprite(false) } else { sprite(false) }), print: a.woodcut
+    }
+}
+
+const LEVEL: f32 = 0.84
+const SHEETS: u64 = 2
+const BUBBLES: u64 = 22
+const RIPPLES: u64 = 5
+fn Water.draw(w: Water, mut s: engine.Shown, seconds: f32) {
+    let angle = TAU * seconds / 12.0
+    for k in 0..SHEETS {
+        let a = angle + k.to_f32() * 2.7
+        let position = v(0.44 * cos(a), LEVEL + 0.002 * k.to_f32(), 0.33 * sin(a))
+        let q = math.Quat.from_rotation_y(0.47 * k.to_f32() + 0.022 * sin(a)).mul(math.Quat.from_rotation_x(-std.f32.PI * 0.5))
+        let m = math.Transform.from_scale_rotation_translation(math.Vec3.splat(30.0 + 5.0 * k.to_f32()), q, position)
+        s.layer(w.sheet, w.film, m, engine.WHITE.fade(if k == 0 { 0.46 } else { 0.24 }))
+    }
+    for i in 0..BUBBLES {
+        let cluster = i / 4
+        let x = 7.0 * (grain(cluster, 1, 180) - 0.5) + 0.26 * grain(i, 19)
+        let z = 3.8 * (grain(cluster, 2, 342) - 0.5) + 0.31 * grain(i, 9)
+        let p = engine.Particle {
+            origin: v(x, -0.76, z), velocity: v(0.058, 0.52, 0.0), size: 0.046 + grain(i, 5) * 0.075, growth: 0.008
+            lifespan: 3.0, color: engine.WHITE.fade(0.84)
+        }
+        p.draw(mut s, w.plane, w.bubble, fract(seconds / 3.0 + grain(i, 33)) * 3.0)
+    }
+    for i in 0..RIPPLES {
+        let p = engine.Particle {
+            origin: v(6.5 * (grain(i, 9) - 0.5), LEVEL + 0.02, 3.8 * (grain(i, 17) - 0.5))
+            size: 0.14, growth: 0.83, lifespan: 1.9, color: engine.WHITE.fade(if w.print { 0.91 } else { 0.23 })
+        }
+        p.draw(mut s, w.plane, w.ring, fract(seconds / 4.0 + grain(i, 31)) * 4.0, true)
+    }
+}

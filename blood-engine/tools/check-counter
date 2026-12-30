@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# A skipped overlay can be invisible in a contact sheet. Check every decoded
+# frame of the 1080p Guard and Avalanche recordings before replacing a film.
+set -euo pipefail
+input=$(realpath "$1")
+expected=$2
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+cd "$stage"
+
+verify_meter() {
+    awk -F= -v name="$1" -v low="$2" -v high="$3" -v expected="$expected" '
+        /^lavfi.signalstats./ {
+            if ($2 < low || $2 > high) {
+                if (bad < 10) print "Missing", name, "on frame", n + 0 > "/dev/stderr"
+                bad++
+            }
+            n++
+        }
+        END {
+            print n + 0, "frames checked,", bad + 0, "missing", name
+            if (bad || !n || n != expected) exit 1
+        }
+    ' "$1"
+}
+
+if [[ ${TIMSHEL_STYLE:-woodcut} == classic ]]; then
+    ffmpeg -v error -xerror -i "$input" -an \
+        -vf 'crop=140:44:56:52,signalstats,metadata=print:key=lavfi.signalstats.YHIGH:file=counter' -f null -
+    verify_meter counter 216 255
+else
+    # The seal and left label have dark ink. The right label uses vermilion
+    # (high Cr). All three crops stay inside the opaque paper backing.
+    ffmpeg -v error -xerror -i "$input" -an -filter_complex '
+        [0:v]split=3[seal][name][number];
+        [seal]crop=54:54:46:42,signalstats,metadata=print:key=lavfi.signalstats.YLOW:file=seal;
+        [name]crop=70:32:120:54,signalstats,metadata=print:key=lavfi.signalstats.YLOW:file=title;
+        [number]crop=86:32:1786:54,signalstats,metadata=print:key=lavfi.signalstats.VHIGH:file=counter' -f null -
+    verify_meter seal 0 80
+    verify_meter title 0 90
+    verify_meter counter 155 255
+fi

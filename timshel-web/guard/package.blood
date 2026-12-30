@@ -1,0 +1,4 @@
+Package {
+    name: "guard"
+    deps: [Dep { name: "bbox3d" }, Dep { name: "math" }, Dep { name: "engine" }, Dep { name: "sound" }]
+}

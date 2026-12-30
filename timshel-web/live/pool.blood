@@ -1,0 +1,221 @@
+/// The school uses the native animation clocks, skinned geometry and editor.
+/// The browser can cache the entire planted garden between camera turns.
+namespace live
+
+pub struct Pool {
+    camera: engine.Frame, view_: View, props: engine.Props, bed: Sheet, garden: Sheet
+    koi: engine.KoiModel, actor: engine.Model
+    pub frame: Sheet, pub scene: engine.Level, pub editor: engine.Editor
+    pub fast: bool = false, dart: f32 = 0.0, time: f32 = 0.0
+}
+
+priv const NAMES: [str;3] = ["lily","pad","stone"]
+
+priv fn open_level(mut editor: engine.Editor, mut level: engine.Level, bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len()>65536 { return false }
+    let next = try {
+        engine.Level.decode(std.text.from_utf8(bytes.to_vec())?,NAMES)?
+    } catch { _ => return false }
+    // Bound the work of the fixed-height software renderer. Large desktop
+    // sculptures can put thousands of triangles directly in front of the lens.
+    for object in next.objects {
+        if object.y.abs()>2.0 || object.scale>2.0 { return false }
+    }
+    editor.replace_level(mut level,move next)
+    true
+}
+
+pub fn Pool.open_file(mut p: Pool, bytes: [u8]) -> bool {
+    if !p.editor.active || !open_level(mut p.editor,mut p.scene,bytes) { return false }
+    p.plant()
+    true
+}
+
+priv fn starting() -> engine.Editor {
+    engine.Editor.new([
+        engine.Object { asset: "lily", x: 0.0, y: 0.93, z: 0.0, scale: 0.44 }
+        engine.Object { asset: "pad", x: 0.0, y: 0.87, z: 0.0, scale: 0.54 }
+        engine.Object { asset: "stone", x: 0.0, y: -1.08, z: 0.0, scale: 0.32 }
+    ])
+}
+
+priv fn above(angle: f32) -> (engine.Frame,View) {
+    let c = engine.Camera { eye: math.Vec3.ZERO, yaw: -angle, pitch: -1.13 }
+    c.eye = c.forward().scale(-5.3)
+    let frame = c.frame(CX/CY)
+    let v = View { eye: frame.eye, ahead: frame.ahead, up: frame.up.normalize_or_zero(),
+        right: frame.right.normalize_or_zero(), angle, lens: CY/frame.up.length(), distance: 5.3 }
+    (frame,v)
+}
+
+priv fn bed(mut s: Sheet, v: View, ink_: engine.Picture) {
+    // Intersect each scanline with the pond floor, 1.22 m below the origin.
+    for y in 0..HEIGHT {
+        let ray = v.ahead.add(v.up.scale((CY-y.to_f32()-0.5)/v.lens))
+        let inv = -ray.y/(v.eye.y+1.22)
+        let center = v.eye.add(ray.scale(1.0/inv))
+        let step = v.right.scale(1.0/(v.lens*inv))
+        for x in 0..WIDTH {
+            let at = center.add(step.scale(x.to_f32()+0.5-CX))
+            let (u,t) = (0.5+at.x*0.091,0.5+at.z*0.091)
+            let i = y*WIDTH+x
+            s.pixels[i] = filtered(ink_,u-u.floor(),t-t.floor())
+            s.depth[i] = inv
+        }
+    }
+}
+
+priv fn Pool.plant(mut p: Pool) {
+    p.garden.restore(p.bed)
+    for item in p.scene.objects {
+        let k = if item.asset=="lily" { 0u64 } else if item.asset=="pad" { 1u64 } else { 2u64 }
+        let position = math.Vec3.new(item.x,item.y,item.z)
+        p.garden.draw(p.view_,p.props.models[k],p.props.maps[k],position,
+            math.Quat.from_rotation_y(item.yaw),math.Vec3.splat(item.scale),.Plant)
+    }
+}
+
+pub fn pool(garden: [u8], fish: [u8], edit: bool) -> Pool fails { engine.BadModel } {
+    let props = engine.Props.open(garden,true)?
+    let koi = engine.KoiModel.open(fish)?
+    let scene = engine.Level { objects: [] }
+    for spot in props.items {
+        scene.objects.push(engine.Object { asset: NAMES[spot.kind].clone(),x: spot.at.x,y: spot.at.y,z: spot.at.z,
+            scale: spot.scale.x,yaw: 2.0*std.f32.atan2(spot.turn.y,spot.turn.w) })
+    }
+    let actor = koi.mesh()
+    let (camera_,v) = above(0.0)
+    let p = Pool { camera: camera_, view_: v, props: move props, bed: Sheet.blank(), garden: Sheet.blank(),
+        koi: move koi, actor: move actor, frame: Sheet.blank(), scene: move scene, editor: starting() }
+    p.editor.active = edit
+    bed(mut p.bed,v,p.props.maps[3])
+    p.plant()
+    p
+}
+
+priv fn Pool.edit(mut p: Pool, action: i32, x: f32, y: f32) {
+    let release = action==13 || action==11 && p.editor.grabbing()
+    let control = match action {
+        6 => engine.Input { undo: true }
+        7|8|9 => engine.Input { place: .Some((action-7).to_u64()) }
+        10 => engine.Input { delete: true }
+        11|12|13 => engine.Input { fire: action==11 && !release,held: true }
+        14 => engine.Input { redo: true }
+        _ => engine.Input {}
+    }
+    let changed = p.editor.pointer(mut p.scene,p.camera,control,x,y)
+    if release { let _ = p.editor.pointer(mut p.scene,p.camera,engine.Input {},x,y) }
+    if changed { p.plant() }
+}
+
+priv fn outline(mut s: Sheet, before: Sheet) {
+    for i in WIDTH..WIDTH*(HEIGHT-1) {
+        let z = s.depth[i]
+        if z<=before.depth[i] { continue }
+        let behind = std.num.min(std.num.min(s.depth[i-1],s.depth[i+1]),std.num.min(s.depth[i-WIDTH],s.depth[i+WIDTH]))
+        if behind<z-0.0025 { s.pixels[i] = INK }
+    }
+}
+
+priv fn ring(mut s: Sheet, center: Point, radius: f32, depth: f32, color: u32, power: u32) {
+    let n = (radius*7.5+16.0).to_u64()
+    for i in 0..n {
+        let t = TURN*i.to_f32()/n.to_f32()
+        let wobble = radius + 0.53*std.f32.sin(3.0*t+radius)
+        let x = (center.x+std.f32.cos(t)*wobble).to_i32()
+        let y = (center.y+std.f32.sin(t)*wobble*0.906).to_i32()
+        if x<0 || y<0 || x>=WIDTH.to_i32() || y>=HEIGHT.to_i32() { continue }
+        let k = y.to_u64()*WIDTH+x.to_u64()
+        if s.depth[k]<=depth { s.pixels[k] = over(s.pixels[k],color,power) }
+    }
+}
+
+priv fn Pool.ripples(mut p: Pool) {
+    for i in 0..5u64 {
+        let at = math.Vec3.new(6.5*(pond.grain(i,9)-0.5),0.86,3.8*(pond.grain(i,17)-0.5))
+        let t = (p.time+pond.grain(i,31)*4.0)%4.0
+        if t>1.9 { continue }
+        let c = p.view_.project(at)
+        let r = p.view_.lens*c.z*(0.07+0.415*t)
+        let alpha = (117.0*(1.0-t/1.9)).to_u32()
+        ring(mut p.frame,c,r,c.z,INK,alpha)
+        ring(mut p.frame,c,r*0.75,c.z,INK,alpha/2)
+    }
+    for i in 0..22u64 {
+        let age = (p.time+pond.grain(i,33)*3.0)%3.0
+        let x = 7.0*(pond.grain(i/4,1,180)-0.5)+0.26*pond.grain(i,19)
+        let z = 3.8*(pond.grain(i/4,2,342)-0.5)+0.31*pond.grain(i,9)
+        let at = p.view_.project(math.Vec3.new(x+0.058*age,-0.76+age*0.52,z))
+        let radius = p.view_.lens*at.z*(0.024+pond.grain(i,5)*0.036+0.004*age)
+        ring(mut p.frame,at,radius,at.z,INK,124)
+    }
+}
+
+pub fn Pool.advance(mut p: Pool, seconds: f32, action: i32, x: f32, y: f32) fails { engine.BadModel } {
+    if action==1 { p.fast = !p.fast }
+    if action==5 { p.editor.active = !p.editor.active; p.edit(16,x,y) }
+    if action==2 || action==3 || action==4 {
+        let delta = if action==2 { -1.0f32 } else { 1.0f32 }
+        let angle = (p.view_.angle+delta*TURN/24.0)%TURN
+        if action==4 {
+            p.fast = false; p.dart = 0.0; p.time = 0.0; angle = 0.0
+        }
+        let (f,v) = above(angle)
+        p.camera = f; p.view_ = v
+        bed(mut p.bed,v,p.props.maps[3])
+        p.plant()
+    }
+    if p.editor.active {
+        if action>=6 && action!=15 && action!=17 { p.edit(action,x,y) }
+    } else {
+        let dt = std.num.clamp(seconds,0.0,0.1)
+        p.dart = std.num.clamp(p.dart + dt*(if p.fast { 3.5f32 } else { -2.5f32 }),0.0,1.0)
+        p.time = (p.time+dt*(1.0+0.8*p.dart*p.dart*(3.0-2.0*p.dart)))%12.0
+    }
+    p.frame.restore(p.garden)
+    for i in 0..3u64 {
+        p.koi.pose(pond.swim(p.time+i.to_f32()*0.61,p.dart),pond.path(i,p.time),mut p.actor)?
+        p.frame.draw(p.view_,p.actor,p.props.maps[4+i],math.Vec3.ZERO,math.Quat.IDENTITY,math.Vec3.ONE,.Koi)
+    }
+    outline(mut p.frame,p.garden)
+    p.ripples()
+    if p.editor.grabbing() && p.editor.selection(p.scene) is .Some(i) {
+        let o = p.scene.objects[i]
+        let c = p.view_.project(math.Vec3.new(o.x,o.y,o.z))
+        let r = p.view_.lens*c.z*o.scale+6.0
+        for n in 0..3u64 { ring(mut p.frame,c,r+n.to_f32(),100.0,if n==1 { RED } else { PAPER },256) }
+    }
+}
+
+test "the pointer and the camera agree at all garden angles" {
+    for t in 0..24u64 {
+        let (frame,v) = above(t.to_f32()*TURN/24.0)
+        let editor = starting()
+        let level = engine.Level { objects: [] }
+        for (i,x,y) in [(0u64,812.0f32,213.0f32),(1,391.0,502.0),(2,256.0,78.0)] {
+            assert editor.pointer(mut level,frame,engine.Input { place: .Some(i) },x,y)
+            let q = v.project(level.objects[i].transform().translation)
+            assert (q.x-x).abs()<0.01 && (q.y-y).abs()<0.01
+        }
+    }
+}
+
+test "an opened garden is undoable, and a rejected file leaves edits and redo intact" {
+    let (frame,_) = above(0.0)
+    let e = starting()
+    let level = engine.Level { objects: [] }
+    assert e.pointer(mut level,frame,engine.Input { place: .Some(1) },450.0,210.0)
+    let saved = level.encode()
+    assert e.pointer(mut level,frame,engine.Input { place: .Some(0) },450.0,210.0)
+    assert open_level(mut e,mut level,saved)
+    assert level.encode()==saved && e.history()==3
+    assert e.pointer(mut level,frame,engine.Input { undo: true },0.0,0.0)
+    for bad in ["", "{}", "[]", saved.replace("pad","pine"), saved.replace("\"version\": 1","\"version\": 2")] {
+        assert !open_level(mut e,mut level,bad)
+    }
+    assert !open_level(mut e,mut level,[0xffu8])
+    assert !open_level(mut e,mut level,engine.Level { objects: [engine.Object { asset: "pad", x: 0.0, z: 0.0, scale: 5.0 }] }.encode())
+    assert level.objects.len()==2 && e.history()==2 && e.future()==1
+    assert e.pointer(mut level,frame,engine.Input { redo: true },0.0,0.0)
+    assert level.encode()==saved && e.future()==0
+}

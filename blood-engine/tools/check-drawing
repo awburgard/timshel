@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Compare each rendering pipeline with its recorded Mesa registers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+for pair in ":" "-depth:crossed" "-dark:dark" "-lit:shadow" "-smooth:smooth" "-glass:glass" "-mean:mean" "-blend:blend" "-engine-dark:dark" "-engine-lit:lit"; do
+kind=${pair%%:*}
+if [[ $kind == -engine* ]]; then from="build/demo --tell"; else from="build/triangle registers"; fi
+$from ${pair#*:} > "$scratch/ours-registers"
+python3 -I - "$scratch/ours-registers" "reference/recorded$kind.txt" <<'P'
+import sys
+theirs={}
+for l in open(sys.argv[2]):
+    if l[0]!='#': g,r,v,n=l.split(); theirs[(g,int(r,16))]=(int(v,16),n)
+ours={}
+for l in open(sys.argv[1]): g,r,v=l.split(); ours[(g.split('.')[-1].strip('.'),int(r))]=int(v)
+# What may differ, and why.
+why={'address':['DB_HTILE_DATA_BASE','DB_HTILE_DATA_BASE_HI','DB_Z_READ_BASE','DB_Z_WRITE_BASE','DB_STENCIL_READ_BASE','DB_STENCIL_WRITE_BASE','DB_Z_READ_BASE_HI','DB_Z_WRITE_BASE_HI','DB_STENCIL_READ_BASE_HI','DB_STENCIL_WRITE_BASE_HI','CB_COLOR0_DCC_BASE','CB_COLOR0_DCC_BASE_EXT','CB_COLOR0_BASE','CB_COLOR0_BASE_EXT','SPI_ATTRIBUTE_RING_BASE','SPI_SHADER_PGM_LO_ES','SPI_SHADER_PGM_HI_ES','SPI_SHADER_PGM_LO_PS','SPI_SHADER_PGM_HI_PS'],
+ 'colors are off, and nothing reads this':['CB_COLOR0_INFO','CB_COLOR0_VIEW','CB_COLOR0_ATTRIB','CB_COLOR0_ATTRIB2','CB_COLOR0_ATTRIB3','SPI_PS_INPUT_CNTL_0','SPI_PS_INPUT_ADDR','SPI_PS_IN_CONTROL'] if 'engine-dark' in sys.argv[2] else ['CB_COLOR0_INFO','CB_COLOR0_VIEW','CB_COLOR0_ATTRIB','CB_COLOR0_ATTRIB2','CB_COLOR0_ATTRIB3','SPI_PS_INPUT_CNTL_0'] if 'dark' in sys.argv[2] else [],
+ 'Mesa saw that a link is the same at all corners, and does not mix it':['SPI_PS_INPUT_CNTL_1'] if sys.argv[2].endswith('d-lit.txt') else [],
+ 'only for blending with a constant':['CB_BLEND_RED','CB_BLEND_GREEN','CB_BLEND_BLUE','CB_BLEND_ALPHA'] if 'blend' in sys.argv[2] else [],
+ 'depth is off, and this is from the pass before':['DB_DEPTH_VIEW','DB_HTILE_DATA_BASE','DB_HTILE_DATA_BASE_HI','DB_DEPTH_SIZE_XY','DB_HTILE_SURFACE','SPI_PS_INPUT_CNTL_0'] if 'mean' in sys.argv[2] else [],
+ 'our shader asks for its place as numbers with a point':['SPI_PS_INPUT_ENA','SPI_PS_INPUT_ADDR'] if 'mean' in sys.argv[2] else [],
+ 'Mesa packs three links with 11 numbers where we have four links':['SPI_VS_OUT_CONFIG','SPI_PS_IN_CONTROL'] if 'engine-lit' in sys.argv[2] else [],
+ 'we have blue first':['CB_COLOR0_INFO'] if 'engine-lit' in sys.argv[2] else [],
+ 'our shaders':['SPI_SHADER_PGM_RSRC1_GS','SPI_SHADER_PGM_RSRC2_GS','SPI_SHADER_PGM_RSRC1_PS','SPI_SHADER_PGM_RSRC2_PS','SPI_SHADER_PGM_RSRC4_GS','SPI_SHADER_PGM_RSRC4_PS'],
+ 'not used by our shaders':['SPI_SHADER_PGM_LO_GS','SPI_SHADER_PGM_HI_GS','SPI_SHADER_PGM_LO_HS','SPI_SHADER_PGM_HI_HS','SPI_SHADER_PGM_HI_LS','SPI_SHADER_PGM_RSRC3_HS','TA_CS_BC_BASE_ADDR','TA_CS_BC_BASE_ADDR_HI']}
+reason={n:k for k,v in why.items() for n in v}
+bad=same=0; notes={}
+for key,(v,n) in sorted(theirs.items()):
+    r='what shaders are given' if 'USER_DATA' in n else reason.get(n)
+    o=ours.get(key)
+    if o==v: same+=1
+    elif r: notes.setdefault(r,[]).append(n)
+    else: bad+=1; print('DIFFERENT',n,'%#x'%v,'ours','missing' if o is None else '%#x'%o)
+for key in ours.keys()-theirs.keys():
+    if key[0]=='Shader' and 0xc<=key[1]<0x9c: continue
+    if key in (('Context',0x194),('Context',0x195)) and 'engine-lit' in sys.argv[2]: continue # our fourth and fifth link
+    bad+=1; print('NOT IN THE RECORDING',key,hex(ours[key]))
+print(f'{same} registers are the same, {bad} are different without a reason')
+for k,v in notes.items(): print(f'  {k}: {len(v)}')
+sys.exit(bad>0)
+P
+done

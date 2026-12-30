@@ -1,0 +1,25 @@
+/// Runs off the UI thread. Only borrowed views cross into the browser.
+namespace swimmer
+
+extern service Canvas {
+    fn read(mut bytes: [u8]) = "web_read"
+    fn pixels(data: [u32], width: i32, height: i32) = "web_pixels"
+}
+
+@export("web_open")
+pub fn open(size: i32) -> u64 needs { Canvas } {
+    if size <= 0 || size > 4*1024*1024 { return 0 }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    Canvas.read(mut bytes)
+    let model = try { engine.Study.open(bytes)? } catch { _ => return 0 }
+    std.hot.box_new(move model)
+}
+
+@export("web_draw")
+pub fn render(raw: u64, time: f32, blend: f32, joints: i32) -> bool needs { Canvas } {
+    let model = std.hot.box_take<engine.Study>(raw)
+    let ok = (try model.render(time, blend, joints != 0)).is_ok()
+    if ok { Canvas.pixels(model.pixels,engine.WIDTH.to_i32(),engine.HEIGHT.to_i32()) }
+    std.hot.box_put(raw,move model)
+    ok
+}

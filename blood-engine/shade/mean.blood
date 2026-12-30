@@ -1,0 +1,13 @@
+/// Smooth edges: a pixel is the mean of its four samples.
+namespace shade
+
+/// Draws one triangle over the whole picture, for which [[amdgpu.Picture.description]] has to be in its table. Colors are read and
+/// written as sRGB by the hardware, so the mean is that of light.
+pub const MEAN: str = """
+@group(0) @binding(0) var samples: texture_multisampled_2d<f32>;
+@vertex fn all(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, 1.0 - f32(i >> 1u) * 4.0, 0.5, 1.0); }
+@fragment fn mean(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = vec2i(at.xy);
+    return (textureLoad(samples, p, 0) + textureLoad(samples, p, 1) + textureLoad(samples, p, 2) + textureLoad(samples, p, 3)) * 0.25;
+}
+"""

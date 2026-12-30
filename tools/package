@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Rebuild from the committed tree. Never include local files from dist or the working tree.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+if (( $# > 1 )); then echo "Usage: tools/package [OUTPUT_DIRECTORY]" >&2; exit 2; fi
+out=$(realpath -m "${1:-$root/output/timshel-web}")
+commit=$(git rev-parse --verify 'HEAD^{commit}')
+if [[ -n $(git status --porcelain) ]]; then
+    echo "Commit or set aside pending changes before packaging HEAD." >&2
+    exit 1
+fi
+umask 077
+mkdir -p "$out"
+stage=$(mktemp -d "$out/.timshel.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+echo "Packaging $commit"
+git archive --format=zip --prefix=timshel/ -o "$stage/source.zip" "$commit"
+unzip -tq "$stage/source.zip"
+unzip -q "$stage/source.zip" -d "$stage"
+cd "$stage/timshel"
+if [[ -n $(find . -type l -print -quit) ]]; then echo "Unexpected symlink in source" >&2; exit 1; fi
+export BLOOD_NO_VERDICT_CACHE=1
+blood-engine/dev test
+timshel-web/tools/import --check
+timshel-web/dev test
+TIMSHEL_FILE="$stage/Timshel.html" timshel-web/dev offline
+test -s "$stage/Timshel.html"
+site="$stage/timshel/timshel-web/dist"
+touch "$site/.nojekyll"
+tools/check-site "$site"
+find "$site" -type f -exec chmod 644 {} +
+find "$site" -type d -exec chmod 755 {} +
+(cd "$site" && zip -X -q -r "$stage/site.zip" .)
+unzip -tq "$stage/site.zip"
+unzip -q "$stage/site.zip" -d "$stage/check-site"
+diff -qr "$site" "$stage/check-site"
+tools/check-site "$stage/check-site"
+cd "$stage"
+sha256sum Timshel.html site.zip source.zip > SHA256SUMS
+mv -t "$out" -- Timshel.html site.zip source.zip SHA256SUMS
+echo "Wrote Timshel.html, site.zip, source.zip and SHA256SUMS in $out"

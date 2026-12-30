@@ -1,0 +1,33 @@
+/// Plays by itself, for films: it walks to where the avocado is not in the way, aims, and throws.
+namespace guard
+
+@derive(Copy) pub struct Actor { pub rest: u32 = 70 }
+
+/// The shortest way around from one angle to another, but no more than this.
+priv fn closer(from_: f32, to_: f32, most: f32) -> f32 {
+    let turn: f32 = 6.2831853
+    let off = (to_ - from_) / turn
+    let way = (off - std.f32.round_ties_even(off)) * turn
+    // Slower at the end.
+    std.num.clamp(way * 0.12, -most, most)
+}
+
+/// Moves the camera for one step of the clock. Answers whether to throw now.
+pub fn Actor.act(mut a: Actor, g: Game, mut c: engine.Camera) -> bool {
+    if a.rest > 0 { a.rest -= 1 }
+    let target: Option<math.Vec3> = .None
+    for b in g.seen(1.0) { if b.is_up && (match target { .Some(t) => b.pose.at.y > t.y + 0.05, .None => true }) { target = .Some(b.pose.at) } }
+    let t = target ?? math.Vec3.new(0.0, 1.8, 0.0)
+    let side: f32 = if t.z >= 0.0 { 1.0 } else { -1.0 }
+    let spot = if target.is_none() { math.Vec3.new(c.eye.x + c.eye.z * 0.3, 0.0, c.eye.z - c.eye.x * 0.3) } else if t.x.abs() < 0.7 { math.Vec3.new(9.0, 0.0, t.z + side * 0.8) } else { math.Vec3.new(t.x * 1.7, 0.0, side * 8.0) }
+    let (now, there) = (std.f32.atan2(c.eye.x, c.eye.z), std.f32.atan2(spot.x, spot.z))
+    let step = closer(now, there, 0.022)
+    c.eye = math.Vec3.new(std.f32.sin(now + step) * 8.2, c.eye.y, std.f32.cos(now + step) * 8.2)
+    let way = aimed(c.eye, if target.is_none() { t } else { math.Vec3.new(t.x, TOP + (t.y - TOP) * 0.75, t.z) })
+    let (yaw, pitch) = (std.f32.atan2(way.x, -way.z), std.f32.asin(way.y))
+    let turned = closer(c.yaw, yaw, 0.04)
+    c.yaw += turned
+    c.pitch += (pitch - c.pitch) * 0.12
+    if a.rest == 0 && target is .Some(_) && step.abs() < 0.001 && turned.abs() < 0.0008 && g.phase is .Playing { a.rest = 95; return true }
+    false
+}

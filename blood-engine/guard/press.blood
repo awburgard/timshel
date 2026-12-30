@@ -1,0 +1,71 @@
+/// Carved blocks on the visible sides and a light playing surface above.
+namespace guard
+
+fn plinth() -> (engine.Model,engine.Material) {
+    let m = engine.Model.cuboid(math.Vec3.ONE)
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let top = n.y.abs()>0.5
+        let u = if top { p.x } else { p.x*n.z-p.z*n.x }
+        let v = if top { (p.z+1.0)*0.355+0.005 } else { (1.0-p.y)*0.134+0.727 }
+        m.uvs[i] = [u*0.497+0.5,v]
+    }
+    let size = 1024u64
+    let pixels: Vec<u8> = Vec.with_capacity(size*size*4)
+    for j in 0..size { for i in 0..size {
+        let (x,y) = (i.to_f32(),j.to_f32())
+        let tooth = engine.fiber(i/4,j/3,10)
+        let (black,red) = (false,false)
+        if j < 738 {
+            let d = std.f32.min(std.f32.min(x,1024.0-x),std.f32.min(y,738.0-y))
+            let scratch = engine.fiber(i/65,j,1)
+            black = d<13.0+4.0*tooth || d>25.0 && d<29.0+4.0*tooth || scratch>0.988 && tooth>0.14
+            red = d>36.0 && d<42.0
+        } else {
+            let bottom = y-738.0
+            let edge = std.f32.min(bottom,286.0-bottom)
+            let row = j/69
+            let stone = (i+row%2*97)/197
+            let gap = (i+row%2*97)%197
+            let ridge = ((j+2)%69).to_f32()
+            let angle = x*0.058-bottom*0.098+engine.fiber(stone,row,8)
+            let hatching = angle-angle.floor()<0.12+0.5*engine.fiber(stone,row,6)
+            let step = edge<17.0 || edge>27.0 && edge<33.0 || std.f32.min(x,1024.0-x)<9.0
+            let lines = gap<7 || ridge<6.0+4.0*tooth || hatching && ridge>18.0 && gap>12
+            black = step || (lines && edge>38.0) || (edge>34.0 && edge<43.0)
+        }
+        let c: [u8;3] = if black { [32,31,27] } else if red { [172,40,21] } else { [248,247,242] }
+        for k in c { pixels.push(k) }
+        pixels.push(255)
+    } }
+    (move m,engine.Material.print(engine.Picture { width: size, height: size, pixels },0.17,0.92,0.52,64.0,-0.72))
+}
+
+fn printed_hud(mut o: engine.Overlay, font: engine.Font, game: Game) {
+    let left = game.left()
+    let label = if left==1 { "1 crate" } else { "$left crates" }
+    o.masthead(font,"Level ${game.level+1}",label)
+    let middle = o.wide/2.0
+    let size = std.f32.min(o.wide/620.0,1.0)
+    let x = middle-254.0*size
+    o.panel(x,980.0,508.0*size,73.0,engine.PAPER)
+    o.text(font,"Throws",x+19.0*size,1027.0,32.0*size,engine.INK)
+    for i in 0..THROWS {
+        let at = x+(151.0+i.to_f32()*34.0)*size
+        o.stone(at,1008.0,29.0*size,18.0,if i<game.throws { engine.RED } else { engine.INK.fade(0.14) })
+    }
+    if game.phase is .Playing {
+        for (s,c) in [(8.0f32,engine.PAPER),(5.4f32,engine.INK),(2.7f32,engine.PAPER)] {
+            o.stone(middle-s,540.0-s,s*2.0,s*2.0,c)
+        }
+    } else {
+        let title = if game.phase is .Won { "Cleared" } else if game.is_hit { "Guacamole" } else { "Out of throws" }
+        let w = font.width(title,1.0,true)
+        let big = std.f32.min(135.0,o.wide*0.74/w)
+        let width = w*big+big*0.79
+        o.panel(middle-width/2.0,244.0-big*0.68,width,big*1.43,engine.PAPER)
+        o.text(font,title,middle,244.0+big*0.34,big,engine.RED,.Middle,true)
+        o.rule(middle-width*0.25,244.0+big*0.50,width*0.5,11.0,engine.INK)
+    }
+}

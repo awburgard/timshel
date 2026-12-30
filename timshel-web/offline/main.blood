@@ -1,0 +1,61 @@
+/// A portable copy for review by double-click. The regular site keeps the
+/// same assets separate for caching and lazy loading.
+namespace offline
+
+fn data(bytes: [u8], mime: str) -> str fails { std.Malformed } {
+    let size = std.enc.base64_encoded_len(bytes.len(),.Standard)
+    let result: Vec<u8> = Vec.filled(size,0)
+    let used = std.enc.base64_encode_into(bytes,.Standard,mut result)
+    assert used == size
+    "data:$mime;base64,${std.text.from_utf8(result)?}"
+}
+
+fn asset(path: str,mime: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    data(std.sys.Fs.read("dist/$path")?,mime)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text("dist/index.html")?
+    let css = std.sys.Fs.read_text("dist/assets/site.css")?
+    for face in ["TimshelAlder.woff2","TimshelBlackthorn.woff2"] {
+        let src = asset("assets/$face","font/woff2")?
+        css = css.replace(face,src)
+        html = html.replace("assets/$face",src)
+    }
+    let js = std.sys.Fs.read_text("dist/assets/browser.js")?.replace("press.wasm",asset("press.wasm","application/wasm")?)
+    let hosted = delivery.policy(html)?
+    assert html.contains(hosted)
+    html = html.replace(hosted,delivery.policy(html,js,css)?)
+    assert !js.contains("</script>") && !css.contains("</style>")
+    html = html.replace("<link rel=\"stylesheet\" href=\"assets/site.css?v=18\">","<style>$css</style>")
+    html = html.replace("<script type=\"module\" src=\"assets/browser.js?v=18\"></script>","<script type=\"module\">$js</script>")
+    for name in ["Editor.svg","Wordmark.svg","ledge.svg","valley.svg?v=11","crossing.svg?v=11"] {
+        let file = name.split("?")[0]
+        html = html.replace("assets/$name",asset("assets/$file","image/svg+xml")?)
+    }
+    for (file,mime) in [("koi.png","image/png"),("koi.glb","model/gltf-binary"),("worker.js","text/javascript"),("swimmer.wasm","application/wasm"),("props.glb","model/gltf-binary"),("garden.glb","model/gltf-binary"),("live.wasm","application/wasm"),("films/pond-web.webp","image/webp")] {
+        html = html.replace("assets/$file",asset("assets/$file",mime)?)
+    }
+    html = html.replace("href=\"notices.txt\"","download=\"notices.txt\" href=\"${asset("notices.txt","text/plain")?}\"")
+    // The cover uses the first program entry. Embed the large film only once.
+    html = html.replace("href=\"assets/films/pond-web.mp4\" id=\"cover\"","href=\"#program\" id=\"cover\"")
+    html = html.replace("<ol class=\"program\"","<ol id=\"program\" class=\"program\"")
+    for stem in ["pond","pond-editor","guard","avalanche"] {
+        let name = "${stem}-web.mp4"
+        let path = "assets/films/$name"
+        let src = asset(path,"video/mp4")?
+        html = html.replace("href=\"$path\"","download=\"$name\" href=\"$src\"")
+        if stem!="pond" {
+            let poster = "assets/films/${stem}-web.webp"
+            html = html.replace(poster,asset(poster,"image/webp")?)
+        }
+    }
+    assert !html.contains("src=\"assets/") && !html.contains("href=\"assets/") && !html.contains("=\"assets/")
+    std.sys.write_text(std.sys.Env.var("TIMSHEL_FILE") ?? "Timshel.html",html)?
+}
+
+test "the portable edition keeps all three kinds of base64 padding" {
+    assert data([65],"text/plain")? == "data:text/plain;base64,QQ=="
+    assert data([65,66],"text/plain")? == "data:text/plain;base64,QUI="
+    assert data([65,66,67],"text/plain")? == "data:text/plain;base64,QUJD"
+}

@@ -1,0 +1,58 @@
+/// A particle follows constant acceleration from its spawn point. Sampling by age allows
+/// deterministic replays, scrubbing and loops without depending on frame rate.
+namespace engine
+
+@derive(Copy) pub struct Particle {
+    pub origin: math.Vec3, pub velocity: math.Vec3 = math.Vec3.ZERO, pub acceleration: math.Vec3 = math.Vec3.ZERO
+    pub size: f32, pub growth: f32 = 0.0, pub lifespan: f32
+    pub color: Color = WHITE, pub spin: f32 = 0.0
+}
+
+pub fn Particle.position(p: Particle, age: f32) -> math.Vec3 {
+    p.origin.add(p.velocity.scale(age)).add(p.acceleration.scale(0.5 * age * age))
+}
+
+/// A unit square facing +Z, for a camera-facing particle or a plane with an arbitrary orientation.
+pub fn Model.plane(repeat: f32 = 1.0) -> Model {
+    Model {
+        positions: [math.Vec3.new(-0.5, -0.5, 0.0), math.Vec3.new(0.5, -0.5, 0.0), math.Vec3.new(0.5, 0.5, 0.0), math.Vec3.new(-0.5, 0.5, 0.0)]
+        normals: Vec.filled(4, math.Vec3.Z)
+        uvs: [[0.0, repeat], [repeat, repeat], [repeat, 0.0], [0.0, 0.0]], order: [0, 1, 2, 0, 2, 3]
+    }
+}
+
+/// Draw an alpha layer using its texture and tint. Instances are composited back to front.
+pub fn Shown.layer(mut s: Shown, mesh: MeshId, texture: TextureId, place: math.Transform, c: Color) {
+    if c.a <= 0.0 { return }
+    let depth = place.translation.sub(s.frame.eye).dot(s.frame.ahead)
+    s.draws.push(Draw { mesh, texture, first: s.instances.len() / INSTANCE_SIZE, count: 1, blend: true, shadow: false, depth })
+    push_mat4(mut s.instances, place.to_mat4())
+    push_vec4(mut s.instances, math.Vec3.new(c.r, c.g, c.b), std.f32.min(c.a, 1.0))
+}
+
+/// Face the viewer, or lie flat on the water for a ripple.
+pub fn Particle.draw(p: Particle, mut s: Shown, plane: MeshId, texture: TextureId, age: f32, flat: bool = false) {
+    if age <= 0.0 || age >= p.lifespan { return }
+    let diameter = p.size + p.growth * age
+    if diameter <= 0.0 { return }
+    let center = p.position(age)
+    let b = math.Vec3.splat(diameter * 0.71)
+    let bounds = Bounds { low: center.sub(b), high: center.add(b) }
+    if !bounds.visible(s.frame.view_proj) { return }
+    let x = if flat { math.Vec3.X } else { s.frame.right.normalize_or_zero() }
+    let y = if flat { math.Vec3.Z.neg() } else { s.frame.up.normalize_or_zero() }
+    let plane_at = math.Transform.from_cols(x.scale(diameter), y.scale(diameter), x.cross(y), center)
+    let t = age / p.lifespan
+    let fade = std.f32.min(1.0, t * 8.0) * (1.0 - t * t)
+    s.layer(plane, texture, plane_at.mul(math.Transform.from_rotation_z(age * p.spin)), p.color.fade(fade))
+}
+
+test "particles fade and expire without drawing shadows or adding empty instances" {
+    let p = Particle { origin: math.Vec3.ZERO, velocity: math.Vec3.Y, acceleration: math.Vec3.Y.scale(-2.0), size: 0.2, growth: 0.3, lifespan: 1.0 }
+    assert p.position(0.5) == math.Vec3.Y.scale(0.25)
+    let shown = Shown { frame: Camera { eye: math.Vec3.Z.scale(5.0) }.frame(1.0) }
+    for age in [-1.0f32, 0.0, 0.5, 1.0, 2.0] { p.draw(mut shown, MeshId { at: 0 }, TextureId { at: 0 }, age) }
+    assert shown.draws.len() == 1 && shown.draws[0].blend && !shown.draws[0].shadow
+    assert shown.instances.len() == INSTANCE_SIZE
+    assert std.f32.from_bits(std.bytes.load_u32_le(shown.instances, 76)) == 0.75
+}

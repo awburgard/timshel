@@ -1,0 +1,28 @@
+/// The same scene through Vulkan and through our own driver, or the emulator.
+namespace demo
+
+/// `--emulate PICTURES out.png` and `--bare PICTURES out.png`. Vulkan's picture goes beside it.
+fn compare(count: u64, path: str, on_gpu: bool, small: bool = false) needs { engine.Drawing, amdgpu.Kernel, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Trouble, bgpu.Error, amdgpu.Error, engine.NotDrawn, std.sys.IoError } {
+    if count == 0 { fail trouble("expected a positive frame count") }
+    let (width, height) = if on_gpu && !small { (1920u32, 1080u32) } else { (333u32, 181u32) }
+    let (theirs, vulkan_times) = engine.play_unseen<Game>(width, height, count, load, turn)?
+    theirs.save_png("$path.vulkan.png")?
+    let ours = if on_gpu {
+        let (picture, times, spent) = engine.play_bare_unseen<Game>(width, height, count, load, turn)?
+        std.sys.Stdio.write_out("Vulkan ${engine.times_text(vulkan_times)}\nours   ${engine.times_text(times)}\n")?
+        for (i, what) in [(0u64, "getting ready"), (1, "drawing"), (2, "  clearing"), (3, "  shadows"), (4, "  picture"), (5, "  mean")] { std.sys.Stdio.write_out("  $what ${engine.times_text([x[i] for x in spent])}\n")? }
+        picture
+    } else { let (plan, shown) = engine.play_planned<Game>(width, height, count, load, turn)?; plan.emulate(shown, width, height)? }
+    ours.save_png(path)?
+    std.sys.Stdio.write_out("${ours.check_rgb(theirs, !on_gpu)?}\n")?
+}
+
+/// For the tools: the code of all shaders, or the registers after the last drawing of a pass.
+fn tell(what: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Trouble, engine.NotDrawn, std.sys.IoError } {
+    let (plan, shown) = engine.play_planned<Game>(1920, 1080, 1, load, turn)?
+    if what == "code" { std.sys.Stdio.write_out(plan.code().listing())?; return }
+    let passes = plan.passes(shown.draws, shown.over, engine.Target { address: 0x5_0000_0000, width: 1920, height: 1080 })
+    let words: Vec<u32> = []
+    if what == "over" { amdgpu.draw(mut words, [passes.last[passes.last.len() - 1].clone()]) } else { amdgpu.draw(mut words, if what == "dark" { passes.dark } else { passes.lit }) }
+    for (g, register, value) in amdgpu.registers_after(words) { std.sys.Stdio.write_out("$g $register $value\n")? }
+}

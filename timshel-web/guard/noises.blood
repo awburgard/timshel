@@ -1,0 +1,37 @@
+/// Noises that are calculated and not recorded.
+namespace guard
+
+priv const TURN: f32 = 6.2831853
+
+// The two physics examples use the same wood and air sounds.
+pub fn thud() -> Vec<f32> { sound.thud() }
+pub fn whoosh() -> Vec<f32> { sound.whoosh() }
+
+/// Something soft was hit.
+pub fn splat() -> Vec<f32> {
+    sound.synthesize(0.5, |t: f32, i: u64| -> f32 { std.f32.sin(TURN * (95.0 * t + 3.0 * (1.0 - sound.fading(t, 0.04)))) * 0.8 * sound.fading(t, 0.07) + (sound.hiss(i / 7) * 0.3 + sound.hiss(i / 2) * 0.12) * sound.fading(t, 0.05) })
+}
+/// Notes one after the other, like bells.
+priv fn melody(notes: [f32], each: f32, half: f32) -> Vec<f32> {
+    let count = notes.len()
+    let all = notes.to_vec()
+    sound.synthesize(each * count.to_f32() + half * 5.0, |t: f32, _i: u64| -> f32 {
+        let sum: f32 = 0.0
+        for n in 0..count {
+            let since = t - each * n.to_f32()
+            if since > 0.0 { sum += (std.f32.sin(TURN * all[n] * since) + 0.3 * std.f32.sin(TURN * all[n] * 2.0 * since)) * 0.28 * sound.fading(since, half) * std.f32.min(1.0, since * 300.0) }
+        }
+        sum
+    })
+}
+pub fn won() -> Vec<f32> { melody([523.25, 659.25, 783.99, 1046.5], 0.1, 0.13) }
+pub fn lost() -> Vec<f32> { melody([311.13, 277.18, 233.08], 0.17, 0.15) }
+
+test "no noise is too loud, and all begin and end in silence" {
+    for x in [thud(), whoosh(), splat(), won(), lost()] {
+        let most: f32 = 0.0
+        for v in x { most = std.f32.max(most, v.abs()) }
+        assert most > 0.15 && most < 1.5
+        assert x[0].abs() < 0.01 && x[x.len() - 1].abs() < 0.01
+    }
+}

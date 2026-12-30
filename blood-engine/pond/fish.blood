@@ -1,0 +1,138 @@
+/// Construction of an original koi in its rest pose. The nose points down +X and the spine bends around Y.
+/// Distances along the body are measured from the lips to the caudal peduncle.
+namespace pond
+
+const SPINE: [f32; 8] = [1.02, 0.49, 0.02, -0.44, -0.88, -1.26, -1.65, -2.02]
+fn joint_origin(i: u64) -> math.Vec3 {
+    if i < 8 { v(SPINE[i], 0.0, 0.0) } else { v(0.55, -0.12, if i == 8 { 0.30 } else { -0.30 }) }
+}
+@derive(Copy) struct Link { a: u8, b: u8 = 0, mix: f32 = 0.0 }
+priv fn spine(x: f32) -> Link {
+    if x >= SPINE[0] { return Link { a: 0 } }
+    for i in 1..8u64 {
+        if x >= SPINE[i] {
+            let u = (SPINE[i - 1] - x) / (SPINE[i - 1] - SPINE[i])
+            return Link { a: (i - 1).to_u8(), b: i.to_u8(), mix: u }
+        }
+    }
+    Link { a: 7 }
+}
+
+@derive(Copy) struct Vertex { p: math.Vec3, uv: [f32; 2], link: Link, n: math.Vec3 = math.Vec3.ZERO }
+struct Fish { points: Vec<Vertex> = [], order: Vec<u32> = [] }
+
+priv fn Fish.triangle(mut f: Fish, a: u64, b: u64, c: u64) {
+    let p = f.points[a].p
+    let n = f.points[b].p.sub(p).cross(f.points[c].p.sub(p))
+    for i in [a, b, c] { f.order.push(i.to_u32()); f.points[i].n = f.points[i].n.add(n) }
+}
+
+/// Join the last rectangular grid. The seam of a closed contour has two UVs but one normal.
+priv fn Fish.grid(mut f: Fish, rows: u64, cols: u64, closed: bool, flip: bool = false) {
+    let start = f.points.len() - (rows + 1) * (cols + 1)
+    for i in 0..rows { for j in 0..cols {
+        let a = start + i * (cols + 1) + j
+        let b = a + cols + 1
+        if flip { f.triangle(a, b, b + 1); f.triangle(a, b + 1, a + 1) }
+        else { f.triangle(a, b + 1, b); f.triangle(a, a + 1, b + 1) }
+    } }
+    if closed {
+        for i in 0..rows + 1 {
+            let a = start + i * (cols + 1)
+            let n = f.points[a].n.add(f.points[a + cols].n)
+            f.points[a].n = n
+            f.points[a + cols].n = n
+        }
+    }
+}
+
+priv fn constant_uv(index: u64) -> [f32; 2] { [(index.to_f32() + 0.5) / 6.0, 0.96] }
+priv fn Fish.round(mut f: Fish, center: math.Vec3, radius: math.Vec3, color: u64) {
+    for i in 0..11u64 { for j in 0..17u64 {
+        let (u, t) = (std.f32.PI * i.to_f32() / 10.0, TAU * j.to_f32() / 16.0)
+        let p = center.add(v(cos(u), sin(u) * sin(t), sin(u) * cos(t)).mul(radius))
+        f.points.push(Vertex { p, uv: constant_uv(color), link: Link { a: 0 } })
+    } }
+    f.grid(10, 16, true)
+}
+
+priv fn body_size(u: f32) -> math.Vec3 {
+    // Width, height and the raised back. Linear sections give the head a flatter slope than the belly.
+    let shape = [
+        v(0.070, 0.058, -0.060), v(0.192, 0.173, -0.030), v(0.260, 0.242, -0.010), v(0.311, 0.302, 0.014)
+        v(0.355, 0.361, 0.026), v(0.370, 0.386, 0.032), v(0.354, 0.386, 0.034), v(0.326, 0.360, 0.031)
+        v(0.288, 0.325, 0.028), v(0.248, 0.287, 0.023), v(0.205, 0.248, 0.016), v(0.164, 0.205, 0.010)
+        v(0.129, 0.166, 0.004), v(0.103, 0.136, 0.0), v(0.086, 0.117, 0.0), v(0.080, 0.112, 0.0), v(0.014, 0.064, 0.0)
+    ]
+    let q = unit(u) * 16.0
+    let i = std.num.min(q.to_u64(), 15)
+    shape[i].lerp(shape[i + 1], q - i.to_f32())
+}
+
+priv fn Fish.body(mut f: Fish) {
+    for i in 0..65u64 { for j in 0..41u64 {
+        let (u, t) = (i.to_f32() / 64.0, j.to_f32() / 40.0)
+        let shape = body_size(u)
+        let angle = (t - 0.25) * TAU
+        let x = 1.33 - u * 2.65
+        let p = v(x, shape.y * sin(angle) + shape.z, shape.x * cos(angle))
+        f.points.push(Vertex { p, uv: [0.02 + u * 0.96, 0.02 + t * 0.645], link: spine(x) })
+    } }
+    f.grid(64, 40, true)
+    // Lips, mouth and paired eyes, each with an iris, pupil and a reflected speck of light.
+    f.round(v(1.319, -0.054, 0.0), v(0.047, 0.058, 0.100), 3)
+    f.round(v(1.358, -0.054, 0.0), v(0.012, 0.017, 0.067), 4)
+    for side in [-1.0f32, 1.0] {
+        f.round(v(1.016, 0.057, side * 0.235), v(0.082, 0.082, 0.054), 0)
+        f.round(v(1.027, 0.062, side * 0.250), v(0.070, 0.070, 0.048), 1)
+        f.round(v(1.039, 0.069, side * 0.263), v(0.051, 0.052, 0.045), 0)
+        f.round(v(1.057, 0.091, side * 0.298), v(0.014, 0.014, 0.010), 2)
+        for i in 0..13u64 { for j in 0..7u64 {
+            let (u, a) = (i.to_f32() / 12.0, j.to_f32() * TAU / 6.0)
+            let r = 0.013 * (1.0 - 0.85 * u)
+            let p = v(1.317 - 0.226 * u, -0.089 - 0.142 * sin(u * 1.88) + r * sin(a), side * (0.065 + 0.20 * u) + r * cos(a))
+            f.points.push(Vertex { p, uv: constant_uv(5), link: Link { a: 0 } })
+        } }
+        f.grid(12, 6, true)
+    }
+}
+
+priv fn Fish.fin(mut f: Fish, kind: u64, side: f32) {
+    // A folded sheet with a soft scalloped edge. Reverse the normals on the far side.
+    for back in [false, true] {
+        for i in 0..13u64 { for j in 0..33u64 {
+            let (u, a) = (i.to_f32() / 12.0, j.to_f32() / 32.0)
+            let t = a * 2.0 - 1.0
+            let ripple = 0.006 * cos(a * TAU * 7.0) * u * u
+            let p = if kind == 0 {
+                // Forked tail with two slightly asymmetric lobes.
+                let x = -1.13 - u * (0.49 + 0.52 * sin((t * t + 0.003).sqrt() * 2.08) + ripple)
+                v(x, t * (0.085 + u * 0.54) * (1.0 + t * 0.09), u * (0.075 * sin(t * 3.4 + u * 2.2) + ripple))
+            } else if kind == 1 {
+                // Dorsal fin.
+                let s = 0.32 + 0.45 * a
+                let h = body_size(s)
+                v(1.33 - s * 2.65 - 0.20 * u, h.z + h.y - 0.054 + u * (0.063 + 0.23 * sin(std.f32.PI * (1.0 - square(1.0 - a))) + ripple), 0.047 * u * sin(a * 6.0))
+            } else {
+                let big = kind == 2
+                let width: f32 = if big { 1.0 } else { 0.61 }
+                let d = u * width * (0.63 + 0.37 * sin(a * std.f32.PI) + ripple)
+                let origin = if big { v(0.59, -0.13, side * 0.258) } else { v(-0.10, -0.225, side * 0.115) }
+                origin.add(v(-a * 0.15 - (0.17 + 0.56 * a) * d, -0.22 * d + 0.075 * u * sin(a * 4.2) + ripple, side * d * (0.70 - a * 0.39)))
+            }
+            let link = if kind == 2 { Link { a: if side > 0.0 { 8 } else { 9 } } } else { spine(p.x) }
+            f.points.push(Vertex { p, uv: [0.02 + 0.96 * u, 0.70 + 0.19 * a], link })
+        } }
+        f.grid(12, 32, false, back)
+    }
+}
+
+fn koi() -> Fish {
+    let f = Fish {}
+    f.body()
+    f.fin(0, 0.0)
+    f.fin(1, 0.0)
+    for side in [-1.0f32, 1.0] { f.fin(2, side); f.fin(3, side) }
+    for p in mut f.points { p.n = p.n.try_normalize() ?? math.Vec3.Y }
+    f
+}

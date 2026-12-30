@@ -1,0 +1,179 @@
+/// The pond uses the same callbacks for the live window, reference pictures and deterministic film.
+namespace pond
+
+const NAME: str = "Koi Pond"
+const MODEL: str = "assets/koi.glb"
+const MOVIE: u64 = 720
+const SCHOOL: u64 = 3
+
+pub struct Trouble { pub message: str }
+fn problem(message: str) -> Trouble { Trouble { message: message.clone() } }
+
+struct Game {
+    koi: engine.Scene
+    floor: engine.MeshId
+    tiles: engine.TextureId
+    skins: [Option<engine.TextureId>; 3]
+    water: Water
+    palette: Vec<Brush>
+    file: engine.LevelFile
+    editor: engine.Editor
+    font: engine.Font
+    seconds: f32 = 0.0
+    paused: bool = false
+    fast: bool = false
+    dart: f32 = 0.0
+    orbit: f32 = 0.0
+    tilt: f32 = 0.0
+    zoom: f32 = 1.0
+}
+
+fn load(mut assets: engine.Assets) -> Game needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let font = try { assets.lettering()? } catch { engine.BadModel { why } => fail problem(why) }
+    assets.local_lights = !assets.woodcut
+    let file = try { std.sys.Fs.read(MODEL)? } catch { _ => fail problem("can't read $MODEL") }
+    let fish = try { assets.add_glb(file)? } catch { engine.BadModel { why } => fail problem("$MODEL, $why") }
+    if fish.clip_count() < 2 { fail problem("the koi needs its Swim and Dart clips") }
+    let floor = assets.add_model(engine.Model.plane(if assets.woodcut { 3.0 } else { 5.0 }))
+    let tiles = assets.add_material(if assets.woodcut { print_water(true) } else { water_paint(true) })
+    let skins: [Option<engine.TextureId>;3] = if assets.woodcut {
+        [.Some(assets.add_material(fish_ink(0))),.Some(assets.add_material(fish_ink(1))),.Some(assets.add_material(fish_ink(2)))]
+    } else {
+        [.None,.Some(assets.add_material(engine.Material.plain(fish_paint(1),0.41,0.08))),.Some(assets.add_material(engine.Material.plain(fish_paint(2),0.39)))]
+    }
+    // A garden must still fit when every actor and particle comes into view.
+    let reserved = SCHOOL * fish.instance_count() + 1 + SHEETS + BUBBLES + RIPPLES
+    if reserved > engine.MOST_INSTANCES { fail problem("the school is too large for the pond") }
+    let path = std.sys.Env.var("TIMSHEL_POND") ?? "assets/pond.json"
+    let level = try { engine.LevelFile.open(path, PALETTE, engine.MOST_INSTANCES - reserved)? } catch { engine.BadModel { why } => fail problem(why) }
+    let editor = engine.Editor.new([
+        engine.Object { asset: "lily", x: 0.0, y: 0.93, z: 0.0, scale: 0.44 }
+        engine.Object { asset: "pad", x: 0.0, y: 0.87, z: 0.0, scale: 0.54 }
+        engine.Object { asset: "stone", x: 0.0, y: -1.08, z: 0.0, scale: 0.32 }
+    ])
+    Game { koi: move fish, floor, tiles, skins, water: Water.load(mut assets), palette: garden(mut assets), file: move level, font: move font, editor: move editor }
+}
+
+priv fn camera(g: Game) -> engine.Camera {
+    let a = g.seconds * TAU / 12.0
+    let view_ = engine.Camera { eye: math.Vec3.ZERO, yaw: g.orbit - 0.09 + 0.105 * sin(a), pitch: std.num.clamp(g.tilt - 1.15 + 0.113 * cos(a), -1.56, -0.18) }
+    view_.eye = v(0.0, 0.0, 0.0).sub(view_.forward().scale(g.zoom * (5.3 + 0.14 * sin(a))))
+    view_
+}
+
+fn still(g: Game, t: engine.Turn, hint: str = "") -> engine.Shown fails { Trouble } {
+    let frame = camera(g).frame(t.width.to_f32() / t.height.to_f32(), math.Vec3.ZERO, 6.5)
+    let angle = g.seconds * TAU / 12.0
+    frame.lamps = [engine.Lamp { position: v(1.1, 1.3, -1.2 + 0.6 * cos(angle)), color: v(0.11, 1.8, 1.85), radius: 3.6 }, engine.Lamp { position: v(-1.3 + 0.6 * sin(angle), 1.2, 0.68), color: v(1.3, 0.6, 0.16), radius: 4.2 }]
+    frame.fog_color = v(0.007, 0.063, 0.081)
+    frame.fog_density = 0.024
+    frame.shadow_strength = if g.font.printed() { 0.218 } else { 0.61 }
+    let shown = engine.Shown { frame }
+    decor(g.palette, g.file.level, mut shown, angle, g.editor.selection(g.file.level),g.font.printed())
+    for i in 0..SCHOOL {
+        let p = swim(g.seconds + i.to_f32() * 0.61, g.dart)
+        let skin = g.skins[i]
+        try { let _ = g.koi.draw(mut shown, path(i, g.seconds), p, math.Vec3.ONE, true, skin)? } catch { engine.BadModel { why } => fail problem(why) }
+    }
+    shown.draws.push(engine.Draw { mesh: g.floor, texture: g.tiles, first: shown.instances.len() / engine.INSTANCE_SIZE, count: 1 })
+    engine.push_instance(mut shown.instances, math.Mat4.from_scale_rotation_translation(math.Vec3.splat(35.0), math.Quat.from_rotation_x(-std.f32.PI * 0.5), v(0.0, -1.22, 0.0)), math.Vec3.ONE)
+    g.water.draw(mut shown, g.seconds)
+    if g.editor.active {
+        let o = engine.Overlay.new(t.width, t.height)
+        g.editor.draw(g.file, frame, mut o, g.font, hint)
+        shown.over = o.bytes
+    } else if g.font.printed() {
+        let o = engine.Overlay.new(t.width,t.height)
+        o.masthead(g.font,NAME,if g.paused { "Paused" } else if g.fast { "Dart" } else { "" })
+        shown.over = o.bytes
+    }
+    shown
+}
+
+fn play(mut g: Game, t: engine.Turn) -> Option<engine.Shown> needs { std.sys.Fs } fails { Trouble } {
+    respond(mut g, t, "")?
+}
+
+fn respond(mut g: Game, t: engine.Turn, hint: str) -> Option<engine.Shown> needs { std.sys.Fs } fails { Trouble } {
+    let view_ = camera(g).frame(t.width.to_f32() / t.height.to_f32())
+    if g.editor.turn(mut g.file, t, view_) { return .Some(still(g, t, hint)?) }
+    if t.input.back { return .None }
+    if t.input.confirm { g.paused = !g.paused }
+    if t.input.fire { g.fast = !g.fast }
+    let dt = std.num.min(t.elapsed, 100_000_000).to_f32() / 1.0e9
+    g.orbit += t.input.look[0] + t.input.walk[0] * dt
+    g.tilt = std.num.clamp(g.tilt - t.input.look[1], -1.3, 0.6)
+    g.zoom = std.num.clamp(g.zoom - t.input.walk[2] * dt, 0.48, 2.4)
+    if !g.paused {
+        g.dart = unit(g.dart + dt * (if g.fast { 3.5f32 } else { -2.5f32 }))
+        g.seconds += dt * (1.0 + 0.8 * smooth(g.dart))
+        if g.seconds >= 12.0 { g.seconds -= 12.0 }
+    }
+    if t.input.reset { g.seconds = 0.0; g.orbit = 0.0; g.tilt = 0.0; g.zoom = 1.0; g.fast = false; g.dart = 0.0 }
+    .Some(still(g, t)?)
+}
+
+/// A shot can seek straight to a frame without playing the preceding frames.
+priv fn shot(mut g: Game, t: engine.Turn) -> Option<engine.Shown> needs { std.sys.Env } fails { Trouble } {
+    let args = std.os.args()
+    let n = try { std.num.parse_u64(args[1])? } catch { _ => fail problem("a shot needs a frame number") }
+    g.seconds = (n % MOVIE).to_f32() / 60.0
+    .Some(still(g, t)?)
+}
+
+priv fn roll(mut g: Game, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    let shown = still(g, t)?
+    g.seconds = (std.f32.round(g.seconds * 60.0 + 1.0).to_u64() % MOVIE).to_f32() / 60.0
+    .Some(move shown)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, sound.Kernel, amdgpu.Kernel, systole_pad.Drivers, engine.Reel, std.Log.Null } {
+        let args = std.os.args()
+        let usage = "usage: pond [--portable | --native | --film COUNT | --film-editor | --timings COUNT | --vulkan|--shot|--emulate|--compare FRAME out.png]"
+        let why = try {
+            if args.len() == 1 && args[0] == "--native" { engine.play_direct<Game>("Timshel / $NAME", load, play)? }
+            else if args.len() == 1 && args[0] == "--code" {
+                let (plan, _) = engine.play_planned<Game>(1920, 1080, 1, load, roll)?
+                std.sys.Stdio.write_out(plan.code().listing())?
+            }
+            else if args.len() == 0 || args.len() == 1 && args[0] == "--portable" { engine.play<Game>("Timshel / $NAME", load, play)? }
+            else if args.len() == 2 && args[0] == "--timings" {
+                let report = engine.benchmark<Game>(NAME, std.num.parse_u64(args[1])?, load, roll)?
+                std.sys.Stdio.write_out("$report\n")?
+            }
+            else if args.len() == 1 && args[0] == "--film-editor" { engine.film<Tour>(1920, 1080, TOUR_FRAMES, load_tour, tour)? }
+            else if args.len() == 2 && args[0] == "--film" { engine.film<Game>(1920, 1080, std.num.parse_u64(args[1])?, load, roll)? }
+            else if args.len() == 3 {
+                let (mode, file) = (args[0].clone(), args[2].clone())
+                let (w, h) = if mode == "--emulate" { (333u32, 181u32) } else { (1920u32, 1080u32) }
+                if mode == "--vulkan" { engine.play_unseen<Game>(w, h, 1, load, shot)?.0.save_png(file)? }
+                else if mode == "--shot" || mode == "--compare" || mode == "--emulate" {
+                    let picture = if mode == "--emulate" {
+                        let (plan, shown) = engine.play_planned<Game>(w, h, 1, load, shot)?
+                        plan.emulate(shown, w, h)?
+                    } else { engine.play_bare_unseen<Game>(w, h, 1, load, shot)?.0 }
+                    picture.save_png(file)?
+                    if mode != "--shot" {
+                        let theirs = engine.play_unseen<Game>(w, h, 1, load, shot)?.0
+                        theirs.save_png("$file.vulkan.png")?
+                        let report = picture.check_rgb(theirs, mode == "--emulate")?
+                        std.sys.Stdio.write_out("$report\n")?
+                    }
+                } else { fail problem(usage) }
+            } else { fail problem(usage) }
+            return 0
+        } catch {
+            Trouble { message } => message
+            bgpu.Error { message, .. } => message
+            bgpu_window.Error { message } => message
+            wayland.Error { message } => message
+            amdgpu.Error { message, code } => "$message (error $code)"
+            engine.NoWindow { message } => message
+            engine.NotDrawn { message } => message
+            _ => usage
+        }
+        std.sys.Stdio.eprintln(why)
+        1
+    } }
+}

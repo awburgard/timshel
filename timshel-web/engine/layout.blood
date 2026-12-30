@@ -1,0 +1,8 @@
+namespace engine
+pub struct Material { pub color: Picture, pub surface: Picture }
+const CORNER_SIZE: u64 = 48
+pub fn push_f32(mut out: Vec<u8>, x: f32) { out.push_u32_le(x.to_bits()) }
+pub fn push_vec4(mut out: Vec<u8>, v: math.Vec3, w: f32) { push_f32(mut out, v.x); push_f32(mut out, v.y); push_f32(mut out, v.z); push_f32(mut out, w) }
+pub fn push_mat4(mut out: Vec<u8>, m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { push_f32(mut out, c.x); push_f32(mut out, c.y); push_f32(mut out, c.z); push_f32(mut out, c.w) }
+}

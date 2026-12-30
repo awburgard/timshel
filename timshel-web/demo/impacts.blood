@@ -1,0 +1,25 @@
+namespace demo
+
+/// Bound the cost even when a slow frame includes several physics steps.
+pub fn World.impacts(w: World, mut hits: Vec<bbox3d.ContactHitEvent>) {
+    for hit in w.sim.contact_hit_events() {
+        if hits.len()<4 { hits.push(hit); continue }
+        let weakest = 0u64
+        for i in 1..4u64 {
+            if hits[i].approach_speed<hits[weakest].approach_speed { weakest = i }
+        }
+        if hit.approach_speed>hits[weakest].approach_speed { hits[weakest] = hit }
+    }
+}
+
+test "an avalanche keeps at most four impacts across catch-up steps" {
+    let w = World.new(engine.Model.cuboid(math.Vec3.splat(0.5)),30)?
+    let hits: Vec<bbox3d.ContactHitEvent> = []
+    for i in 0..125u64 {
+        w.step()?
+        w.impacts(mut hits)
+        if i<20 { assert hits.is_empty() }
+        assert hits.len()<=4
+    }
+    assert hits.len()==4
+}

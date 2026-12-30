@@ -1,0 +1,32 @@
+/// Procedural effects shared by the games. All samples use the mixer's rate.
+namespace sound
+
+priv const TURN: f32 = 6.2831853
+/// The same noise every time, from -1 to 1.
+@overflow(wrap) pub fn hiss(i: u64) -> f32 { let h = i * 747796405 + 2891336453; let h = ((h >> ((h >> 28 & 15) + 4)) ^ h) * 277803737; ((h >> 22 ^ h) & 0xFFFF).to_f32() / 32768.0 - 1.0 }
+pub fn fading(t: f32, half: f32) -> f32 { std.f32.exp2(-t / half) }
+/// So many moments, each from its time in seconds and its number. It begins and ends without a click.
+pub fn synthesize(seconds: f32, at: (f32, u64) -> f32) -> Vec<f32> requires seconds >= 0.0 {
+    let count = (seconds * RATE.to_f32()).to_u64()
+    [at(i.to_f32() / RATE.to_f32(), i) * std.f32.min(1.0, std.num.min(i, count - 1 - i).to_f32() / 40.0) for i in 0..count]
+}
+
+/// Wood on something hard: a few tones that fade at once, and a knock.
+pub fn thud() -> Vec<f32> {
+    synthesize(0.32, |t: f32, i: u64| -> f32 {
+        let sum: f32 = 0.0
+        for (tone, loud, half) in [(128.0f32, 0.55f32, 0.045f32), (231.0, 0.35, 0.03), (415.0, 0.22, 0.018), (760.0, 0.1, 0.01)] { sum += std.f32.sin(TURN * tone * t) * loud * fading(t, half) }
+        sum + (hiss(i) + hiss(i / 3)) * 0.22 * fading(t, 0.006)
+    })
+}
+/// Air around something that was thrown: soft noise that swells and goes.
+pub fn whoosh() -> Vec<f32> {
+    let low: f32 = 0.0
+    let out: Vec<f32> = []
+    for i in 0..(RATE * 3 / 10) {
+        let t = i.to_f32() / (RATE * 3 / 10).to_f32()
+        low += (hiss(i) - low) * (0.05 + 0.1 * (1.0 - t))
+        out.push(low * std.f32.sin(TURN * 0.5 * t) * 1.3)
+    }
+    out
+}

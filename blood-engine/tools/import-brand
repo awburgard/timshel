@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Refresh the desktop artwork from a Timshel site build. Work only on copies.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+src=$(realpath "${1:-$root/../timshel-web}")
+cd "$root"
+stage=$(mktemp -d assets/.brand.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+for face in TimshelAlder TimshelBlackthorn; do
+    cp -- "$src/assets/$face.woff2" "$stage/"
+    (cd "$stage" && woff2_decompress "$face.woff2")
+    test -s "$stage/$face.ttf"
+done
+rsvg-convert -w 160 -h 160 -b '#f8f7f2' "$src/proofs/Seal.svg" > "$stage/seal.png"
+# The ridge wraps around a cylinder in the games. Precompress the sun in
+# the horizontal direction so it appears round again after projection.
+sed '0,/^<path fill="#c5311a" d="M1112\.5 21 .*\/>$/s//<ellipse fill="#c5311a" cx="1112.5" cy="103.5" rx="50" ry="82.5"\/>/' \
+    "$src/proofs/Valley.svg" > "$stage/valley.svg"
+grep -Fq '<ellipse fill="#c5311a" cx="1112.5" cy="103.5" rx="50" ry="82.5"/>' "$stage/valley.svg" || {
+    echo "Valley.svg has a different sun. Check its projection before refreshing the artwork." >&2
+    exit 1
+}
+rsvg-convert -w 3072 -b '#f8f7f2' "$stage/valley.svg" |
+    magick - -crop 3072x1024+0+0 +repage -strip "$stage/valley.png"
+[[ $(magick identify -format '%wx%h' "$stage/seal.png") == 160x160 ]]
+[[ $(magick identify -format '%wx%h' "$stage/valley.png") == 3072x1024 ]]
+mkdir -p assets/timshel
+for item in "$stage"/*.{ttf,png}; do
+    if ! cmp -s "$item" "assets/timshel/${item##*/}"; then mv -- "$item" assets/timshel/; fi
+done
+echo "Timshel typefaces, seal and valley are up to date."

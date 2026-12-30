@@ -1,0 +1,103 @@
+/// Turns window events and the first gamepad into what the player wants.
+namespace engine
+
+@derive(Copy) priv struct Held { forward: bool = false, back: bool = false, left: bool = false, right: bool = false, up: bool = false, down: bool = false, button: bool = false }
+
+/// What stays from frame to frame.
+pub struct Controls { priv held: Held = Held {}, priv next: Input = Input {}, priv pad: systole_pad.Pad = systole_pad.Pad {} }
+
+priv const MOUSE_SPEED: f32 = 0.0025
+priv const STICK_SPEED: f32 = 0.04
+priv const FIRE_BUTTON: u64 = 5
+priv const START_BUTTON: u64 = 9
+/// What the buttons of a gamepad do in menus.
+priv const CONFIRM_BUTTON: u64 = 0
+priv const BACK_BUTTON: u64 = 8
+priv const UP_BUTTON: u64 = 12
+priv const DOWN_BUTTON: u64 = 13
+
+pub fn Controls.hear(mut c: Controls, e: bgpu_window.Event) {
+    match e {
+        .Key { key, pressed } => match key {
+            .Char(87) => { c.held.forward = pressed; if pressed { c.next.up = true } }
+            .Char(83) => { c.held.back = pressed; if pressed { c.next.down = true } }
+            .Char(65) => c.held.left = pressed
+            .Char(68) => c.held.right = pressed
+            .Space => c.held.up = pressed
+            .Shift => c.held.down = pressed
+            .Char(82) => if pressed { c.next.reset = true }
+            .Char(70) => if pressed { c.next.fire = true }
+            .Tab => if pressed { c.next.edit = true }
+            .Left => if pressed { c.next.previous = true }
+            .Right => if pressed { c.next.next = true }
+            .Char(80) => if pressed { c.next.save = true }
+            .Char(78) => if pressed { c.next.duplicate = true }
+            .Backspace => if pressed { c.next.delete = true }
+            .Char(81) => if pressed { c.next.smaller = true }
+            .Char(69) => if pressed { c.next.larger = true }
+            .Char(90) => if pressed { c.next.undo = true }
+            .Char(89) => if pressed { c.next.redo = true }
+            .Char(number) => if pressed && number >= 49 && number <= 57 { c.next.place = .Some(number.to_u64() - 49) }
+            .Up => if pressed { c.next.up = true }
+            .Down => if pressed { c.next.down = true }
+            .Enter => if pressed { c.next.confirm = true }
+            .Escape => if pressed { c.next.back = true }
+            _ => {}
+        }
+        .MouseTurned { x, y } => { c.next.look[0] += x * MOUSE_SPEED; c.next.look[1] += y * MOUSE_SPEED; c.next.moved[0] += x; c.next.moved[1] += y }
+        .MouseButton { button: _, pressed } => { c.held.button = pressed; if pressed { c.next.fire = true } }
+        .CloseRequested => c.next.quit = true
+        _ => {}
+    }
+}
+
+priv fn axis(plus: bool, minus: bool) -> f32 { (if plus { 1.0f32 } else { 0.0f32 }) - (if minus { 1.0f32 } else { 0.0f32 }) }
+priv fn stick(x: f64) -> f32 { if x.abs() < 0.15 { 0.0 } else { x.to_f32() } }
+
+priv fn pushed(now: systole_pad.Pad, before: systole_pad.Pad, button: u64) -> bool { now.buttons[button] > 0.5 && before.buttons[button] <= 0.5 }
+
+/// The input since the last call.
+pub fn Controls.take(mut c: Controls, pads: Vec<systole_pad.Pad>) -> Input {
+    let i = c.next
+    c.next = Input {}
+    i.held = c.held.button
+    i.walk = [axis(c.held.right, c.held.left), axis(c.held.up, c.held.down), axis(c.held.forward, c.held.back)]
+    let pad = if pads.len() > 0 { pads[0] } else { systole_pad.Pad {} }
+    i.walk[0] = std.num.clamp(i.walk[0] + stick(pad.axes[0]), -1.0, 1.0)
+    i.walk[2] = std.num.clamp(i.walk[2] - stick(pad.axes[1]), -1.0, 1.0)
+    i.look[0] += stick(pad.axes[2]) * STICK_SPEED
+    i.look[1] += stick(pad.axes[3]) * STICK_SPEED
+    let was = c.pad
+    if pushed(pad, was, FIRE_BUTTON) { i.fire = true }
+    if pushed(pad, was, START_BUTTON) { i.reset = true }
+    if pushed(pad, was, CONFIRM_BUTTON) { i.confirm = true }
+    if pushed(pad, was, BACK_BUTTON) { i.back = true }
+    if pushed(pad, was, UP_BUTTON) { i.up = true }
+    if pushed(pad, was, DOWN_BUTTON) { i.down = true }
+    c.pad = pad
+    i
+}
+
+test "keys are held and clicks count once" {
+    let c = Controls {}
+    c.hear(.Key { key: .Char(87), pressed: true })
+    c.hear(.MouseButton { button: .Left, pressed: true })
+    let a = c.take([])
+    assert a.walk[2] == 1.0 && a.fire
+    let b = c.take([])
+    assert b.walk[2] == 1.0 && !b.fire && b.held
+    c.hear(.MouseButton { button: .Left, pressed: false })
+    c.hear(.Key { key: .Char(50), pressed: true })
+    let released = c.take([])
+    assert !released.held && released.place == .Some(1) && c.take([]).place is .None
+    c.hear(.Key { key: .Char(87), pressed: false })
+    assert c.take([]).walk[2] == 0.0
+}
+
+test "a held pad button fires once" {
+    let c = Controls {}
+    let pad = systole_pad.Pad {}
+    pad.buttons[FIRE_BUTTON] = 1.0
+    assert c.take([pad]).fire
+    assert !c.take([pad]).fire
+}

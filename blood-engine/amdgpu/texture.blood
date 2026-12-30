@@ -1,0 +1,63 @@
+/// Pictures that shaders read, 4 bytes for each pixel with red first, in sRGB if they are `is_bright` and otherwise as plain numbers. Rows follow each other, as the CPU writes them.
+namespace amdgpu
+
+@derive(Copy) pub struct Texture { pub address: u64, pub width: u32, pub height: u32, pub levels: u32, pub is_bright: bool = true }
+/// Where one of the smaller copies is, in bytes from the start, and how many bytes from row to row.
+@derive(Copy, Eq, Show) pub struct Level { pub start: u64, pub stride: u64, pub width: u32, pub height: u32 }
+
+/// All levels, the largest first, and how much memory they take. In memory the smallest comes first, and rows are a multiple of 256
+/// bytes, as `Gfx11Lib::HwlComputeSurfaceInfoLinear` of Mesa has it. Room is made for halves that are rounded up, though levels are seen with
+/// halves that are rounded down.
+pub fn texture_levels(width: u32, height: u32, levels: u32) -> (Vec<Level>, u64) requires width > 0 && height > 0 && width <= 16384 && height <= 16384 && levels > 0 && levels <= 15 {
+    let out: Vec<Level> = Vec.filled(levels.to_u64(), Level { start: 0, stride: 0, width: 0, height: 0 })
+    let start: u64 = 0
+    for i in 0..levels {
+        let n = levels - 1 - i
+        let (w, h) = (std.num.max(width >> n, 1), std.num.max(height >> n, 1))
+        let up = (1u32 << n) - 1
+        let stride = ((((width + up) >> n) + 63) / 64 * 64 * 4).to_u64()
+        out[n.to_u64()] = Level { start, stride, width: w, height: h }
+        start += stride * ((height + up) >> n).to_u64()
+    }
+    (out, start)
+}
+
+const SRGB8: u32 = 0x42
+const PLAIN8: u32 = 0x2A
+
+/// Describes a texture to a shader: `T#`, as in `ac_build_gfx10_texture_descriptor` of Mesa.
+pub fn Texture.description(t: Texture) -> [u32; 8] requires t.address % 256 == 0 && t.address >> 48 == 0 && t.width > 0 && t.height > 0 && t.levels > 0 && t.levels <= 15 {
+    let (w, h, last) = (t.width - 1, t.height - 1, t.levels - 1)
+    [
+        (t.address >> 8).to_u32(), (t.address >> 40).to_u32() | last << 16 | (if t.is_bright { SRGB8 } else { PLAIN8 }) << 20 | (w & 3) << 30, w >> 2 | h << 14
+        // Red, green, blue and alpha in that order, all levels, rows that follow each other, and two directions.
+        0xFAC | last << 16 | 9 << 28, 0, 0x0040_0000, 0, 0
+    ]
+}
+
+/// Describes how a texture is read between its pixels: `S#`. It repeats, and mixes pixels and levels. If it is `sharp`, up to 8 places
+/// are mixed where the texture is seen at an angle.
+pub fn sampler_description(sharp: bool) -> [u32; 4] { if sharp { [0x0861_0680, 0x09F0_0000, 0x08F0_0000, 0] } else { [0x0800_0080, 0x00F0_0000, 0x0850_0000, 0] } }
+
+test "a texture is described as Mesa does it, but for its rows" {
+    let d = Texture { address: 0x8001_0068_1000, width: 64, height: 32, levels: 7 }.description()
+    // Mesa has blocks there: mode 22 in word 3.
+    assert d == [0x0100_6810, 0xC426_0080, 0x0007_C00F, 0x9166_0FAC & ~(31u32 << 20), 0, 0x0040_0000, 0, 0]
+}
+
+test "plain numbers have a format of their own, as in a recording of Mesa" {
+    assert Texture { address: 0x1_0000_0000, width: 4, height: 4, levels: 1, is_bright: false }.description()[1] == 0xC2A0_0000
+}
+
+test "the smallest level comes first" {
+    let (levels, size) = texture_levels(100, 3, 3)
+    assert levels == [Level { start: 768, stride: 512, width: 100, height: 3 }, Level { start: 256, stride: 256, width: 50, height: 1 }, Level { start: 0, stride: 256, width: 25, height: 1 }]
+    assert size == 2304
+}
+
+test "halves are rounded up in memory" {
+    // 5 rows above 3, 2 and 1 of them.
+    let (levels, size) = texture_levels(65, 5, 4)
+    assert levels[0].start == 6 * 256 && levels[0].stride == 512 && size == 6 * 256 + 5 * 512
+    assert levels[1] == Level { start: 3 * 256, stride: 256, width: 32, height: 2 }
+}

@@ -1,0 +1,21 @@
+* text=auto
+*.blood text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.md text eol=lf
+dev text eol=lf
+**/tools/* text eol=lf
+*.glb binary
+*.mp4 binary
+*.webp binary
+*.gif binary
+*.jpg binary
+*.png binary
+*.ttf binary
+*.woff2 binary
+*.vectorcraft binary linguist-generated
+# Keep upstream formatting in imported code and license texts.
+blood-engine/assets/fonts/OFL.txt -whitespace
+blood-engine/third_party/** linguist-vendored -whitespace
+timshel-web/vendor/** linguist-vendored -whitespace
+blood-engine/reference/recorded*.txt linguist-generated

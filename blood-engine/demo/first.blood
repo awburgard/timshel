@@ -1,0 +1,60 @@
+/// First contact with the GPU, without Vulkan: `first ask | nothing | write | fill`. Each step does a little more than the one before.
+namespace demo.first
+
+priv const COMMANDS_AT: u64 = 0x1_0000_0000
+priv const DATA_AT: u64 = 0x1_0100_0000
+priv const MEBIBYTE: u64 = 1 << 20
+/// What the memory has in it before, so that everything the GPU changed can be told.
+priv const BEFORE: u32 = 0xCAFE_DEAD
+priv const AFTER: u32 = 0xB100_D001
+
+/// Checks that exactly the words from `start` to `end` were changed.
+priv fn verdict(words: Vec<u32>, start: u64, end: u64) -> str {
+    let (missing, stray) = (0u64, 0u64)
+    for i in 0..words.len() {
+        if i >= start && i < end { if words[i] != AFTER { missing += 1 } } else if words[i] != BEFORE { stray += 1 }
+    }
+    if missing == 0 && stray == 0 { "ok: ${end - start} words written, ${words.len() - (end - start)} around them untouched" } else { "WRONG: $missing words missing, $stray changed that should not be" }
+}
+
+priv fn go(step: str) -> str needs { amdgpu.Kernel } fails { amdgpu.Error } {
+    let gpu = amdgpu.Gpu.open()?
+    defer gpu.close()
+    let f = gpu.facts()?
+    let (compute, copy) = (gpu.engine_facts(.Compute)?, gpu.engine_facts(.Copy)?)
+    if step == "ask" {
+        return "family ${f.family}, ${f.compute_units} compute units, addresses ${f.first_address} to ${f.last_address}\ncompute engine ${compute.major}.${compute.minor}: rings ${compute.rings}, commands at ${compute.start_alignment}, size ${compute.size_alignment}\ncopy engine ${copy.major}.${copy.minor}: rings ${copy.rings}, commands at ${copy.start_alignment}, size ${copy.size_alignment}"
+    }
+    // The commands are only known to be right for this generation.
+    if f.family != 150 || compute.major != 11 || copy.major != 6 { return "WRONG: this GPU is of another generation" }
+    let commands = gpu.allocate_both(4096, COMMANDS_AT)?
+    defer gpu.free_both(commands)
+    let data = gpu.allocate_both(2 * MEBIBYTE, DATA_AT)?
+    defer gpu.free_both(data)
+    data.write(Vec.filled(data.size / 4, BEFORE))
+    let q = gpu.open_queue()?
+    defer q.close()
+    let words: Vec<u32> = []
+    let (engine, start, end): (amdgpu.Engine, u64, u64) = match step {
+        "nothing" => (.Compute, 0, 0)
+        "write" => { amdgpu.write_word(mut words, data.gpu + 256, AFTER); (.Compute, 64, 65) }
+        // Half of it, in the middle.
+        "fill" => { amdgpu.fill(mut words, data.gpu + MEBIBYTE / 2, MEBIBYTE, AFTER); (.Copy, MEBIBYTE / 8, MEBIBYTE / 8 + MEBIBYTE / 4) }
+        _ => { return "usage: first ask | nothing | write | fill" }
+    }
+    let began = std.perf.now_ns()
+    let outcome = q.run(engine, words, commands, [data.memory])?
+    let took = (std.perf.now_ns() - began) / 1000
+    if q.was_reset()? { return "WRONG: the GPU was reset" }
+    if outcome is .TimedOut { return "WRONG: the GPU did not finish in time" }
+    "${verdict(data.read(), start, end)}, $took us"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    provide { amdgpu.Kernel } {
+        let said = try { go(if args.len() == 1 { args[0] } else { "" })? } catch { amdgpu.Error { message, code } => "WRONG: $message (error $code)" }
+        std.sys.Stdio.eprintln(said)
+        if said.starts_with("WRONG") { 1 } else { 0 }
+    }
+}

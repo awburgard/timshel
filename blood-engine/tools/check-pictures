@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Compare both renderers against the same deterministic scenes. Keep failures for inspection.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=build/pictures
+mkdir -p "$out"
+
+check() {
+    echo "Checking $*"
+    timeout 90 "$@"
+}
+
+# Start with CPU emulation and a Vulkan reference before any direct submissions.
+check build/demo --emulate 5 "$out/demo-cpu.png"
+check build/guard --emulate 1 "$out/title-cpu.png" title
+check build/pond --emulate 165 "$out/pond-cpu.png"
+
+# One odd-sized frame first, then full-resolution shots with and without overlays.
+check build/demo --check-small 1 "$out/demo-small.png"
+check build/demo --bare 1 "$out/demo-first.png"
+check build/guard --compare 1 "$out/title.png" title
+for frame in 0 165 340; do
+    check build/pond --compare "$frame" "$out/pond-$frame.png"
+done
+check build/guard --compare 40 "$out/guard.png"
+check build/guard --compare 92 "$out/guard92.png"
+check build/guard --compare 3 "$out/paused.png" paused
+check build/demo --bare 200 "$out/demo.png"

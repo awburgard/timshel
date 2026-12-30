@@ -1,0 +1,42 @@
+/// Ink and paper shared by the native koi and the browser study. Packed RGBA
+/// goes straight into the renderer's texture or a WebAssembly pixel buffer.
+namespace engine
+
+priv const LIGHT_PAPER: u32 = 0xFFF2F7F8
+priv const CHARCOAL: u32 = 0xFF1B1F20
+priv const RUSSET: u32 = 0xFF1528AC
+priv const VERMILION: u32 = 0xFF1A31C5
+
+priv fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+pub fn koi_ink(u: f32, v: f32, r: u8, g: u8, style: u64 = 0) -> u32 {
+    if v > 0.91 { return if r < 130 { CHARCOAL } else if g < 175 { RUSSET } else { LIGHT_PAPER } }
+    if v > 0.68 {
+        let t = (v - 0.70) / 0.19
+        let ray = fract(t * 24.0 + 0.2 * std.f32.sin(u * 3.8))
+        if ray < 0.10 + (1.0-u)*0.26 || u > 0.955 || t < 0.04 || t > 0.96 { return CHARCOAL }
+        if style==2 && u<0.61 { return CHARCOAL }
+        if style==1 { return LIGHT_PAPER }
+        if ray < 0.60 && u < 0.54 + 0.11 * std.f32.sin(t*57.0) { return RUSSET }
+        return LIGHT_PAPER
+    }
+    let a = (u - 0.02)/0.96
+    let t = (v - 0.02)/0.645
+    let gill = a - 0.20 - 0.026 * std.f32.cos((t - 0.29) * 13.2)
+    if t < 0.435 && t > 0.19 && (gill.abs() < 0.006 || (gill+0.016).abs() < 0.0028) { return CHARCOAL }
+    let row = t * 22.0
+    let side = fract(row) - 0.5
+    let scallop = fract(a*22.0 + std.f32.floor(row)*0.5 + side*side*1.65)
+    if a > 0.225 && a < 0.84 && scallop < 0.05 && t < 0.405 { return CHARCOAL }
+    if style==1 {
+        // A single red sun on the head, and two rows of black scales.
+        let x = (a-0.137)/0.083
+        let y = (t-0.5)/0.119
+        if x*x+y*y < 1.0 { return VERMILION }
+        if a>0.245 && a<0.85 && t>0.42 && t<0.58 && scallop<0.16 { return CHARCOAL }
+        return LIGHT_PAPER
+    }
+    if style==2 && r<143 && scallop<0.08 { return LIGHT_PAPER }
+    if r < 128 { return CHARCOAL }
+    if g < 141 { return if g < 55 { VERMILION } else { RUSSET } }
+    return LIGHT_PAPER
+}

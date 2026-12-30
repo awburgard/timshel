@@ -1,0 +1,63 @@
+namespace studio
+
+fn polar(t: f64, radius: f64, x: f64, y: f64) -> (f64,f64) {
+    (x+radius*t.cos(),y+radius*t.sin())
+}
+
+fn disc(x: f64, y: f64, r: f64) -> Vec<(f64,f64)> {
+    [polar(i.to_f64()*PI/40.0,r,x,y) for i in 0..80]
+}
+
+// Cut closed contours at two-unit intervals. Wind holes in the opposite
+// direction so both ArtCraft and the native SVG nonzero fill agree.
+fn carved(mut g: Grain, points: Vec<(f64,f64)>, amount: f64, hole: bool) -> Vec<(f64,f64)> {
+    let ring = Vec.new<(f64,f64)>()
+    for i in 0..points.len() {
+        let (x,y) = points[i]
+        let (a,b) = points[(i+1)%points.len()]
+        let count = (length(a-x,b-y)/2.0).ceil().to_u64()
+        for j in 0..count {
+            let t = j.to_f64()/count.to_f64()
+            ring.push((x+t*(a-x)+g.r(-amount,amount),y+t*(b-y)+g.r(-amount,amount)))
+        }
+    }
+    if (winding(ring) < 0.0) != hole { return [ring[ring.len()-1-i] for i in 0..ring.len()] }
+    ring
+}
+
+fn carve(mut g: Grain, points: Vec<(f64,f64)>, amount: f64, hole: bool) -> str {
+    path(carved(mut g,points,amount,hole),100.0)
+}
+
+fn seal() -> (Sheet,Vec<Vec<(f64,f64)>>) {
+    let out = sheet("Seal",100,100)
+    let mark = Vec.new<Vec<(f64,f64)>>()
+    let g = grain(3)
+    let d = carve(mut g,rect(0.5,0.5,99.5,99.5),0.27,false)
+    for s in SIDES {
+        let x = 50.0+s*48.0
+        for j in 0..6 {
+            let y = 2.0+j.to_f64()*1.55
+            d.push(carve(mut g,[(x,y),(x,y+0.54),(x-s*(16.0-j.to_f64()*1.7),y+0.1)],0.18,true))
+        }
+    }
+    out.emit(d,INK,"block")
+    for j in 0..3 {
+        let y = 78.0-j.to_f64()*13.0
+        for x in [9.0f64,82.0] { mark.push(carved(mut g,rect(x,y,x+9.0,y+11.6),0.27,false)) }
+    }
+    for i in 0..11 {
+        let j = if i%2 == 0 { i/2 } else { 10-i/2 }
+        let a = (181.0+j.to_f64()*178.0/11.0)*PI/180.0
+        let z = a+(178.0/11.0-1.9)*PI/180.0
+        let mid = (a+z)/2.0
+        mark.push(carved(mut g,[polar(a,32.0,50.0,52.0),polar(a,41.0,50.0,52.0),polar(mid,41.4,50.0,52.0),
+            polar(z,41.0,50.0,52.0),polar(z,32.0,50.0,52.0),polar(mid,32.0,50.0,52.0)],0.27,false))
+    }
+    for p in mark { out.emit(path(p,100.0),PAPER,"stone") }
+    mark.push(carved(mut g,[(23.0,41.0),(77.0,41.0),(76.0,54.0),(59.0,54.0),(59.0,90.0),(41.0,90.0),(41.0,54.0),(24.0,54.0)],0.27,false))
+    mark.push(disc(71.0,68.0,5.4))
+    out.emit(path(mark[17],100.0),PAPER,"initial")
+    out.emit(path(mark[18],100.0),RED,"wax")
+    (move out,move mark)
+}

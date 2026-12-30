@@ -1,0 +1,192 @@
+/// Makes [[Step]]s for calculations, and does those right away whose numbers are known.
+namespace shade
+
+/// A buffer of the shader. The first scalar registers have the addresses of all, two for each, and those after them the sizes.
+@derive(Copy, Eq, Show) pub struct Slot { pub group: u32, pub binding: u32, pub is_written: bool, pub is_uniform: bool = false }
+
+/// `on` has the threads that are still in this round of a loop, or in a switch, and `live` those that are still in the loop.
+@derive(Copy) struct Scope { is_loop: bool, on: u32, live: u32 }
+
+struct Maker {
+    steps: Vec<Step> = []
+    registers: u32 = 1
+    /// Registers that have a known number, for as long as the same threads are on.
+    known: Vec<(u32, u32)> = []
+    /// The yes or no that the last comparison was about.
+    asked: Option<Val> = .None
+    slots: Vec<Slot> = []
+    /// Textures and samplers, and the first of the scalar registers that describe each.
+    textures: Vec<(Slot, u32)> = []
+    samplers: Vec<(Slot, u32)> = []
+    /// The first scalar register with what the program is given.
+    at: u32 = 0
+    vertex: [Val; 2] = [.C(0), .C(0)]
+    pixel: [Val; 4] = [.C(0); 4]
+    asks_instance: bool = false
+    /// Which of the first four registers anything reads, which have the place of a pixel.
+    asks_place: [bool; 4] = [false; 4]
+    /// The first register of each private variable.
+    privates: Vec<Option<u32>> = []
+    next_scalar: u32 = 0
+    /// The slot, the place and the first register of what is loaded for all threads. These registers are given out from the end.
+    uniforms: Vec<(u32, u32, u32)> = []
+    first_uniform: u32 = 104
+    /// How many more rounds all loops together may take.
+    rounds: Option<u32> = .None
+    loops: u32 = 0
+    group: [Val; 2] = [.C(0), .C(0)]
+    own: [Val; 2] = [.C(0), .C(0)]
+    size: [u32; 2] = [1, 1]
+}
+
+const ONE: u32 = 0x3F80_0000
+const HALF: u32 = 0x3F00_0000
+const SIGN: u32 = 0x8000_0000
+fn f(x: f32) -> Val { .C(x.to_bits()) }
+
+fn Maker.new_register(mut k: Maker) -> u32 { k.registers += 1; k.registers - 1 }
+fn Maker.new_scalar(mut k: Maker) -> u32 fails { Error } {
+    if k.next_scalar >= k.first_uniform { fail error("the shader has too many branches within each other") }
+    k.next_scalar += 1
+    k.next_scalar - 1
+}
+
+/// The register with this value.
+fn Maker.held(mut k: Maker, a: Val) -> u32 {
+    match a {
+        .R(r) => { return r }
+        .C(bits) => for (number, r) in k.known { if number == bits { return r } }
+        .S(_) => {}
+    }
+    let to = k.new_register()
+    k.steps.push(.One { o: .Move, to, a })
+    if a is .C(bits) { k.known.push((bits, to)) }
+    to
+}
+/// A register that is only for this, and can be written to again.
+fn Maker.variable(mut k: Maker, a: Val) -> u32 { let to = k.new_register(); k.steps.push(.One { o: .Move, to, a }); to }
+
+fn Maker.one(mut k: Maker, o: amdgpu.MoveOp, a: Val) -> Val {
+    if a is .C(x) { return .C(o.of(x)) }
+    let to = k.new_register()
+    k.steps.push(.One { o, to, a })
+    .R(to)
+}
+
+fn Maker.two(mut k: Maker, o: amdgpu.VectorOp, a: Val, b: Val) -> Val {
+    if a is .C(x) && b is .C(y) { return .C(o.of(x, y)) }
+    let turns = !(o is .SubFloat | .SubInt | .ShiftLeft | .ShiftRight | .ShiftRightInt)
+    let (a, b) = if turns && a is .R(_) && !(b is .R(_)) { (b, a) } else { (a, b) }
+    // What changes nothing.
+    if a is .C(x) {
+        if x == 0 && o is .AddInt | .ShiftLeft | .ShiftRight | .ShiftRightInt | .Or | .Xor || x == ONE && o is .MulFloat { return b }
+        if x == 0 && o is .And { return .C(0) }
+    }
+    if b == .C(0) && o is .SubInt | .SubFloat { return a }
+    let b = k.held(b)
+    let to = k.new_register()
+    k.steps.push(.Two { o, to, a, b })
+    .R(to)
+}
+
+fn Maker.three(mut k: Maker, o: amdgpu.TripleOp, a: Val, b: Val, c: Val = .C(0)) -> Val {
+    if a is .C(x) && b is .C(y) && c is .C(z) { return .C(o.of(x, y, z)) }
+    if o is .MulLow {
+        for (x, y) in [(a, b), (b, a)] {
+            if x is .C(n) && n != 0 && n & (n - 1) == 0 { return k.two(.ShiftLeft, .C(31 - n.leading_zeros()), y) }
+            if x == .C(0) { return .C(0) }
+        }
+    }
+    if o is .MulAdd { for (x, y) in [(a, b), (b, a)] { if x == .C(ONE) { return k.two(.AddFloat, y, c) } } }
+    let (a, b, c) = (a, b, c)
+    if !go_together([a, b, c]) { c = .R(k.held(c)) }
+    if !go_together([a, b, c]) { b = .R(k.held(b)) }
+    let to = k.new_register()
+    k.steps.push(.Three { o, to, a, b, c })
+    .R(to)
+}
+
+fn Maker.add(mut k: Maker, a: Val, b: Val) -> Val { k.two(.AddFloat, a, b) }
+fn Maker.sub(mut k: Maker, a: Val, b: Val) -> Val { k.two(.SubFloat, a, b) }
+fn Maker.mul(mut k: Maker, a: Val, b: Val) -> Val { k.two(.MulFloat, a, b) }
+fn Maker.mad(mut k: Maker, a: Val, b: Val, c: Val) -> Val { k.three(.MulAdd, a, b, c) }
+fn Maker.clamp01(mut k: Maker, a: Val) -> Val { let low = k.two(.MaxFloat, .C(0), a); k.two(.MinFloat, .C(ONE), low) }
+fn Maker.div(mut k: Maker, a: Val, b: Val) -> Val { let by = k.one(.Reciprocal, b); k.mul(a, by) }
+
+/// Yes (1) or no (0).
+fn Maker.compare(mut k: Maker, kind: amdgpu.Kind, r: amdgpu.Relation, a: Val, b: Val) -> Val {
+    if a is .C(x) && b is .C(y) { return .C(if r.of(kind, x, y) { 1 } else { 0 }) }
+    let (a, b, r): (Val, Val, amdgpu.Relation) = if b is .R(_) { (a, b, r) } else { (b, a, match r { .Less => .Greater, .LessEqual => .GreaterEqual, .Greater => .Less, .GreaterEqual => .LessEqual, _ => r }) }
+    let b = k.held(b)
+    let yes = k.held(.C(1))
+    k.steps.push(.Compare { k: kind, r, a, b })
+    let to = k.new_register()
+    k.steps.push(.Pick { to, no: .C(0), yes })
+    k.asked = .Some(.R(to))
+    .R(to)
+}
+/// Has the hardware know for which threads this is yes.
+fn Maker.ask(mut k: Maker, condition: Val) {
+    if k.asked == .Some(condition) { return }
+    let b = k.held(condition)
+    k.steps.push(.Compare { k: .Uint, r: .NotEqual, a: .C(0), b })
+    k.asked = .Some(condition)
+}
+fn Maker.pick(mut k: Maker, condition: Val, yes: Val, no: Val) -> Val {
+    if condition is .C(x) { return if x != 0 { yes } else { no } }
+    if yes == no { return yes }
+    k.ask(condition)
+    let yes = k.held(yes)
+    let to = k.new_register()
+    k.steps.push(.Pick { to, no, yes })
+    .R(to)
+}
+
+fn Maker.dot(mut k: Maker, a: Vec<Val>, b: Vec<Val>, is_float: bool) -> Val {
+    let sum = if is_float { k.mul(a[0], b[0]) } else { k.three(.MulLow, a[0], b[0]) }
+    for i in 1..a.len() { sum = if is_float { k.mad(a[i], b[i], sum) } else { let p = k.three(.MulLow, a[i], b[i]); k.two(.AddInt, p, sum) } }
+    sum
+}
+
+/// Quotient and rest of whole numbers without a sign. By zero they are the number itself and zero, as WGSL wants it.
+fn Maker.divide(mut k: Maker, a: Val, b: Val) -> (Val, Val) {
+    if b is .C(n) && n & (n - 1) == 0 {
+        if n == 0 { return (a, .C(0)) }
+        return (k.two(.ShiftRight, .C(31 - n.leading_zeros()), a), k.two(.And, .C(n - 1), a))
+    }
+    let is_nothing = k.compare(.Uint, .Equal, b, .C(0))
+    let b = k.pick(is_nothing, .C(1), b)
+    // A guess from numbers with a point, made better once, is at most two too small.
+    let near = k.one(.UintToFloat, b)
+    let part = k.one(.Reciprocal, near)
+    let scaled = k.mul(part, .C(0x4F7F_FFFE))
+    let guess = k.one(.FloatToUint, scaled)
+    let minus = k.two(.SubInt, .C(0), b)
+    let off = k.three(.MulLow, minus, guess)
+    let more = k.three(.MulHigh, guess, off)
+    let better = k.two(.AddInt, guess, more)
+    let quotient = k.three(.MulHigh, a, better)
+    let product = k.three(.MulLow, quotient, b)
+    let rest = k.two(.SubInt, a, product)
+    for _ in 0..2u64 {
+        let fits = k.compare(.Uint, .GreaterEqual, rest, b)
+        let (next, less) = (k.two(.AddInt, .C(1), quotient), k.two(.SubInt, rest, b))
+        quotient = k.pick(fits, next, quotient)
+        rest = k.pick(fits, less, rest)
+    }
+    (quotient, rest)
+}
+/// `x` with the other sign if `s` is -1, and as it is if `s` is 0.
+priv fn Maker.turned_if(mut k: Maker, x: Val, s: Val) -> Val { let turned = k.two(.Xor, x, s); k.two(.SubInt, turned, s) }
+/// The same with signs. The rest has that of `a`.
+fn Maker.divide_signed(mut k: Maker, a: Val, b: Val) -> (Val, Val) {
+    let (sa, sb) = (k.two(.ShiftRightInt, .C(31), a), k.two(.ShiftRightInt, .C(31), b))
+    let (pa, pb) = (k.turned_if(a, sa), k.turned_if(b, sb))
+    let (q, r) = k.divide(pa, pb)
+    // By zero it is `a`, whose sign counts alone then.
+    let s = k.two(.Xor, sa, sb)
+    (k.turned_if(q, s), k.turned_if(r, sa))
+}
+
+fn Maker.scalar(mut k: Maker, o: amdgpu.ScalarOp, to: u32, a: Val, b: Val) { k.steps.push(.Scalar { o, to, a, b }) }
+fn Maker.set_scalar(mut k: Maker, to: u32, a: Val) { k.steps.push(.ScalarMove { to, a }) }

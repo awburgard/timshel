@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: ["engine", "demo", "guard", "pond", "sound", "wayland", "amdgpu", "shade", "reference", "third_party/bgpu/*", "third_party/systole/*", "third_party/blood/*"]
+}

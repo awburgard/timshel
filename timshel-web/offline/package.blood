@@ -1,0 +1,5 @@
+Package {
+    name: "offline"
+    deps: [Dep { name: "delivery" }]
+    entry: "offline.main"
+}

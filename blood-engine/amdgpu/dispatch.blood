@@ -1,0 +1,75 @@
+/// Starting shaders.
+namespace amdgpu
+
+// Registers of the compute engine, counted from the first one that `SET_SH_REG` can write: see `gc_11_5_0_offset.h`.
+priv const THREADS: u32 = 0x207
+priv const PROGRAM: u32 = 0x20C
+priv const RESOURCES: u32 = 0x212
+priv const LIMITS: u32 = 0x215
+priv const UNITS_0: u32 = 0x216
+priv const UNITS_2: u32 = 0x219
+priv const ACCUMULATE: u32 = 0x224
+priv const RESOURCES_3: u32 = 0x228
+priv const UNITS_4: u32 = 0x22B
+priv const USER_DATA: u32 = 0x240
+priv const TUNNEL: u32 = 0x27D
+
+/// How a shader wants to be started: how many threads a group has across and down, and how many groups there are. Its first scalar
+/// registers are `data`, and the next two say which group it is. `V0` has the place of the thread in its group, 10 bits for each.
+pub struct Launch { pub program: Both, pub threads: (u32, u32), pub groups: (u32, u32), pub vectors: u32, pub data: Vec<u32> }
+
+priv fn set(mut words: Vec<u32>, register: u32, values: [u32]) {
+    words.push(packet3(0x76, values.len().to_u32()))
+    words.push(register)
+    for v in values { words.push(v) }
+}
+
+/// `COMPUTE_PGM_RSRC1` and `2`, as LLVM sets them: waves of 32, whole workgroup processors, and numbers as IEEE wants them.
+priv fn resources(vectors: u32, data: u32) -> [u32; 2] requires vectors > 0 && vectors <= 256 && data <= 16 {
+    // The numbers of the group (0x180) and of the thread (0x800) in two directions.
+    [0xE0AF_0000 | (vectors - 1) / 8, 0x980 | data << 1]
+}
+
+/// Code as it has to be in memory: whole pages, and after its end what the GPU may read ahead.
+pub fn Code.in_memory(c: Code) -> Vec<u32> {
+    let all = c.words.clone()
+    for _ in 0..256u64 { all.push(CODE_END) }
+    while all.len() % 1024 != 0 { all.push(CODE_END) }
+    all
+}
+pub fn Both.load_program(b: Both, code: Code) needs { Kernel } requires code.words.len() * 4 + 1024 <= b.size { b.write(code.in_memory()) }
+
+/// Has the compute engine run a shader.
+pub fn dispatch(mut words: Vec<u32>, l: Launch) requires l.program.gpu % 256 == 0 && l.threads.0 > 0 && l.threads.1 > 0 && l.threads.0 <= 32 && l.threads.1 <= 32 && l.groups.0 > 0 && l.groups.1 > 0 {
+    let at = l.program.gpu >> 8
+    // Other programs leave their own values in the registers, so all that matter are set, in the way of Mesa's `ac_cmdbuf.c`.
+    set(mut words, UNITS_0, [std.u32.MAX, std.u32.MAX])
+    set(mut words, UNITS_2, [0, 0])
+    set(mut words, UNITS_4, [0, 0, 0, 0, 0])
+    set(mut words, ACCUMULATE, [0, 0, 0, 0])
+    set(mut words, TUNNEL, [0])
+    set(mut words, LIMITS, [0])
+    // No memory for registers that don't fit.
+    set(mut words, UNITS_0 + 2, [0])
+    set(mut words, PROGRAM, [at.to_u32(), (at >> 32).to_u32()])
+    set(mut words, RESOURCES, resources(l.vectors, l.data.len().to_u32()))
+    set(mut words, RESOURCES_3, [0])
+    set(mut words, THREADS, [l.threads.0, l.threads.1, 1])
+    if l.data.len() > 0 { set(mut words, USER_DATA, l.data) }
+    // `DISPATCH_DIRECT` for the compute engine (2): on, from group 0, in waves of 32.
+    words.push(packet3(0x15, 3) | 2)
+    for n in [l.groups.0, l.groups.1, 1, 1 | 1 << 2 | 1 << 15] { words.push(n) }
+}
+
+test "a launch says what LLVM says of the same shader" {
+    assert resources(4, 2) == [0xE0AF_0000, 0x984]
+    assert resources(100, 15) == [0xE0AF_000C, 0x99E]
+    assert resources(9, 2)[0] == 0xE0AF_0001
+    assert resources(25, 2)[0] == 0xE0AF_0003
+}
+
+test "registers are set one after the other" {
+    let words: Vec<u32> = []
+    set(mut words, THREADS, [64, 1, 1])
+    assert words == [0xC003_7600, 0x207, 64, 1, 1]
+}

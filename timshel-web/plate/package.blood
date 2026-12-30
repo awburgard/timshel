@@ -1,0 +1,5 @@
+Package {
+    name: "plate"
+    deps: [Dep { name: "engine" }, Dep { name: "image" }]
+    entry: "plate.main"
+}

@@ -1,0 +1,32 @@
+/// Export the placed garden with the same meshes, printed materials and
+/// object transforms. The animated model lives in koi.glb and is shared
+/// with the single-fish study.
+namespace pond
+
+fn export_garden() needs { std.sys.Fs } fails { engine.BadModel, image.Error, std.sys.IoError, std.Malformed } {
+    let garden_ = engine.Level.decode(std.sys.Fs.read_text("assets/pond.json")?, PALETTE,128)?
+    let p = engine.PrintSet {}
+    let models = garden_models(true)
+    // The browser has a fixed camera height. Filter once to the approximate
+    // span of one petal, leaf or stone to keep thin strokes from sparkling.
+    let spans: [u32;3] = [48,144,160]
+    for k in 0..3u64 {
+        let m = print_garden(k)
+        p.prop(PALETTE[k],models[k],move m.color,spans[k])?
+    }
+    for o in garden_.objects {
+        let k = if o.asset=="lily" { 0u64 } else if o.asset=="pad" { 1u64 } else { 2u64 }
+        p.place(k,math.Vec3.new(o.x,o.y,o.z),math.Vec3.splat(o.scale),o.yaw)
+    }
+    let bed = print_water(true).color
+    p.paint(image.Image { w: bed.width.to_u32(),h: bed.height.to_u32(),pixels: move bed.pixels },1280,1280)?
+    for i in 0..3u64 {
+        let t = fish_ink(i).color
+        p.paint(image.Image { w: t.width.to_u32(),h: t.height.to_u32(),pixels: move t.pixels },336,252)?
+    }
+    let file = p.glb("Koi Pond by Timshel")
+    let assets = engine.Assets {}
+    let check = assets.add_glb(file)?
+    assert check.instance_count()==garden_.objects.len()
+    std.sys.Fs.write("build/garden.glb",file)?
+}

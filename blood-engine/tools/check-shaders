@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Compares our assembler with LLVM's, instruction by instruction. Needs llvm-mc.
+set -euo pipefail
+cd "$(dirname "$0")/.."; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+for from in "build/shader samples" "build/live --code" "build/triangle code" "build/triangle code plain" "build/triangle code crossed" "build/triangle code floor" "build/triangle code shadow" "build/triangle code dark" "build/triangle code mean" "env TIMSHEL_STYLE=woodcut build/demo --tell code" "env TIMSHEL_STYLE=woodcut build/pond --code" "env TIMSHEL_STYLE=classic build/demo --tell code" "env TIMSHEL_STYLE=classic build/pond --code"; do
+$from > "$T/ours"
+sed '/^--$/,$d' "$T/ours" > "$T/code.s"
+llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -show-encoding "$T/code.s" > "$T/theirs"
+python3 -I - "$T/ours" "$T/theirs" <<'P'
+import re,sys
+text,words=open(sys.argv[1]).read().split('\n--\n'); text=text.split('\n'); words=[int(w) for w in words.split()]
+theirs=[[int(b,16) for b in m.split(',')] for m in re.findall(r'encoding: \[([^\]]*)\]',open(sys.argv[2]).read())]
+assert len(theirs)==len(text),(len(theirs),len(text))
+at=bad=0
+for t,b in zip(text,theirs):
+    n=len(b)//4; w=[int.from_bytes(bytes(b[i*4:i*4+4]),'little') for i in range(n)]
+    if words[at:at+n]!=w:
+        bad+=1; print('DIFFERENT',t,[hex(x) for x in words[at:at+n]],'LLVM',[hex(x) for x in w])
+        if bad>8: sys.exit(1)
+    at+=n
+assert at==len(words),'lengths differ'
+print(f'{len(text)} instructions, {bad} different'); sys.exit(bad>0)
+P
+done

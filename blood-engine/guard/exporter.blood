@@ -1,0 +1,10 @@
+/// An offline export of the three props for the browser editions.
+namespace guard.exporter
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try { guard.export_props()? } catch {
+        engine.BadModel { why } => { std.sys.Stdio.eprintln(why); return 1 }
+        _ => { std.sys.Stdio.eprintln("Could not export the printed models."); return 1 }
+    }
+    0
+}

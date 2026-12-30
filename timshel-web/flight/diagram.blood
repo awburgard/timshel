@@ -1,0 +1,25 @@
+namespace flight
+
+// Stretch the vertical scale so the last, low skips remain legible.
+pub fn horizontal(samples: Vec<Sample>, i: u64) -> f64 {
+    let scale = std.num.min(15.0,400.0/samples[samples.len()-1].x)
+    60.0+scale*samples[i].x
+}
+pub fn vertical(sample: Sample) -> f64 { 265.0-155.0*sample.height/(1.0+std.num.max(0.0,sample.height-1.1)*0.6) }
+
+pub fn guide(samples: Vec<Sample>, start: u64, end: u64) -> str {
+    let d = "M"
+    for i in start..(end+1) {
+        let s = samples[i]
+        if s.sinking && !s.contact { break }
+        d.push("${horizontal(samples,i)} ${vertical(s)} ")
+    }
+    if d.len() == 1 { return "" }
+    d
+}
+
+pub fn still() -> str {
+    let points = trajectory(12.0,9.0,0.64) ?? []
+    if points.is_empty() { return "" }
+    guide(points,0,points.len()-1)
+}

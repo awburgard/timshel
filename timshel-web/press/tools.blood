@@ -1,0 +1,128 @@
+namespace press
+
+fn motion(id: i32, origin: str, frames: str, duration: f64, delay: f64, repeat: i32) needs { Web } {
+    set(id,"style.transform-origin",origin)
+    Web.animate(id,frames,duration,delay,repeat)
+}
+
+fn stamp(svg: i32) needs { Web } {
+    for i in 0..17 {
+        let angle: i32 = if i%2 == 1 { 9 } else { -9 }
+        motion(at(svg,".stone",i.to_i32()),"50% 50%","[{\"opacity\":0,\"transform\":\"translateY(-12px) rotate(${angle}deg)\"},{\"opacity\":1,\"transform\":\"none\"}]",210.0,(i/2).to_f64()*68.0,1)
+    }
+    for part in [".initial",".wax"] {
+        motion(find(svg,part),"50% 50%","[{\"opacity\":0,\"transform\":\"scale(1.25)\"},{\"opacity\":1,\"transform\":\"none\"}]",170.0,if part == ".wax" { 835.0 } else { 700.0 },1)
+    }
+}
+
+fn compass(svg: i32) needs { Web } {
+    let frames = Vec.new<str>()
+    let stops: Vec<(i32,f64)> = [(0,0.0),(34,0.16),(341,0.55),(379,0.68),(351,0.81),(364,0.92),(360,1.0)]
+    for (angle,offset) in stops {
+        frames.push("{\"transform\":\"rotate(${angle}deg)\",\"offset\":$offset,\"easing\":\"ease-in-out\"}")
+    }
+    motion(find(svg,".needle"),"50px 50px","[${std.text.join(frames,",")}]",1600.0,0.0,1)
+}
+
+fn clock(svg: i32) needs { Web } {
+    let sand: Vec<(str,i32,f64)> = [(".top-sand",47,0.04),(".bottom-sand",82,1.35)]
+    for (part,pivot,scale) in sand {
+        motion(find(svg,part),"50px ${pivot}px","[{\"transform\":\"none\"},{\"transform\":\"scale(${scale.sqrt()},$scale)\",\"offset\":0.84},{\"opacity\":0,\"offset\":0.9},{\"transform\":\"none\",\"opacity\":1}]",2100.0,0.0,1)
+    }
+    for i in 0..4 {
+        motion(at(svg,".grain",i.to_i32()),"50px 58px","[{\"transform\":\"translateY(-10px)\",\"opacity\":0},{\"opacity\":1,\"offset\":0.18},{\"opacity\":1,\"offset\":0.8},{\"transform\":\"translateY(10px)\",\"opacity\":0}]",300.0,i.to_f64()*75.0,5)
+    }
+}
+
+fn cradle(svg: i32) needs { Web } {
+    for i in 0..4 {
+        if i == 1 || i == 2 { continue }
+        let frames = Vec.new<str>()
+        for k in 0..121 {
+            let f = k.to_f64()
+            let a = -26.0*(3.14159265*f/20.0).sin()*(1.0-f/120.0).pow(1.32)
+            let angle = if i == 0 { std.num.max(0.0,a) } else { std.num.min(0.0,a) }
+            frames.push("{\"transform\":\"rotate(${angle}deg)\"}")
+        }
+        motion(at(svg,".bob",i.to_i32()),"${26+16*i}px 19px","[${std.text.join(frames,",")}]",2390.0,0.0,1)
+    }
+}
+
+struct Crystal { start: f64 = 0.0, faces: i32 = 0, still: i32 = 0 }
+
+fn project(mut c: Crystal, now: f64) needs { Web } {
+    if c.faces == 0 { return }
+    let u = (now-c.start)/1580.0
+    if u >= 1.0 || reduced() {
+        set(c.still,"style.visibility","")
+        op(c.faces,"remove")
+        Web.release(c.faces)
+        c.faces = 0
+        return
+    }
+    let theta = 3.14159265*ease(u)
+    let paths = ""
+    for i in 0..4 {
+        let a = i.to_f64()*1.570796327+theta
+        let x = 50.0+46.0*a.cos()
+        let y = 54.0+12.0*a.sin()
+        let bx = 50.0-46.0*a.sin()
+        let by = 54.0+12.0*a.cos()
+        for side in 0..2 {
+            let apex: f64 = if side == 1 { 98.0 } else { 2.0 }
+            if ((x-bx)*(y-apex) < (x-50.0)*(y-by)) != (side == 1) { continue }
+            let dark = i%2 == side
+            let color = if dark { INK } else { PAPER }
+            paths.push("<path d='M50 $apex L$x $y L$bx ${by}Z' fill='$color' stroke='$INK' stroke-width='2.9' stroke-linejoin='round'/>")
+            if dark {
+                paths.push("<path stroke='$PAPER' stroke-width='1.1' d='")
+                for j in 1..11 {
+                    let t = j.to_f64()/11.0
+                    let dx = (x-50.0)*(1.0-t)
+                    let dy = (y-apex)*(1.0-t)
+                    let l = 50.0+(bx-50.0)*t
+                    let r = apex+(by-apex)*t
+                    paths.push("M${l+dx*0.09} ${r+dy*0.09}L${l+dx*0.94} ${r+dy*0.94}")
+                }
+                paths.push("'/>")
+            }
+        }
+    }
+    set(c.faces,".innerHTML",paths)
+    Web.frame(33)
+}
+
+fn instrument(mut c: Crystal, id: i32, code: i32, now: f64) needs { Web } {
+    let svg = find(id,"svg")
+    if reduced() {
+        if code == 31 { set(svg,"class.proof",if Web.matches(svg,".proof") { "0" } else { "1" }) }
+        return
+    }
+    if get(svg,"animations") > 0.0 { return }
+    if find(svg,".stone") != 0 { stamp(svg) }
+    else if find(svg,".needle") != 0 { compass(svg) }
+    else if find(svg,".glass") != 0 { clock(svg) }
+    else if find(svg,".bob") != 0 { cradle(svg) }
+    else if c.faces == 0 {
+        c.start = now
+        c.still = find(svg,".crystal")
+        c.faces = Web.node(svg,"g")
+        set(c.still,"style.visibility","hidden")
+        Web.frame(33)
+    }
+}
+
+fn instruments() needs { Web } {
+    let i = 0i32
+    while at(0,"a.brand,.instrument",i) != 0 {
+        let id = at(0,"a.brand,.instrument",i)
+        bind(id,"pointerenter",30)
+        if i == 0 { bind(id,"focus",30) }
+        else { bind(id,"visible:0.7",32) }
+        if Web.matches(id,".instrument") {
+            set(id,"?disabled","0")
+            bind(id,"click",31)
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,51 @@
+/// A ten-second editor demonstration. Only the inputs and the hints are scripted.
+/// The editor runs normally, and the two new objects exist only in this recording.
+namespace pond
+
+const TOUR_FRAMES: u64 = 600
+struct Tour { game: Game, frame: u64 = 0 }
+
+fn load_tour(mut assets: engine.Assets) -> Tour needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    Tour { game: load(mut assets)? }
+}
+
+priv fn motion(time: f32, start: f32, duration: f32) -> f32 {
+    smooth((time - start) / duration) - smooth((time - start - 1.0) / duration)
+}
+
+priv fn action(frame: u64) -> (engine.Input, str) {
+    let at = frame.to_f32()
+    let (aim, drag, leave) = (motion(at, 66.0, 46.0), motion(at, 144.0, 64.0), motion(at, 304.0, 42.0))
+    let input = engine.Input {
+        edit: frame == 60 || frame == 370
+        moved: [-242.0 * aim - 323.0 * drag + 192.0 * leave, 48.0 * aim + 154.0 * drag - 98.0 * leave]
+        place: if frame == 116 { .Some(1) } else if frame == 267 { .Some(0) } else { .None }
+        fire: frame == 141 || frame == 425 || frame == 523
+        held: frame >= 141 && frame < 211
+        larger: frame == 224 || frame == 239
+    }
+    let hint = if frame < 137 { "2    Place a lily pad" }
+        else if frame < 212 { "Drag to move the pad" }
+        else if frame < 251 { "E    Enlarge the pad" }
+        else if frame < 316 { "1    Plant a water lily" }
+        else { "Tab    Preview the garden" }
+    (input, hint)
+}
+
+fn tour(mut s: Tour, t: engine.Turn) -> Option<engine.Shown> needs { std.sys.Fs } fails { Trouble } {
+    let (input, hint) = action(s.frame)
+    s.frame += 1
+    respond(mut s.game, engine.Turn { input, width: t.width, height: t.height, elapsed: t.elapsed }, hint)?
+}
+
+test "the tour places two objects during one edit and never saves the garden" {
+    let (editing, placements, drags) = (false, 0u64, 0u64)
+    for i in 0..TOUR_FRAMES {
+        let (input, _) = action(i)
+        if input.edit { editing = !editing }
+        if input.place is .Some(_) { assert editing; placements += 1 }
+        if input.fire && input.held { assert editing; drags += 1 }
+        assert !input.save && !input.reset && !input.back && !input.quit
+    }
+    assert placements == 2 && drags == 1 && !editing
+}

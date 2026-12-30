@@ -1,0 +1,6 @@
+/// Talks to the kernel's `amdgpu` driver itself. It makes memory, maps it for the GPU and the CPU, and sends commands.
+Package {
+    name: "amdgpu"
+    caps: []
+    ffi: Ffi { symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy", "clock_gettime"] }
+}

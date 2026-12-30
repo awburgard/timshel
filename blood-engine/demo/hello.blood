@@ -1,0 +1,41 @@
+/// A window with nothing but Blood and the kernel behind it: no GPU, no libwayland. Escape ends.
+namespace demo.hello
+
+priv fn picture(width: u32, height: u32, time: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height { for x in 0..width {
+        let ring = ((x + time) ^ (y + time)) & 255
+        out.push((40 + ring / 4).to_u8()); out.push((20 + ring / 8).to_u8()); out.push((60 + ring * 3 / 4).to_u8()); out.push(255)
+    } }
+    out
+}
+
+priv fn show(path: str) needs { wayland.Kernel } fails { wayland.Error } {
+    let w = wayland.Window.open(path, "Hello from Blood", 640, 480)?
+    defer w.close()
+    let canvases: Vec<wayland.Canvas> = []
+    let time: u32 = 0
+    while w.is_open() {
+        w.pump()?
+        for e in w.take_events() { if e is .Key { code, pressed } && code == 1 && pressed { return } }
+        let (width, height) = w.size()
+        if canvases.len() == 0 || canvases[0].width != width || canvases[0].height != height {
+            for c in canvases { w.drop_canvas(c) }
+            canvases = [w.add_canvas(width, height)?, w.add_canvas(width, height)?]
+        }
+        let free: Option<wayland.Canvas> = .None
+        for c in canvases { if !w.is_busy(c.buffer) { free = .Some(c) } }
+        let .Some(c) = free else { w.wait(100)?; continue }
+        if !w.wants_picture() { w.wait(100)?; continue }
+        c.fill(picture(width, height, time))?
+        w.show(c.buffer)?
+        time += 1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { wayland.Kernel } {
+        try { show(wayland.socket_path(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", std.sys.Env.var("WAYLAND_DISPLAY") ?? ""))? } catch { wayland.Error { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+    }
+    0
+}

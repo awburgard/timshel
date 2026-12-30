@@ -1,0 +1,304 @@
+/// One window: what the compositor offers, the window's size, its keyboard and mouse, and the buffers that are shown in it.
+namespace wayland
+
+/// Something that happened. Keys and buttons have the numbers of `linux/input-event-codes.h`, which say where a key is, not what is on it.
+@derive(Copy, Eq) pub enum Event {
+    Resized { width: u32, height: u32 }
+    Key { code: u32, pressed: bool }
+    Button { code: u32, pressed: bool }
+    /// How far the mouse moved, to the right and down.
+    Turned { x: f32, y: f32 }
+}
+
+/// A picture that the compositor can show. It is busy from being shown until the compositor is done with it.
+@derive(Copy, Eq) pub struct BufferId { priv id: u32 }
+
+// Every interface this client uses, and the newest version of it that it knows.
+priv const KNOWN: [(str, u32); 8] = [
+    ("wl_compositor", 4), ("wl_shm", 1), ("xdg_wm_base", 1), ("wl_seat", 5), ("zxdg_decoration_manager_v1", 1)
+    ("zwp_linux_dmabuf_v1", 3), ("zwp_relative_pointer_manager_v1", 1), ("zwp_pointer_constraints_v1", 1)
+]
+priv const COMPOSITOR: u64 = 0
+priv const SHM: u64 = 1
+priv const SHELL: u64 = 2
+priv const SEAT: u64 = 3
+priv const DECORATIONS: u64 = 4
+priv const DMABUF: u64 = 5
+priv const RELATIVES: u64 = 6
+priv const CONSTRAINTS: u64 = 7
+
+priv const DISPLAY: u32 = 1
+/// XRGB8888: blue comes first in memory. `wl_shm` has a number of its own for it.
+pub const XRGB8888: u32 = 0x3432_5258
+priv const SHM_XRGB8888: u32 = 1
+
+pub struct Window {
+    priv socket: Socket
+    priv next_id: u32 = 2
+    /// Ids that the compositor has let go of.
+    priv free_ids: Vec<u32> = []
+    priv registry: u32 = 0
+    /// The objects for `KNOWN`, or 0 for what this compositor doesn't have.
+    priv globals: [u32; 8] = [0; 8]
+    priv surface: u32 = 0
+    priv shell_surface: u32 = 0
+    priv toplevel: u32 = 0
+    priv pointer: u32 = 0
+    priv keyboard: u32 = 0
+    priv relative: u32 = 0
+    priv lock: u32 = 0
+    priv holds_mouse: bool = false
+    /// The answer to a `sync`, and the sign that it is time for the next picture. 0 once it came.
+    priv sync: u32 = 0
+    priv frame: u32 = 0
+    priv is_configured: bool = false
+    priv is_closed: bool = false
+    priv takes_linear: bool = false
+    priv asked: [u32; 2] = [0; 2]
+    priv width: u32
+    priv height: u32
+    priv held: Vec<u32> = []
+    priv events: Vec<Event> = []
+    priv busy: Vec<u32> = []
+}
+
+priv fn Window.new_id(mut w: Window) -> u32 {
+    if w.free_ids.len() > 0 { let id = w.free_ids[w.free_ids.len() - 1]; w.free_ids.truncate(w.free_ids.len() - 1); return id }
+    w.next_id += 1
+    w.next_id - 1
+}
+priv fn Window.ask(mut w: Window, object: u32, opcode: u32, args: [Arg]) { w.socket.out.request(object, opcode, args) }
+
+/// Where the compositor listens, by what the environment says.
+pub fn socket_path(runtime_dir: str, display: str) -> str {
+    let name = if display == "" { "wayland-0" } else { display.clone() }
+    if name.starts_with("/") { name } else { "$runtime_dir/$name" }
+}
+
+/// Opens a window and waits until the compositor has given it a size.
+pub fn Window.open(path: str, title: str, width: u32, height: u32) -> Window needs { Kernel } fails { Error } {
+    let w = Window { socket: Socket.open(path)?, width, height }
+    try { w.set_up(title)? } catch { Error { message } => { w.socket.close(); fail Error { message } } }
+    w
+}
+
+priv fn Window.set_up(mut w: Window, title: str) needs { Kernel } fails { Error } {
+    w.registry = w.new_id()
+    w.ask(DISPLAY, 1, [.U(w.registry)])
+    // The first answer has the globals, and the second what those had to say.
+    w.round_trip()?
+    w.round_trip()?
+    for (i, name) in [(COMPOSITOR, "wl_compositor"), (SHELL, "xdg_wm_base")] { if w.globals[i] == 0 { fail error("the compositor has no $name") } }
+    w.surface = w.new_id()
+    w.ask(w.globals[COMPOSITOR], 0, [.U(w.surface)])
+    w.shell_surface = w.new_id()
+    w.ask(w.globals[SHELL], 2, [.U(w.shell_surface), .U(w.surface)])
+    w.toplevel = w.new_id()
+    w.ask(w.shell_surface, 1, [.U(w.toplevel)])
+    w.ask(w.toplevel, 2, [.Text(title.clone())])
+    w.ask(w.toplevel, 3, [.Text("blood-engine")])
+    if w.globals[DECORATIONS] != 0 {
+        let decoration = w.new_id()
+        w.ask(w.globals[DECORATIONS], 1, [.U(decoration), .U(w.toplevel)])
+        // The compositor draws the frame.
+        w.ask(decoration, 1, [.U(2)])
+    }
+    w.ask(w.surface, 6, [])
+    while !w.is_configured { w.settle()? }
+    w.events.clear()
+}
+
+/// Waits until the compositor has done everything that was asked so far.
+priv fn Window.round_trip(mut w: Window) needs { Kernel } fails { Error } {
+    w.sync = w.new_id()
+    w.ask(DISPLAY, 0, [.U(w.sync)])
+    while w.sync != 0 { w.settle()? }
+}
+
+priv fn Window.settle(mut w: Window) needs { Kernel } fails { Error } {
+    w.socket.flush()?
+    w.socket.wait(1000)
+    w.pump()?
+}
+
+/// Unmap before closing so the compositor can give back the last shared picture.
+/// A disconnected or unresponsive compositor must never keep the application alive.
+priv fn Window.detach(mut w: Window) needs { Kernel } fails { Error } {
+    w.ask(w.surface, 1, [.U(0), .I(0), .I(0)])
+    w.ask(w.surface, 6, [])
+    w.socket.flush()?
+    for _ in 0..6u64 {
+        if w.busy.len() == 0 { break }
+        w.socket.wait(12)
+        w.pump()?
+    }
+}
+pub fn Window.close(mut w: Window) needs { Kernel } {
+    if w.busy.len() > 0 { let _ = try w.detach() }
+    w.socket.close()
+}
+pub fn Window.is_open(w: Window) -> bool { !w.is_closed }
+pub fn Window.size(w: Window) -> (u32, u32) { (w.width, w.height) }
+/// Whether the compositor takes GPU memory whose rows simply follow each other.
+pub fn Window.takes_linear_buffers(w: Window) -> bool { w.globals[DMABUF] != 0 && w.takes_linear }
+/// Whether the last picture was shown, so that it is time for another. While nobody can see the window it isn't.
+pub fn Window.wants_picture(w: Window) -> bool { w.frame == 0 }
+pub fn Window.is_busy(w: Window, b: BufferId) -> bool { w.busy.contains(b.id) }
+
+/// Sends what was asked, and waits up to this long for the compositor.
+pub fn Window.wait(mut w: Window, milliseconds: i32) needs { Kernel } fails { Error } {
+    w.socket.flush()?
+    w.socket.wait(milliseconds)
+}
+
+/// Reads everything that has arrived.
+pub fn Window.pump(mut w: Window) needs { Kernel } fails { Error } {
+    w.socket.receive()?
+    loop { let .Some(m) = w.socket.next()? else { break }; w.hear(mut m)? }
+    w.socket.flush()?
+}
+
+/// What happened since the last call.
+pub fn Window.take_events(mut w: Window) -> Vec<Event> { std.mem.replace(mut w.events, []) }
+
+priv fn Window.press(mut w: Window, code: u32, pressed: bool) {
+    if pressed { if w.held.contains(code) { return }; w.held.push(code) } else { w.held.retain { k => k != code } }
+    w.events.push(.Key { code, pressed })
+}
+
+priv fn Window.hear(mut w: Window, mut m: Message) needs { Kernel } fails { Error } {
+    let (from_, n) = (m.object, m.opcode)
+    if from_ == DISPLAY {
+        if n == 0 { let (object, code, why) = (m.u32()?, m.u32()?, m.text()?); fail error("the compositor refused a request: $why (object $object, error $code)") }
+        w.free_ids.push(m.u32()?)
+    } else if from_ == w.registry && n == 0 {
+        let (name, interface, version) = (m.u32()?, m.text()?, m.u32()?)
+        for i in 0..KNOWN.len() {
+            if KNOWN[i].0 != interface || w.globals[i] != 0 { continue }
+            w.globals[i] = w.new_id()
+            w.ask(w.registry, 0, [.U(name), .Text(interface.clone()), .U(std.num.min(version, KNOWN[i].1)), .U(w.globals[i])])
+        }
+    } else if from_ == w.sync { w.sync = 0 }
+    else if from_ == w.frame { w.frame = 0 }
+    else if from_ == w.globals[SHELL] { w.ask(from_, 3, [.U(m.u32()?)]) }
+    else if from_ == w.shell_surface {
+        w.ask(from_, 4, [.U(m.u32()?)])
+        w.is_configured = true
+        // Zero leaves the size to the window.
+        let (width, height) = (if w.asked[0] == 0 { w.width } else { w.asked[0] }, if w.asked[1] == 0 { w.height } else { w.asked[1] })
+        if width != w.width || height != w.height { w.width = width; w.height = height; w.events.push(.Resized { width, height }) }
+    } else if from_ == w.toplevel {
+        if n == 0 { w.asked = [std.num.max(m.i32()?, 0).to_u32(), std.num.max(m.i32()?, 0).to_u32()] } else if n == 1 { w.is_closed = true }
+    } else if from_ == w.globals[SEAT] && n == 0 { w.meet_seat(m.u32()?) }
+    else if from_ == w.globals[DMABUF] && n == 1 {
+        let (format, high, low) = (m.u32()?, m.u32()?, m.u32()?)
+        if format == XRGB8888 && high == 0 && low == 0 { w.takes_linear = true }
+    } else if from_ == w.keyboard { w.hear_keyboard(n, mut m)? }
+    else if from_ == w.pointer {
+        // The mouse came in: its picture goes away, for it is held.
+        if n == 0 { w.ask(from_, 0, [.U(m.u32()?), .U(0), .I(0), .I(0)]) }
+        if n == 3 { let _ = m.u32()?; let _ = m.u32()?; w.events.push(.Button { code: m.u32()?, pressed: m.u32()? == 1 }) }
+    } else if from_ == w.relative { let _ = m.u32()?; let _ = m.u32()?; w.events.push(.Turned { x: m.fixed()?, y: m.fixed()? }) }
+    else if n == 0 && w.busy.contains(from_) { w.busy.retain { b => b != from_ } }
+}
+
+priv fn Window.hear_keyboard(mut w: Window, n: u32, mut m: Message) needs { Kernel } fails { Error } {
+    if n == 0 {
+        // What is written on the keys. Only places count here, so the file is closed unread.
+        if w.socket.files.len() > 0 { let _ = Kernel.close(w.socket.files[0]); w.socket.files = w.socket.files[1..].to_vec() }
+    } else if n == 2 {
+        // The keys are someone else's now, and nobody will say that they were let go.
+        for code in w.held.clone() { w.press(code, false) }
+    } else if n == 3 {
+        let _ = m.u32()?
+        let _ = m.u32()?
+        let code = m.u32()?
+        w.press(code, m.u32()? == 1)
+    }
+}
+
+/// Takes the keyboard and the mouse when they come, and lets go of them when they are unplugged.
+priv fn Window.meet_seat(mut w: Window, has: u32) {
+    let seat = w.globals[SEAT]
+    let (has_pointer, has_keyboard) = (has & 1 != 0, has & 2 != 0)
+    if has_pointer && w.pointer == 0 {
+        w.pointer = w.new_id()
+        w.ask(seat, 0, [.U(w.pointer)])
+        if w.globals[RELATIVES] != 0 { w.relative = w.new_id(); w.ask(w.globals[RELATIVES], 1, [.U(w.relative), .U(w.pointer)]) }
+        w.lock_mouse()
+    } else if !has_pointer && w.pointer != 0 {
+        if w.lock != 0 { w.ask(w.lock, 0, []); w.lock = 0 }
+        if w.relative != 0 { w.ask(w.relative, 0, []); w.relative = 0 }
+        w.ask(w.pointer, 1, [])
+        w.pointer = 0
+    }
+    if has_keyboard && w.keyboard == 0 { w.keyboard = w.new_id(); w.ask(seat, 1, [.U(w.keyboard)]) }
+    else if !has_keyboard && w.keyboard != 0 {
+        for code in w.held.clone() { w.press(code, false) }
+        w.ask(w.keyboard, 0, [])
+        w.keyboard = 0
+    }
+}
+
+/// Keeps the mouse in its place while it is on the window, so that it can turn without end. Also one that comes later.
+pub fn Window.hold_mouse(mut w: Window) { w.holds_mouse = true; w.lock_mouse() }
+
+priv fn Window.lock_mouse(mut w: Window) {
+    if !w.holds_mouse || w.lock != 0 || w.globals[CONSTRAINTS] == 0 || w.surface == 0 || w.pointer == 0 { return }
+    w.lock = w.new_id()
+    // Without a region, and again each time that the mouse comes back.
+    w.ask(w.globals[CONSTRAINTS], 1, [.U(w.lock), .U(w.surface), .U(w.pointer), .U(0), .U(2)])
+}
+
+/// Shows GPU memory. `file` is a DMA-buf with rows of `stride` bytes, and is closed here.
+pub fn Window.add_gpu_buffer(mut w: Window, file: i32, width: u32, height: u32, stride: u32) -> BufferId {
+    let (params, id) = (w.new_id(), w.new_id())
+    w.ask(w.globals[DMABUF], 1, [.U(params)])
+    w.ask(params, 1, [.File(file), .U(0), .U(0), .U(stride), .U(0), .U(0)])
+    w.ask(params, 3, [.U(id), .I(width.to_i32()), .I(height.to_i32()), .U(XRGB8888), .U(0)])
+    w.ask(params, 0, [])
+    BufferId { id }
+}
+
+/// Memory that this program writes pixels to and the compositor reads.
+@derive(Copy) pub struct Canvas { pub buffer: BufferId, pub width: u32, pub height: u32, priv at: u64, priv size: u64 }
+
+pub fn Window.add_canvas(mut w: Window, width: u32, height: u32) -> Canvas needs { Kernel } fails { Error } {
+    if w.globals[SHM] == 0 { fail error("the compositor has no wl_shm") }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { fail error("a canvas can't have this size") }
+    let size = width.to_u64() * height.to_u64() * 4
+    let file = try { Kernel.memory_file(c"blood-canvas", 1)? } catch { std.os.Errno { .. } => fail error("there is no memory for a canvas") }
+    let at = if (try Kernel.set_size(file, size.to_i64())).is_ok() { Kernel.map(0, size, READ_WRITE, SHARED, file, 0) } else { MAP_FAILED }
+    if at == MAP_FAILED { let _ = Kernel.close(file); fail error("there is no memory for a canvas") }
+    let (pool, id) = (w.new_id(), w.new_id())
+    w.ask(w.globals[SHM], 0, [.U(pool), .File(file), .I(size.to_i32())])
+    w.ask(pool, 0, [.U(id), .I(0), .I(width.to_i32()), .I(height.to_i32()), .I(width.to_i32() * 4), .U(SHM_XRGB8888)])
+    w.ask(pool, 1, [])
+    Canvas { buffer: BufferId { id }, width, height, at, size }
+}
+
+/// Puts in a whole picture: 4 bytes for each pixel, blue first.
+pub fn Canvas.fill(c: Canvas, pixels: [u8]) needs { Kernel } fails { Error } {
+    if pixels.len() != c.size { fail error("the picture doesn't have the size of the canvas") }
+    let _ = Kernel.store(c.at, pixels, c.size)
+}
+
+pub fn Window.drop_canvas(mut w: Window, c: Canvas) needs { Kernel } { w.drop_buffer(c.buffer); let _ = Kernel.unmap(c.at, c.size) }
+pub fn Window.drop_buffer(mut w: Window, b: BufferId) { w.busy.retain { x => x != b.id }; w.ask(b.id, 0, []) }
+
+/// Shows a buffer from the next refresh of the screen on.
+pub fn Window.show(mut w: Window, b: BufferId) needs { Kernel } fails { Error } {
+    w.frame = w.new_id()
+    w.ask(w.surface, 1, [.U(b.id), .I(0), .I(0)])
+    w.ask(w.surface, 9, [.I(0), .I(0), .I(std.i32.MAX), .I(std.i32.MAX)])
+    w.ask(w.surface, 3, [.U(w.frame)])
+    w.ask(w.surface, 6, [])
+    if !w.busy.contains(b.id) { w.busy.push(b.id) }
+    w.socket.flush()?
+}
+
+test "the socket is in the runtime folder unless its path is whole" {
+    assert socket_path("/run/user/1", "wayland-1") == "/run/user/1/wayland-1"
+    assert socket_path("/run/user/1", "") == "/run/user/1/wayland-0"
+    assert socket_path("/run/user/1", "/tmp/w") == "/tmp/w"
+}

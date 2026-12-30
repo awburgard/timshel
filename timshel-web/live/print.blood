@@ -1,0 +1,182 @@
+/// Small perspective rasterizer for a browser worker. Retain the scenery
+/// and its depth between frames. Only the crates and shadows need to move.
+namespace live
+
+@derive(Copy,Eq) enum Paint { Fruit, Stand, Target, Pale, Dark, Shadow, Koi, Plant, Underwater }
+pub struct Sheet { pub pixels: Vec<u32>, depth: Vec<f32> }
+
+fn Sheet.blank() -> Sheet {
+    Sheet { pixels: Vec.filled(WIDTH*HEIGHT,PAPER), depth: Vec.filled(WIDTH*HEIGHT,0.0f32) }
+}
+fn Sheet.restore(mut s: Sheet, scene: Sheet) {
+    for i in 0..s.pixels.len() { s.pixels[i] = scene.pixels[i]; s.depth[i] = scene.depth[i] }
+}
+
+fn texel(p: engine.Picture, x: u64, y: u64) -> u32 {
+    std.bytes.load_u32_le(p.pixels,(y*p.width+x)*4)
+}
+
+// Two pairs of color channels in parallel, with an eight-bit weight.
+fn over(a: u32, b: u32, weight: u32) -> u32 {
+    let m: u32 = 0xff00ff
+    let keep = 256u32-weight
+    let rb = (((a&m)*keep + (b&m)*weight) >> 8) & m
+    let g = (((a&0xff00)*keep + (b&0xff00)*weight) >> 8) & 0xff00
+    0xff000000 | rb | g
+}
+
+fn filtered(p: engine.Picture, u: f32, v: f32) -> u32 {
+    let tx = std.num.clamp(u*p.width.to_f32()-0.5,0.0,p.width.to_f32()-1.0)
+    let ty = std.num.clamp(v*p.height.to_f32()-0.5,0.0,p.height.to_f32()-1.0)
+    let (x,y) = (tx.to_u64(),ty.to_u64())
+    let (x1,y1) = (std.num.min(p.width-1,x+1),std.num.min(p.height-1,y+1))
+    let (wx,wy) = (((tx-x.to_f32())*256.0).to_u32(),((ty-y.to_f32())*256.0).to_u32())
+    over(over(texel(p,x,y),texel(p,x1,y),wx),over(texel(p,x,y1),texel(p,x1,y1),wx),wy)
+}
+
+@overflow(wrap) priv fn dry(row: u64, n: u64) -> u64 {
+    let h = row*0xf84b9c83+n*0x71424aaa
+    ((h ^ h>>17)*0x59fd34a3)>>21
+}
+
+fn Sheet.landscape(mut sheet: Sheet, view_: View, p: engine.Picture) {
+    let horizon = CY+view_.ahead.y*view_.lens/view_.up.y
+    // As on the native horizon, alternate the ridge and its mirror. Only
+    // the south-facing quarter has a sun.
+    let sky: Vec<f32> = []
+    let south: Vec<bool> = []
+    for x in 0..WIDTH {
+        let u = 0.5+(x.to_f32()-CX)/1130.0-view_.angle*4.0/TURN
+        let section = u.floor().to_i64()
+        let t = u-u.floor()
+        let tx = if section%2==0 { t } else { 1.0-t }
+        sky.push(tx)
+        south.push(section%4==0)
+    }
+    for y in 0..HEIGHT {
+        let dy = y.to_f32()+0.5-horizon
+        let depth = std.f32.max(0.0,dy*view_.up.y/(view_.lens*view_.eye.y))
+        let v = (dy+116.0)/224.0
+        let width = 203+dry(y,12)%241
+        let gap = dry(y,4)%width
+        let phase = (dry(y,6)%630).to_f32()*0.01
+        let reach = (dry(y,3)%19).to_f32()
+        for x in 0..WIDTH {
+            let i = y*WIDTH+x
+            sheet.depth[i] = depth
+            let color = PAPER
+            if v>=0.0 && v<0.86 {
+                let bank = (sky[x]-0.5).abs()
+                let edge = 2.0+bank*52.0+std.f32.sin(sky[x]*51.0)*2.8
+                // Each row ends in a tapered stroke. Vary its reach
+                // continuously so the edges never form vertical blocks.
+                let interruption = reach+6.0*std.f32.sin(sky[x]*68.0+phase)
+                if dy<edge+interruption+11.0 {
+                    let pigment = filtered(p,sky[x],v)
+                    let fade = std.num.clamp((dy-edge+8.0-interruption)*0.053,0.0,1.0)
+                    if south[x] || (pigment&255)<((pigment>>8)&255)+18 { color = over(pigment,PAPER,(fade*256.0).to_u32()) }
+                }
+            }
+            if dy>52.0 && dry(y,11)%11==0 {
+                let mark = dry(y,(x+gap)/width)
+                let half = 10+mark%77
+                let distance = (((x+gap)%width).to_f32()-half.to_f32()).abs()
+                if distance<half.to_f32() {
+                    let pressure = (1.0-distance/half.to_f32())*(27+mark%76).to_f32()
+                    color = over(PAPER,INK,pressure.to_u32())
+                }
+            }
+            sheet.pixels[i] = color
+        }
+    }
+}
+
+priv fn ink(kind: Paint, base: u32, x: u64, y: u64, light: f32) -> u32 {
+    let r = base & 255
+    let grain = (x+2*y)%8
+    if kind is .Koi || kind is .Plant {
+        if light<0.04 && grain<2 || light<0.35 && grain<1 { return over(base,INK,200) }
+        return base
+    }
+    if kind is .Fruit {
+        if r<62 || light<0.2 && grain<2 { return INK }
+        return base
+    }
+    if kind is .Stand { return if light<0.36 && grain<1 { INK } else { base } }
+    if r<148 || light<0.25 && grain<2 || light< -0.05 && grain<4 { return INK }
+    if kind is .Dark { return if r<220 { INK } else { 0xFF383F49u32 } }
+    if kind is .Target { return if light<0.48 { 0xFF1528ACu32 } else { RED } }
+    if light>0.65 { PAPER } else { 0xFFD2D7D8u32 }
+}
+
+priv fn Sheet.triangle(mut s: Sheet, p: engine.Picture, a: Point, b: Point, c: Point, kind: Paint, light: f32) {
+    if a.z==0.0 || b.z==0.0 || c.z==0.0 { return }
+    let (ax,ay,bx,by) = (b.x-a.x,b.y-a.y,c.x-a.x,c.y-a.y)
+    let area = ax*by-bx*ay
+    if area>= -0.001 && (!(kind is .Koi) || area<0.001) { return }
+    let lo = std.num.clamp(std.num.min(a.x,std.num.min(b.x,c.x)),0.0,960.0).to_u64()
+    let hi = std.num.clamp(std.num.max(a.x,std.num.max(b.x,c.x))+1.0,0.0,960.0).to_u64()
+    let top = std.num.clamp(std.num.min(a.y,std.num.min(b.y,c.y)),0.0,540.0).to_u64()
+    let bottom = std.num.clamp(std.num.max(a.y,std.num.max(b.y,c.y))+1.0,0.0,540.0).to_u64()
+    let inv = 1.0/area
+    for y in top..bottom {
+        let dy = y.to_f32()+0.5-a.y
+        for x in lo..hi {
+            let dx = x.to_f32()+0.5-a.x
+            let b1 = (dx*by-dy*bx)*inv
+            if b1< -0.00001 { continue }
+            let b2 = (ax*dy-ay*dx)*inv
+            let b0 = 1.0-b1-b2
+            if b2< -0.00001 || b0< -0.00001 { continue }
+            let i = y*WIDTH+x
+            let z = a.z*b0+b.z*b1+c.z*b2
+            if kind is .Shadow || kind is .Underwater {
+                // Only shade samples already on this receiving plane.
+                if (s.depth[i]-z).abs()<0.000016 && (x+y)%6<4 {
+                    if kind is .Shadow { s.pixels[i] = INK }
+                    else if (s.pixels[i]&255)>220 { s.pixels[i] = 0xFFD5D8D8u32 }
+                }
+                continue
+            }
+            if z<=s.depth[i] { continue }
+            let u = (a.u*b0+b.u*b1+c.u*b2)/z
+            let v = (a.v*b0+b.v*b1+c.v*b2)/z
+            s.pixels[i] = ink(kind,filtered(p,u,v),x,y,light)
+            s.depth[i] = z
+        }
+    }
+}
+
+fn Sheet.draw(mut s: Sheet, cam: View, m: engine.Model, p: engine.Picture, place: math.Vec3, turn: math.Quat, scale: math.Vec3, paint: Paint, cast: bool = true, raised: bool = false) {
+    let pond_ = paint is .Plant || paint is .Koi
+    let bottom = if pond_ { -1.22f32 } else { 0.0f32 }
+    let points: Vec<Point> = Vec.with_capacity(m.positions.len())
+    let low: Vec<Point> = []
+    let high: Vec<Point> = []
+    for i in 0..m.positions.len() {
+        let q = turn.mul_vec3(m.positions[i].mul(scale)).add(place)
+        points.push(cam.project(q,m.uvs[i]))
+        if cast {
+            let at = math.Vec3.new(q.x-0.5625*(q.y-bottom),bottom,q.z-0.5*(q.y-bottom))
+            low.push(cam.project(at))
+            if raised { high.push(cam.project(at.add(math.Vec3.new(0.5625,1.0,0.5)))) }
+        }
+    }
+    let sun = math.Vec3.new(0.45,0.8,0.4)
+    for i in 0..m.order.len()/3 {
+        let (a,b,c) = (m.order[3*i].to_u64(),m.order[3*i+1].to_u64(),m.order[3*i+2].to_u64())
+        if cast {
+            s.triangle(p,low[a],low[b],low[c],if pond_ { .Underwater } else { .Shadow },0.0)
+            if raised { s.triangle(p,high[a],high[b],high[c],.Shadow,0.0) }
+        }
+        let light = turn.mul_vec3(m.normals[a]).dot(sun)
+        s.triangle(p,points[a],points[b],points[c],paint,light)
+    }
+}
+
+test "the four inks interpolate without bleeding between color channels" {
+    assert over(INK,PAPER,0)==INK && over(INK,PAPER,256)==PAPER
+    assert over(0xff0000ff,0xffff0000,128)==0xff7f007f
+    let black = engine.Picture.solid(32,31,27)
+    assert filtered(black,0.5,1.0)==INK
+}

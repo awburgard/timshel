@@ -1,0 +1,102 @@
+namespace studio
+
+fn navigation() -> Sheet {
+    let out = sheet("Navigation",100,100)
+    let g = grain(7)
+    let rim = ""
+    for r in [42.0f64,38.0,36.0,35.0] {
+        rim.push(carve(mut g,disc(50.0,50.0,r),0.1,r == 38.0 || r == 35.0))
+    }
+    for i in 0..32 {
+        let a = i.to_f64()*PI/16.0
+        let (x,y) = polar(a,35.2,50.0,50.0)
+        let (u,v) = polar(a,if i%4 == 0 { 29.0 } else { 32.0 },50.0,50.0)
+        rim.push(carve(mut g,beam(x,y,u,v,1.3),0.1,false))
+        if i%8 == 0 {
+            rim.push(carve(mut g,[polar(a-0.102,39.2,50.0,50.0),polar(a,49.0,50.0,50.0),polar(a+0.102,39.2,50.0,50.0)],0.1,false))
+        }
+    }
+    out.emit(rim,INK,"rim")
+    let n = grain(17)
+    let needle: Vec<(f64,f64)> = [(67.0,22.0),(59.0,56.0),(33.0,78.0),(41.0,44.0)]
+    let inner = clip(needle,needle,2.3)
+    let arrow = carve(mut n,needle,0.15,false)
+    arrow.push(carve(mut n,[inner[1],inner[2],inner[3]],0.15,true))
+    out.emit(arrow,INK,"needle")
+    out.emit(path(disc(50.0,50.0,5.0),100.0),PAPER,"hub")
+    out.emit(path(disc(50.0,50.0,3.8),100.0),RED,"pin")
+    out
+}
+
+fn clock() -> Sheet {
+    let out = sheet("Clock",100,100)
+    let g = grain(1)
+    let frame = ""
+    for p in [rect(13.0,3.0,87.0,9.0),rect(16.0,10.0,84.0,13.0),rect(13.0,91.0,87.0,97.0),rect(16.0,87.0,84.0,90.0)] {
+        frame.push(carve(mut g,p,0.21,false))
+    }
+    for x in [19.0f64,81.0] {
+        for p in [rect(x-1.8,12.0,x+1.8,88.0),rect(x-3.0,16.0,x+3.0,19.0),rect(x-3.0,81.0,x+3.0,84.0)] {
+            frame.push(carve(mut g,p,0.21,false))
+        }
+    }
+    frame.push(carve(mut g,[(24.0,13.0),(76.0,13.0),(74.0,28.0),(56.0,50.0),(74.0,72.0),(76.0,87.0),(24.0,87.0),(26.0,72.0),(44.0,50.0),(26.0,28.0)],0.21,false))
+    frame.push(carve(mut g,[(27.5,16.1),(72.5,16.1),(71.0,26.7),(52.0,50.0),(71.0,73.3),(72.5,83.9),(27.5,83.9),(29.0,73.3),(48.0,50.0),(29.0,26.7)],0.21,true))
+    out.emit(frame,INK,"glass")
+    out.emit(carve(mut g,[(35.0,31.0),(65.0,31.0),(50.0,47.0)],0.21,false),INK,"top-sand")
+    let sand: Vec<(f64,f64)> = [(31.0,82.0),(50.0,69.0),(69.0,82.0)]
+    let bottom = carve(mut g,sand,0.21,false)
+    for i in 0..4 {
+        let k = i.to_f64()
+        let cut = beam(31.0+k*3.0,80.0-k*2.0,45.0+k*2.0,79.0-k*2.0,0.7)
+        bottom.push(carve(mut g,clip(cut,sand,0.2),0.11,true))
+    }
+    out.emit(bottom,INK,"bottom-sand")
+    for _ in 0..4 { out.emit(path(disc(50.0,58.0,1.4),100.0),RED,"grain") }
+    out
+}
+
+fn physics() -> Sheet {
+    let out = sheet("Physics",100,100)
+    let g = grain(7)
+    let stand = ""
+    for p in [rect(15.0,16.0,19.0,89.0),rect(17.0,16.0,83.0,20.0),rect(81.0,16.0,85.0,89.0),
+              rect(6.0,88.0,94.0,94.0),rect(13.0,12.0,87.0,14.0)] {
+        stand.push(carve(mut g,p,0.13,false))
+    }
+    out.emit(stand,INK,"stand")
+    for i in 0..4 {
+        let seed = grain(31+i.to_u32())
+        let x = 26.0+i.to_f64()*16.0
+        let d = carve(mut seed,disc(x,70.0,8.0),0.1,false)
+        d.push(carve(mut seed,disc(x-2.0,67.0,1.55),0.1,true))
+        d.push(carve(mut seed,beam(x,19.0,x,64.0,1.5),0.1,false))
+        out.emit(d,if i == 3 { RED } else { INK },"bob")
+    }
+    out
+}
+
+fn geometry() -> Sheet {
+    let out = sheet("Geometry",100,100)
+    let g = grain(6)
+    let gem: Vec<(f64,f64)> = [(50.0,2.0),(4.0,54.0),(50.0,98.0),(96.0,54.0)]
+    let d = carve(mut g,gem,0.13,false)
+    for face in [[(50.0f64,2.0f64),(4.0,54.0),(50.0,66.0)],[(50.0,66.0),(96.0,54.0),(50.0,98.0)]] {
+        let tri = [p for p in face]
+        d.push(carve(mut g,clip(clip(tri,tri,1.5),gem,3.0),0.13,true))
+    }
+    for i in 1..12 {
+        let j = i.to_f64()
+        let high = beam(52.0,6.0+j*4.7,92.0,54.0+j*4.7,1.3)
+        let low = beam(7.0,55.0+j*3.0,46.0,65.0+j*3.0,0.9)
+        for line in [high,low] {
+            let face: Vec<(f64,f64)> = if line[0].0 > 50.0 {
+                [(50.0,2.0),(50.0,66.0),(96.0,54.0)]
+            } else { [(4.0,54.0),(50.0,66.0),(50.0,98.0)] }
+            let cut = clip(clip(line,gem,2.0),face,0.75)
+            if cut.len() >= 3 { d.push(carve(mut g,cut,0.13,true)) }
+        }
+    }
+    out.emit(d,INK,"crystal")
+    out
+}

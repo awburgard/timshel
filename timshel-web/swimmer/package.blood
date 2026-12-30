@@ -1,0 +1,5 @@
+Package {
+    name: "swimmer"
+    deps: [Dep { name: "engine" }]
+    ffi: Ffi { symbols: ["web_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

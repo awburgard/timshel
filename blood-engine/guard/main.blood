@@ -1,0 +1,252 @@
+/// Guard the Avocado. The mouse aims, A and D walk around the pedestal, W and S go nearer and further, a click throws a box, R starts the level
+/// again, and Escape pauses. `guard --shot STEPS out.png` draws one picture of a game that plays itself, or with `title` or `paused` behind
+/// it one of these screens, and `guard --film STEPS` writes all of
+/// them to the output, 1920 by 1080 with 4 bytes for each pixel: see `tools/film`.
+namespace guard
+
+priv const MODEL: str = "assets/avocado.glb"
+/// How far from the middle one can stand, and how high the eyes are.
+priv const NEAR: f32 = 5.5
+priv const FAR: f32 = 11.0
+priv const EYES: f32 = 2.3
+
+priv const NAME: str = "Guard the Avocado"
+
+/// Before the first level the camera goes around it by itself. Paused, everything stands still.
+@derive(Copy, Eq) priv enum Screen { Title, Playing, Paused }
+priv fn title_menu() -> engine.Menu { engine.Menu.new(["Play", "Quit"]) }
+priv fn pause_menu() -> engine.Menu { engine.Menu.new(["Resume", "Restart", "Quit"]) }
+
+priv struct Look { model: engine.MeshId, skin: engine.TextureId, cube: engine.MeshId, stand: engine.MeshId, stone: engine.TextureId, crate_: engine.TextureId, floor: engine.MeshId, tiles: engine.TextureId, valley: Option<engine.Valley> }
+priv struct Noises { thud: engine.SoundId, whoosh: engine.SoundId, splat: engine.SoundId, won: engine.SoundId, lost: engine.SoundId }
+priv struct Play { game: Game, look: Look, noises: Noises, camera: engine.Camera = engine.Camera { eye: math.Vec3 { x: 0.0, y: EYES, z: 8.5 }, pitch: -0.06 }, clock: engine.Clock = engine.Clock {}, font: engine.Font, screen: Screen = .Title, menu: engine.Menu, actor: Actor = Actor {} }
+
+pub struct Trouble { pub message: str }
+priv fn trouble(what: str) -> Trouble { Trouble { message: what.clone() } }
+
+priv fn load(mut a: engine.Assets) -> Play needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let file = try { std.sys.Fs.read(MODEL)? } catch { std.sys.IoError { .. } => fail trouble("can't read $MODEL") }
+    let model = (try { engine.read_glb(file)? } catch { engine.BadModel { why } => fail trouble("$MODEL: $why") }).grounded(AVOCADO_SCALE)
+    let original = try { model.material()? } catch { engine.BadModel { why } => fail trouble("$MODEL: $why") }
+    let font = try { a.lettering()? } catch { engine.BadModel { why } => fail trouble(why) }
+    let skin = if a.woodcut { engine.Material.linocut(move original) } else { move original }
+    let cube = a.add_model(engine.Model.cuboid(math.Vec3.ONE))
+    let floor = if a.woodcut { engine.river_floor() } else { engine.Model.cuboid(math.Vec3.new(60.0, 0.5, 60.0)) }
+    let valley: Option<engine.Valley> = .None
+    let (stand,stone,tiles) = if a.woodcut {
+        valley = .Some(try { engine.Valley.load(mut a)? } catch { engine.BadModel { why } => fail trouble(why) })
+        let (block,mat) = plinth()
+        (a.add_model(block),a.add_material(move mat),a.add_material(engine.river_print()))
+    } else {
+        for i in 0..floor.uvs.len() { floor.uvs[i] = [floor.uvs[i][0]*60.0,floor.uvs[i][1]*60.0] }
+        (cube,a.add_material(engine.Material.plain(engine.Picture.solid(255,255,255),0.55)),a.add_material(engine.Material.plain(floor_picture(),0.5)))
+    }
+    let look = Look {
+        model: a.add_model(model), skin: a.add_material(move skin)
+        cube, stand, stone, crate_: a.add_material(if a.woodcut { engine.block_print() } else { crate_material() })
+        floor: a.add_model(floor), tiles, valley
+    }
+    Play { game: try { Game.new(model, 0)? } catch { _ => fail trouble("physics could not start") }, look, font: move font, menu: title_menu(), noises: Noises { thud: a.add_sound(thud()), whoosh: a.add_sound(whoosh()), splat: a.add_sound(splat()), won: a.add_sound(won()), lost: a.add_sound(lost()) } }
+}
+
+/// Walks around the middle, always as high.
+priv fn walked(c: engine.Camera, input: engine.Input, seconds: f32) -> engine.Camera {
+    let turned = c.turned(input.look)
+    let (ahead, right) = (math.Vec3.new(std.f32.sin(turned.yaw), 0.0, -std.f32.cos(turned.yaw)), turned.right())
+    let at = c.eye.add(right.scale(input.walk[0] * 5.0 * seconds)).add(ahead.scale(input.walk[2] * 5.0 * seconds))
+    let far = std.f32.max((at.x * at.x + at.z * at.z).sqrt(), 0.01)
+    let kept = std.num.clamp(far, NEAR, FAR) / far
+    turned.eye = math.Vec3.new(at.x * kept, EYES, at.z * kept)
+    turned
+}
+
+/// A box of this size somewhere, turned like the camera if there is one.
+priv fn placed(at: math.Vec3, half: math.Vec3, turn: math.Quat = math.Quat.IDENTITY) -> math.Mat4 {
+    let m = math.Mat4.from_rotation_translation(turn, at)
+    math.Mat4 { x_axis: longer(m.x_axis, half.x), y_axis: longer(m.y_axis, half.y), z_axis: longer(m.z_axis, half.z), w_axis: m.w_axis }
+}
+priv fn longer(v: math.Vec4, by: f32) -> math.Vec4 { math.Vec4 { x: v.x * by, y: v.y * by, z: v.z * by, w: v.w * by } }
+
+/// One turn of the game or of a menu in front of it.
+priv fn turn(mut p: Play, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    if p.screen is .Playing {
+        if !t.input.back { return ran(mut p, t)? }
+        p.screen = .Paused
+        p.menu = pause_menu()
+        return ran(mut p, still(t))?
+    }
+    let wide = engine.HIGH * t.width.to_f32() / t.height.to_f32()
+    let picked = p.menu.hear(t.input, wide)
+    match (p.screen, picked) {
+        (.Title, .Some(0)) => p.screen = .Playing
+        (.Title, .None) => { if t.input.back { return .None }; p.camera = circled(p.camera, t.elapsed) }
+        (.Paused, .Some(0)) => p.screen = .Playing
+        (.Paused, .Some(1)) => { p.screen = .Playing; try { p.game.again()? } catch { _ => fail trouble("physics stopped") } }
+        (.Paused, .None) => if t.input.back { p.screen = .Playing }
+        _ => return .None
+    }
+    ran(mut p, still(t))?
+}
+/// The same turn without anything that the player does, and without time.
+priv fn still(t: engine.Turn) -> engine.Turn { engine.Turn { input: engine.Input {}, elapsed: 0, width: t.width, height: t.height } }
+
+/// Once around in 50 seconds, with the pedestal to the right of the menu.
+priv fn circled(c: engine.Camera, elapsed: u64) -> engine.Camera {
+    let around = std.f32.atan2(c.eye.x, c.eye.z) + std.num.min(elapsed, 100_000_000).to_f32() / 1.0e9 * 0.126
+    engine.Camera { eye: math.Vec3.new(std.f32.sin(around) * 7.5, EYES, std.f32.cos(around) * 7.5), yaw: -around - 0.22, pitch: -0.08 }
+}
+
+priv fn ran(mut p: Play, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    p.camera = walked(p.camera, t.input, std.num.min(t.elapsed, 100_000_000).to_f32() / 1.0e9)
+    let tick = p.clock.advance(t.elapsed)
+    p.clock = tick.clock
+    try {
+        if t.input.reset { p.game.again()? }
+        if t.input.fire { let way = p.camera.forward(); p.game.throw(p.camera.eye.add(way.scale(0.8)), way)? }
+        for _ in 0..tick.steps { p.game.step()? }
+    } catch { _ => fail trouble("physics stopped") }
+    let out = shown(p, tick.blend, t.width.to_f32() / t.height.to_f32())
+    out.sounds = heard(p.noises, p.game.take_noises())
+    out.over = in_front(p, t)
+    .Some(out)
+}
+
+priv fn color(r: f32, g: f32, b: f32) -> math.Vec3 { math.Vec3.new(r, g, b) }
+
+priv fn heard(n: Noises, all: Vec<Noise>) -> Vec<engine.Heard> {
+    let on = math.Vec3.new(0.0, TOP + 0.9, 0.0)
+    let out: Vec<engine.Heard> = []
+    for i in 0..all.len() {
+        out.push(match all[i] {
+            // Faster is louder, and a little higher. No two are quite the same.
+            .Knock { at, speed } => engine.Heard { sound: n.thud, at: .Some(at), volume: std.f32.min(speed * speed / 90.0, 1.0), speed: 0.82 + std.f32.min(speed * 0.012, 0.2) + ((at.x * 37.0).abs() % 1.0) * 0.3 }
+            .Throw => engine.Heard { sound: n.whoosh, volume: 0.5 }
+            .Splat => engine.Heard { sound: n.splat, at: .Some(on), volume: 1.6 }
+            .Won => engine.Heard { sound: n.won, volume: 0.7 }
+            .Lost => engine.Heard { sound: n.lost, volume: 0.7 }
+        })
+    }
+    out
+}
+
+/// What is written over the picture.
+priv fn in_front(p: Play, t: engine.Turn) -> Vec<u8> {
+    let o = engine.Overlay.new(t.width, t.height)
+    if p.font.printed() {
+        match p.screen {
+            .Title => p.menu.print(mut o,p.font,"Guard the","Avocado","Clear the crates in ten throws.","Keep the avocado safe.")
+            .Paused => p.menu.print(mut o,p.font,"Paused","","WASD to move. Click to throw.","Press R to restart the level.")
+            .Playing => printed_hud(mut o,p.font,p.game)
+        }
+        return o.bytes
+    }
+    if !(p.screen is .Playing) { p.menu.draw(mut o, p.font, if p.screen is .Title { NAME } else { "Paused" }); return o.bytes }
+    let middle = o.wide * 0.5
+    o.text(p.font, "Level ${p.game.level + 1}", 56.0, 92.0, 48.0, engine.WHITE)
+    o.text(p.font, "${p.game.left()} left", o.wide - 56.0, 92.0, 48.0, engine.WHITE, .Right)
+    // One mark for each throw, faint when it is gone.
+    for i in 0..THROWS { o.panel(middle + (i.to_f32() - THROWS.to_f32() * 0.5) * 34.0 + 5.0, 1000.0, 24.0, 24.0, if i < p.game.throws { engine.WHITE } else { engine.WHITE.fade(0.22) }) }
+    match p.game.phase {
+        .Playing => o.panel(middle - 3.0, engine.HIGH * 0.5 - 3.0, 6.0, 6.0, engine.WHITE)
+        .Won => o.text(p.font, "Cleared", middle, 330.0, 150.0, engine.WHITE, .Middle)
+        .Lost => o.text(p.font, if p.game.is_hit { "Guacamole" } else { "Out of throws" }, middle, 330.0, 150.0, engine.WHITE, .Middle)
+    }
+    o.bytes
+}
+
+priv fn shown(p: Play, blend: f32, aspect: f32) -> engine.Shown {
+    let g = p.game
+    let print = p.font.printed()
+    let data: Vec<u8> = []
+    engine.push_instance(mut data, math.Mat4.from_translation(math.Vec3.new(0.0, TOP, 0.0)), if g.phase is .Lost { color(1.0, 0.25, 0.2) } else { math.Vec3.ONE })
+    let crates: u64 = 0
+    for b in g.seen(blend) {
+        let shade = 0.82 + (crates * 7 % 5).to_f32() * 0.07
+        let tint = if print {
+            if b.is_thrown { color(0.064,0.059,0.05) } else if b.is_up { color(0.66,0.041,0.013) } else { color(1.0,0.99,0.93) }
+        } else if b.is_thrown { color(0.16, 0.2, 0.3) } else if g.phase is .Lost { color(0.75, 0.12, 0.08) } else if g.phase is .Won { color(0.3, 0.75, 0.25) } else if b.is_up { color(0.9, 0.5, 0.16) } else { color(0.6, 0.55, 0.48) }
+        engine.push_instance(mut data, placed(b.pose.at, math.Vec3.ONE.scale(BOX), b.pose.turn), tint.scale(shade))
+        crates += 1
+    }
+    engine.push_instance(mut data, placed(math.Vec3.new(0.0, TOP - PEDESTAL.y, 0.0), PEDESTAL), if print { math.Vec3.ONE } else { color(0.5, 0.47, 0.42) })
+    engine.push_instance(mut data, math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)), if print { math.Vec3.ONE } else { color(0.24, 0.33, 0.2) })
+    let shown = engine.Shown {
+        frame: p.camera.frame(aspect), instances: data
+        draws: [
+            engine.Draw { mesh: p.look.model, texture: p.look.skin, first: 0, count: 1 }
+            engine.Draw { mesh: p.look.cube, texture: p.look.crate_, first: 1, count: crates }
+            engine.Draw { mesh: p.look.stand, texture: p.look.stone, first: 1 + crates, count: 1 }
+            engine.Draw { mesh: p.look.floor, texture: p.look.tiles, first: 2 + crates, count: 1 }
+        ]
+    }
+    if p.look.valley is .Some(v) { v.draw(mut shown) }
+    shown
+}
+
+/// Plays by itself.
+priv fn acted(mut p: Play, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } {
+    p.screen = .Playing
+    let fire = p.actor.act(p.game, mut p.camera)
+    turn(mut p, engine.Turn { input: engine.Input { fire }, elapsed: engine.STEP_NS, width: t.width, height: t.height })?
+}
+
+/// The title by itself, and a game that is paused all the time.
+priv fn titled(mut p: Play, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } { turn(mut p, engine.Turn { input: engine.Input {}, elapsed: engine.STEP_NS, width: t.width, height: t.height })? }
+priv fn paused(mut p: Play, t: engine.Turn) -> Option<engine.Shown> fails { Trouble } { let _ = acted(mut p, t)?; turn(mut p, engine.Turn { input: engine.Input { back: true }, elapsed: engine.STEP_NS, width: t.width, height: t.height })? }
+
+priv fn captured(mut p: Play, t: engine.Turn) -> Option<engine.Shown> needs { std.sys.Env } fails { Trouble } {
+    let args = std.os.args()
+    if args.len() == 4 && args[3] == "title" { return titled(mut p, t)? }
+    if args.len() == 4 && args[3] == "paused" { return paused(mut p, t)? }
+    acted(mut p, t)?
+}
+
+/// Draws `count` steps, and saves the last.
+priv fn shot(mode: str, count: u64, path: str) needs { engine.Drawing, amdgpu.Kernel, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bgpu.Error, amdgpu.Error, engine.NotDrawn, Trouble, std.sys.IoError } {
+    if count == 0 { fail trouble("expected a positive frame count") }
+    let emulated = mode == "--emulate"
+    let (w, h) = if emulated { (333u32, 181u32) } else { (1920u32, 1080u32) }
+    if mode == "--vulkan" { engine.play_unseen<Play>(w,h,count,load,captured)?.0.save_png(path)?; return }
+    let picture = if emulated {
+        let (plan, shown) = engine.play_planned<Play>(w, h, count, load, captured)?
+        plan.emulate(shown, w, h)?
+    } else { engine.play_bare_unseen<Play>(w, h, count, load, captured)?.0 }
+    picture.save_png(path)?
+    if mode != "--shot" {
+        let theirs = engine.play_unseen<Play>(w, h, count, load, captured)?.0
+        theirs.save_png("$path.vulkan.png")?
+        let report = picture.check_rgb(theirs, emulated)?
+        std.sys.Stdio.write_out("$report\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, wayland.Kernel, amdgpu.Kernel, systole_pad.Drivers, sound.Kernel, engine.Reel, std.Log.Null } {
+        let args = std.os.args()
+        let usage = "usage: guard [--portable | --native | --shot|--vulkan|--compare|--emulate STEPS out.png [title | paused] | --timings STEPS | --film STEPS]"
+        let why = try {
+            if (args.len() == 3 || args.len() == 4) && (args[0] == "--shot" || args[0] == "--vulkan" || args[0] == "--compare" || args[0] == "--emulate") {
+                if args.len() == 4 && args[3] != "title" && args[3] != "paused" { fail trouble(usage) }
+                shot(args[0], std.num.parse_u64(args[1])?, args[2])?
+            } else if args.len() == 2 && args[0] == "--timings" {
+                let report = engine.benchmark<Play>(NAME, std.num.parse_u64(args[1])?, load, acted)?
+                std.sys.Stdio.write_out("$report\n")?
+            } else if args.len() == 2 && args[0] == "--film" { engine.film<Play>(1920, 1080, std.num.parse_u64(args[1])?, load, acted)?
+            } else if args.len() == 0 || args.len() == 1 && args[0] == "--portable" { engine.play<Play>("Timshel / $NAME", load, turn)?
+            } else if args.len() == 1 && args[0] == "--native" { engine.play_direct<Play>("Timshel / $NAME", load, turn)?
+            } else { fail Trouble { message: usage } }
+            return 0
+        } catch {
+            Trouble { message } => message
+            bgpu.Error { message, .. } => message
+            bgpu_window.Error { message } => message
+            wayland.Error { message } => message
+            amdgpu.Error { message, code } => "$message (error $code)"
+            engine.NoWindow { message } => message
+            engine.NotDrawn { message } => message
+            _ => usage
+        }
+        std.sys.Stdio.eprintln(why)
+        1
+    } }
+}

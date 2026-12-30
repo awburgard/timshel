@@ -1,0 +1,223 @@
+/// Draws instanced meshes with shadows, 4x antialiasing and premultiplied alpha.
+namespace engine
+
+pub bundle Drawing = { bgpu.Gpu, std.Log }
+
+priv const SAMPLES: u32 = 4
+priv const DEPTH: bgpu_types.TextureFormat = .Depth32Float
+@derive(Copy) priv struct GpuMesh { corners: bgpu.Buffer, order: bgpu.Buffer, count: u64 }
+@derive(Copy) priv struct Canvas { width: u32, height: u32, color: bgpu.Texture, color_view: bgpu.TextureView, depth: bgpu.Texture, depth_view: bgpu.TextureView }
+
+pub struct Renderer {
+    priv format: bgpu_types.TextureFormat
+    priv mesh_pipeline: bgpu.RenderPipeline
+    priv glass_pipeline: bgpu.RenderPipeline
+    priv shadow_pipeline: bgpu.RenderPipeline
+    priv sky_pipeline: bgpu.RenderPipeline
+    priv over_pipeline: bgpu.RenderPipeline
+    priv sheet_group: bgpu.BindGroup
+    priv overlay: bgpu.Buffer
+    priv picture_layout: bgpu.BindGroupLayout
+    priv sampler: bgpu.Sampler
+    priv linear_sampler: bgpu.Sampler
+    priv frame: bgpu.Buffer
+    priv frame_group: bgpu.BindGroup
+    priv shadow_view: bgpu.TextureView
+    priv shadow_group: bgpu.BindGroup
+    priv canvas: Canvas
+    priv instances: bgpu.Buffer
+    priv room: u64
+    priv posed: bgpu.Buffer
+    priv posed_room: u64 = CORNER_SIZE
+    priv meshes: Vec<GpuMesh> = []
+    priv textures: Vec<bgpu.BindGroup> = []
+}
+
+priv fn canvas(d: bgpu.Device, format: bgpu_types.TextureFormat, width: u32, height: u32) -> Canvas needs { Drawing } {
+    let usage = bgpu_types.TextureUsages.RENDER_ATTACHMENT
+    let size = bgpu_types.Extent3d { width, height }
+    let color = d.create_texture(size: size, sample_count: SAMPLES, format: format, usage: usage)
+    let depth = d.create_texture(size: size, sample_count: SAMPLES, format: DEPTH, usage: usage)
+    Canvas { width, height, color, color_view: d.create_view(color), depth, depth_view: d.create_view(depth) }
+}
+
+priv fn instance_buffer(d: bgpu.Device, size: u64) -> bgpu.Buffer needs { Drawing } {
+    d.create_buffer(size: size, usage: bgpu_types.BufferUsages.VERTEX | bgpu_types.BufferUsages.COPY_DST)
+}
+
+pub fn Renderer.new(d: bgpu.Device, format: bgpu_types.TextureFormat, assets: Assets) -> Renderer needs { Drawing } {
+    let (vertex, fragment) = (bgpu_types.ShaderStages.VERTEX, bgpu_types.ShaderStages.FRAGMENT)
+    let source = material_source(assets, FROM_ATTRIBUTES)
+    let module = d.create_shader_module(source: .Wgsl(source))
+    let frame_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: vertex | fragment, ty: .Buffer { ty: .Uniform, has_dynamic_offset: false, min_binding_size: .Some(FRAME_SIZE) } }
+    ])
+    let shadow_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: fragment, ty: .Texture { sample_type: .Depth, view_dimension: .D2, multisampled: false } }
+        .{ binding: 1, visibility: fragment, ty: .Sampler(.Comparison) }
+    ])
+    let picture_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: fragment, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+        .{ binding: 1, visibility: fragment, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+        .{ binding: 2, visibility: fragment, ty: .Sampler(.Filtering) }
+    ])
+    let corner = bgpu.vertex_attributes([(0, .Float32x3), (1, .Float32x3), (2, .Float32x2), (8, .Float32x4)])
+    let instance = bgpu.vertex_attributes([(3, .Float32x4), (4, .Float32x4), (5, .Float32x4), (6, .Float32x4), (7, .Float32x4)])
+    let layout = d.create_pipeline_layout(bind_group_layouts: [.Some(frame_layout), .Some(shadow_layout), .Some(picture_layout)])
+    let pipelines: Vec<bgpu.RenderPipeline> = []
+    for blend in [false, true] {
+        pipelines.push(d.create_render_pipeline(
+            label: if blend { "glass" } else { "mesh" }, layout: .Some(layout)
+            vertex: .{ module: module, entry_point: "mesh_vertex", buffers: [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: INSTANCE_SIZE, step_mode: .Instance, attributes: instance })] }
+            fragment: .Some(.{ module: module, entry_point: if blend { "glass_fragment" } else { "mesh_fragment" }, targets: [.Some(.{ format: format, blend: if blend { .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING) } else { .None } })] })
+            primitive: .{ cull_mode: .Some(.Back) }
+            depth_stencil: .Some(.{ format: DEPTH, depth_write_enabled: .Some(!blend), depth_compare: .Some(.Less) })
+            multisample: .{ count: SAMPLES }
+        ))
+    }
+    let shadow_pipeline = d.create_render_pipeline(
+        label: "shadow", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(frame_layout)]))
+        vertex: .{ module: module, entry_point: "shadow_vertex", buffers: [.Some(.{ array_stride: CORNER_SIZE, attributes: corner }), .Some(.{ array_stride: INSTANCE_SIZE, step_mode: .Instance, attributes: instance })] }
+        primitive: .{ cull_mode: .Some(.Back) }
+        depth_stencil: .Some(.{ format: DEPTH, depth_write_enabled: .Some(true), depth_compare: .Some(.Less), bias: bgpu_types.DepthBiasState { constant: 2, slope_scale: 2.0 } })
+    )
+    let sky_pipeline = d.create_render_pipeline(
+        label: "sky", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(frame_layout)])), vertex: .{ module: module, entry_point: "sky_vertex", buffers: [] }
+        fragment: .Some(.{ module: module, entry_point: "sky_fragment", targets: [.Some(.{ format: format })] })
+        depth_stencil: .Some(.{ format: DEPTH, depth_write_enabled: .Some(false), depth_compare: .Some(.LessEqual) }), multisample: .{ count: SAMPLES }
+    )
+    let sheet_layout = d.create_bind_group_layout(entries: [
+        .{ binding: 0, visibility: fragment, ty: .Texture { sample_type: .Float { filterable: true }, view_dimension: .D2, multisampled: false } }
+        .{ binding: 1, visibility: fragment, ty: .Sampler(.Filtering) }
+    ])
+    let over_source = "$OVER$OVER_FROM_ATTRIBUTES"
+    let over_module = d.create_shader_module(source: .Wgsl(over_source))
+    let over_pipeline = d.create_render_pipeline(
+        label: "over", layout: .Some(d.create_pipeline_layout(bind_group_layouts: [.Some(sheet_layout)]))
+        vertex: .{ module: over_module, entry_point: "over_vertex", buffers: [.Some(.{ array_stride: PAINTED_SIZE, step_mode: .Instance, attributes: bgpu.vertex_attributes([(0, .Float32x4), (1, .Float32x4), (2, .Float32x4), (3, .Float32x4)]) })] }
+        fragment: .Some(.{ module: over_module, entry_point: "over_fragment", targets: [.Some(.{ format: format, blend: .Some(bgpu_types.BlendState.PREMULTIPLIED_ALPHA_BLENDING) })] })
+    )
+    let sheet_sampler = d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat, mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear)
+    let frame = d.create_buffer(size: FRAME_SIZE, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let shadow = d.create_texture(size: .{ width: SHADOW_SIZE, height: SHADOW_SIZE }, format: DEPTH, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let shadow_view = d.create_view(shadow)
+    let compare = d.create_sampler(mag_filter: .Linear, min_filter: .Linear, compare: .Some(.LessEqual))
+    let room = 256 * INSTANCE_SIZE
+    let r = Renderer {
+        format, mesh_pipeline: pipelines[0], glass_pipeline: pipelines[1], shadow_pipeline, sky_pipeline, over_pipeline, picture_layout, frame, shadow_view, room
+        sampler: d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat, mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Linear, anisotropy_clamp: 8)
+        linear_sampler: sheet_sampler
+        frame_group: d.create_bind_group(layout: frame_layout, entries: [.{ binding: 0, resource: .Buffer(.{ buffer: frame }) }])
+        shadow_group: d.create_bind_group(layout: shadow_layout, entries: [.{ binding: 0, resource: .TextureView(shadow_view) }, .{ binding: 1, resource: .Sampler(compare) }])
+        sheet_group: d.create_bind_group(layout: sheet_layout, entries: [.{ binding: 0, resource: .TextureView(uploaded(d, assets.sheet.clone(), .Rgba8Unorm)) }, .{ binding: 1, resource: .Sampler(sheet_sampler) }])
+        overlay: instance_buffer(d, MOST_PAINTED * PAINTED_SIZE)
+        canvas: canvas(d, format, 1, 1)
+        instances: instance_buffer(d, room), posed: instance_buffer(d, CORNER_SIZE)
+    }
+    for m in assets.meshes { r.add_mesh(d, m.corners, m.order) }
+    for t in assets.textures { r.add_material(d, t) }
+    r
+}
+
+priv fn Renderer.add_mesh(mut r: Renderer, d: bgpu.Device, corners: [u8], order: [u32]) needs { Drawing } {
+    let bytes: Vec<u8> = Vec.with_capacity(order.len() * 4)
+    for i in order { bytes.push_u32_le(i) }
+    let copied = bgpu_types.BufferUsages.COPY_DST
+    let mesh = GpuMesh {
+        corners: d.create_buffer(size: corners.len(), usage: bgpu_types.BufferUsages.VERTEX | copied)
+        order: d.create_buffer(size: bytes.len(), usage: bgpu_types.BufferUsages.INDEX | copied)
+        count: order.len()
+    }
+    d.write_buffer(mesh.corners, 0, corners)
+    d.write_buffer(mesh.order, 0, bytes)
+    r.meshes.push(mesh)
+}
+
+/// Uploads a picture with all its smaller copies.
+priv fn uploaded(d: bgpu.Device, move picture: Picture, format: bgpu_types.TextureFormat) -> bgpu.TextureView needs { Drawing } {
+    let levels = picture.with_smaller()
+    let texture = d.create_texture(
+        size: .{ width: levels[0].width.to_u32(), height: levels[0].height.to_u32() }, mip_level_count: levels.len().to_u32()
+        format: format, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST
+    )
+    for i in 0..levels.len() {
+        let (w, h) = (levels[i].width.to_u32(), levels[i].height.to_u32())
+        d.write_texture(.{ texture: texture, mip_level: i.to_u32() }, levels[i].pixels, .{ bytes_per_row: .Some(w * 4), rows_per_image: .Some(h) }, .{ width: w, height: h })
+    }
+    d.create_view(texture)
+}
+priv fn Renderer.add_material(mut r: Renderer, d: bgpu.Device, m: Material) needs { Drawing } {
+    let (color, surface) = (uploaded(d, m.color.clone(), .Rgba8UnormSrgb), uploaded(d, m.surface.clone(), .Rgba8Unorm))
+    let sampler = if m.anisotropic { r.sampler } else { r.linear_sampler }
+    r.textures.push(d.create_bind_group(layout: r.picture_layout, entries: [.{ binding: 0, resource: .TextureView(color) }, .{ binding: 1, resource: .TextureView(surface) }, .{ binding: 2, resource: .Sampler(sampler) }]))
+}
+
+priv fn Renderer.draw_all(r: Renderer, mut pass: bgpu.RenderPass, draws: [Draw], textured: bool) {
+    pass.set_bind_group(0, r.frame_group)
+    pass.set_vertex_buffer(1, r.instances)
+    for x in draws {
+        if x.count == 0 || (!textured && (!x.shadow || x.blend)) { continue }
+        let mesh = r.meshes[x.mesh.at]
+        if textured { pass.set_bind_group(2, r.textures[x.texture.at]) }
+        if x.posed is .Some(offset) { pass.set_vertex_buffer(0, r.posed, offset) } else { pass.set_vertex_buffer(0, mesh.corners) }
+        pass.set_index_buffer(mesh.order, .Uint32)
+        pass.draw_indexed(0..mesh.count, 0, x.first..x.first + x.count)
+    }
+}
+
+/// The sky goes behind opaque geometry and before the transparent surfaces.
+pub fn Renderer.paint(mut r: Renderer, d: bgpu.Device, target: bgpu.TextureView, width: u32, height: u32, frame: Frame, instances: [u8], draws: [Draw], over: [u8], posed: [u8] = []) needs { Drawing } requires over.len() <= MOST_PAINTED * PAINTED_SIZE {
+    if r.canvas.width != width || r.canvas.height != height {
+        d.drop(r.canvas.color)
+        d.drop(r.canvas.depth)
+        r.canvas = canvas(d, r.format, width, height)
+    }
+    if instances.len() > r.room {
+        d.drop(r.instances)
+        r.room = instances.len() * 2
+        r.instances = instance_buffer(d, r.room)
+    }
+    if posed.len() > r.posed_room {
+        d.drop(r.posed)
+        r.posed_room = posed.len() * 2
+        r.posed = instance_buffer(d, r.posed_room)
+    }
+    if posed.len() > 0 { d.write_buffer(r.posed, 0, posed) }
+    d.write_buffer(r.frame, 0, frame.bytes(width, height))
+    if instances.len() > 0 { d.write_buffer(r.instances, 0, instances) }
+
+    let encoder = d.create_command_encoder()
+    let shadow = encoder.begin_render_pass(color_attachments: [], depth_stencil_attachment: .Some(.{ view: r.shadow_view, depth_ops: .Some(.{ load: .Clear(1.0) }) }))
+    shadow.set_pipeline(r.shadow_pipeline)
+    r.draw_all(mut shadow, draws, false)
+    shadow.end(mut encoder)
+    let pass = encoder.begin_render_pass(
+        color_attachments: [.Some(.{ view: r.canvas.color_view, resolve_target: .Some(target), ops: .{ load: .Clear(.{ r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: .Discard } })]
+        depth_stencil_attachment: .Some(.{ view: r.canvas.depth_view, depth_ops: .Some(.{ load: .Clear(1.0), store: .Discard }) })
+    )
+    let ordered = layers(draws)
+    let split: u64 = 0
+    while split < ordered.len() && !ordered[split].blend { split += 1 }
+    pass.set_pipeline(r.mesh_pipeline)
+    pass.set_bind_group(1, r.shadow_group)
+    r.draw_all(mut pass, ordered[..split], true)
+    pass.set_pipeline(r.sky_pipeline)
+    pass.set_bind_group(0, r.frame_group)
+    pass.draw(0..3)
+    if split < ordered.len() {
+        pass.set_pipeline(r.glass_pipeline)
+        pass.set_bind_group(1, r.shadow_group)
+        r.draw_all(mut pass, ordered[split..], true)
+    }
+    pass.end(mut encoder)
+    if painted(over) > 0 {
+        d.write_buffer(r.overlay, 0, over)
+        let front = encoder.begin_render_pass(color_attachments: [.Some(.{ view: target, ops: .{ load: .Load } })])
+        front.set_pipeline(r.over_pipeline)
+        front.set_bind_group(0, r.sheet_group)
+        front.set_vertex_buffer(0, r.overlay)
+        front.draw(0..6, 0..painted(over))
+        front.end(mut encoder)
+    }
+    let _ = d.submit([encoder.finish()])
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    deps: [
+        Dep { name: "engine", allow_ffi: true, caps: [.Env, .Fs, .Clock] }
+        Dep { name: "wayland", allow_ffi: true }
+        Dep { name: "sound", allow_ffi: true }
+        Dep { name: "amdgpu", allow_ffi: true }
+        Dep { name: "shade" }
+        Dep { name: "bbox3d" }
+        Dep { name: "bgpu_types", caps: [.Env] }
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_window", allow_ffi: true, caps: [.Env] }
+        Dep { name: "systole_pad", allow_ffi: true, caps: [.Fs] }
+        Dep { name: "image" }
+        Dep { name: "math" }
+    ]
+    ffi: Ffi {}
+}

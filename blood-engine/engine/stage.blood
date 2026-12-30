@@ -1,0 +1,174 @@
+/// Where pictures go: a window, or a texture that nobody sees.
+namespace engine
+
+/// What a program that opens a window needs.
+pub bundle Playing = { Drawing, bgpu_window.System, systole_pad.Drivers, sound.Kernel, std.sys.Env, std.sys.Fs, std.sys.Clock }
+
+priv fn device(adapter: bgpu.Adapter) -> bgpu.Device needs { Drawing } fails { bgpu.Error } {
+    adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+}
+
+/// The picture that a turn asks for.
+pub struct Shown {
+    pub frame: Frame, pub instances: Vec<u8> = [], pub draws: Vec<Draw> = []
+    pub sounds: Vec<Heard> = [], pub over: Vec<u8> = []
+    /// Animated geometry, packed once per frame and shared by the shadow and color passes.
+    pub posed: Vec<u8> = []
+}
+
+/// Opens a window and calls `turn` for every picture until it answers `.None` or the window is closed. `load` runs once, before that.
+pub fn play<S: std.Storable>(title: str, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) needs { Playing } fails { bgpu.Error, bgpu_window.Error, E } {
+    let window = bgpu_window.Window.open(title: title.clone(), width: 1600, height: 900)?
+    defer window.close()
+    let instance = bgpu.Instance.from_env(window.handle().display)
+    defer instance.close()
+    let surface = instance.create_surface(window.handle())?
+    defer surface.close()
+    let adapter = instance.request_adapter(compatible_surface: .Some(surface))?
+    defer adapter.close()
+    let d = device(adapter)?
+    defer d.close()
+    let (width, height) = window.size()
+    let .Some(config) = surface.get_default_config(adapter, std.num.max(width, 1), std.num.max(height, 1)) else { fail bgpu.Error { kind: .Unavailable, message: "the GPU can't show anything in a window" } }
+    let format = config.format.add_srgb_suffix()
+    config.view_formats = [format]
+    surface.configure(d, config)
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let r = Renderer.new(d, format, assets)
+    let audio = Audio.open(title, assets)
+    let lines = audio.lines()
+    defer hang_up(lines)
+    let pads = systole_pad.Reader.open()
+    defer pads.close()
+    let controls = Controls {}
+    let last = std.perf.now_ns()
+    while window.is_open() {
+        audio.feed()
+        while window.next_event() is .Some(e) {
+            if e is .Resized { width: w, height: h } && w > 0 && h > 0 { config.width = w; config.height = h; surface.configure(d, config) }
+            controls.hear(e)
+        }
+        // The pointer can arrive after the window opens, or be replaced when a device reconnects.
+        // bgpu-window leaves an existing lock alone and requests a new one only when needed.
+        window.hold_mouse(true)
+        let input = controls.take(pads.read(std.sys.Clock.now()))
+        if input.quit { return }
+        let now = std.perf.now_ns()
+        let elapsed = now - last
+        last = now
+        let .Some(shown) = turn(mut state, Turn { input, elapsed, width: config.width, height: config.height })? else { return }
+        audio.start(shown)
+        let picture = try { surface.get_current_texture(d)? } catch { why => {
+            if why is .Lost | .Validation { fail bgpu.Error { kind: .Unavailable, message: "the window's surface was lost" } }
+            if why is .Outdated { surface.configure(d, config) }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        } }
+        r.paint(d, d.create_view(picture.texture(), .{ format: .Some(format) }), config.width, config.height, shown.frame, shown.instances, shown.draws, shown.over, shown.posed)
+        picture.present(surface, d)
+    }
+}
+
+/// Draws `count` pictures without a window, waiting for the GPU after each. Answers the last one and how long each took, in nanoseconds.
+pub fn play_unseen<S: std.Storable>(width: u32, height: u32, count: u64, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) -> (Picture, Vec<u64>) needs { Drawing, std.sys.Env } fails { bgpu.Error, E } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let d = device(adapter)?
+    defer d.close()
+    let format = bgpu_types.TextureFormat.Rgba8UnormSrgb
+    let target = d.create_texture(size: .{ width: width, height: height }, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC)
+    let onto = d.create_view(target)
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let r = Renderer.new(d, format, assets)
+    let times: Vec<u64> = []
+    for _ in 0..count {
+        let .Some(shown) = turn(mut state, Turn { input: Input {}, elapsed: STEP_NS, width, height })? else { break }
+        let start = std.perf.now_ns()
+        r.paint(d, onto, width, height, shown.frame, shown.instances, shown.draws, shown.over, shown.posed)
+        let _ = try d.poll()
+        times.push(std.perf.now_ns() - start)
+    }
+    (read_back(d, target, width.to_u64(), height.to_u64())?, times)
+}
+
+/// The same through our own driver, with the times of the whole way there and back.
+pub fn play_bare_unseen<S: std.Storable>(width: u32, height: u32, count: u64, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) -> (Picture, Vec<u64>, Vec<[u64; 6]>) needs { amdgpu.Kernel } fails { amdgpu.Error, NotDrawn, E } {
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let b = Bare.open(Plan.new(assets)?)?
+    defer b.close()
+    let picture = b.picture(width, height)?
+    let times: Vec<u64> = []
+    let spent: Vec<[u64; 6]> = []
+    for _ in 0..count {
+        let .Some(shown) = turn(mut state, Turn { input: Input {}, elapsed: STEP_NS, width, height })? else { break }
+        let start = std.perf.now_ns()
+        b.paint(shown, Target { address: PICTURES_AT, width, height }, picture)?
+        times.push(std.perf.now_ns() - start)
+        spent.push(b.spent)
+    }
+    (b.read(picture, width, height)?, times, spent)
+}
+
+/// Writes all of it, if somebody takes it.
+priv fn reeled(file: i32, bytes: [u8]) -> bool needs { Reel } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let part = bytes[done..]
+        let n = Reel.write(file, part, part.len())
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+/// The output of the program.
+pub extern service Reel { priv fn write(file: i32, @ptr bytes: [u8], count: u64) -> i64 = "write" }
+
+/// Draws `count` pictures through our own driver, 60 for each second, and writes each to the output of
+/// the program, 4 bytes for each pixel with red first. If a file is open as number 3, it gets the sound: two numbers with a point for each
+/// of 48000 moments a second.
+pub fn film<S: std.Storable>(width: u32, height: u32, count: u64, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) needs { amdgpu.Kernel, Reel } fails { amdgpu.Error, NotDrawn, E } {
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let b = Bare.open(Plan.new(assets)?)?
+    defer b.close()
+    let picture = b.picture(width, height)?
+    let mixer = sound.Mixer.new(assets.sounds)
+    for _ in 0..count {
+        let .Some(shown) = turn(mut state, Turn { input: Input {}, elapsed: STEP_NS, width, height })? else { break }
+        for h in shown.sounds { h.start(mut mixer, shown.frame) }
+        let heard: Vec<u8> = []
+        for x in mixer.next(sound.RATE / 60) { push_f32(mut heard, x) }
+        let _ = reeled(3, heard)
+        b.paint(shown, Target { address: PICTURES_AT, width, height }, picture)?
+        if !reeled(1, b.read(picture, width, height)?.pixels) { fail NotDrawn { message: "nobody takes the film" } }
+    }
+}
+
+/// The last of `count` pictures, and how it would be drawn by our driver.
+pub fn play_planned<S: std.Storable>(width: u32, height: u32, count: u64, load: (mut Assets) -> S fails E, turn: (mut S, Turn) -> Option<Shown> fails E) -> (Plan, Shown) fails { NotDrawn, E } {
+    let assets = Assets {}
+    let state = load(mut assets)?
+    let last: Option<Shown> = .None
+    for _ in 0..count { last = turn(mut state, Turn { input: Input {}, elapsed: STEP_NS, width, height })? }
+    let .Some(shown) = last else { fail NotDrawn { message: "there is no picture" } }
+    (Plan.new(assets)?, shown)
+}
+
+priv fn read_back(d: bgpu.Device, texture: bgpu.Texture, width: u64, height: u64) -> Picture needs { Drawing } fails { bgpu.Error } {
+    // The GPU wants each row to start at a multiple of 256 bytes.
+    let row = (width * 4 + 255) / 256 * 256
+    let buffer = d.create_buffer(size: row * height, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = d.create_command_encoder()
+    encoder.copy_texture_to_buffer(.{ texture: texture }, .{ buffer: buffer, layout: .{ bytes_per_row: .Some(row.to_u32()) } }, texture.size())
+    let _ = d.submit([encoder.finish()])
+    let all = d.read_buffer(buffer)?
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height { for i in 0..width * 4 { pixels.push(all[y * row + i]) } }
+    Picture { width, height, pixels }
+}

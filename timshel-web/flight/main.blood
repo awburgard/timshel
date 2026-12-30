@@ -1,0 +1,114 @@
+namespace flight
+
+@derive(Copy)
+pub struct Sample {
+    pub x: f64, pub height: f64, pub spin: f64
+    pub skips: u64, pub contact: bool, pub sinking: bool
+}
+
+/// Split the release speed into two components. Positive angles point up.
+/// Height measures clearance from the water to the bottom of the disc.
+pub fn trajectory(speed: f64, degrees: f64, height: f64) -> Vec<Sample> fails { bbox3d.WorldError } {
+    let angle = degrees*3.141592653589793/180.0
+    let vx = (speed*angle.cos()).to_f32()
+    let vy = (speed*angle.sin()).to_f32()
+    let world = bbox3d.World.new(bbox3d.WorldDef {
+        gravity: bbox3d.Vec3.new(0.0, -9.81, 0.0)
+    })?
+    let body = world.create_body(bbox3d.BodyDef {
+        body_type: .Dynamic
+        position: bbox3d.Pos.new(0.0,(height+0.01).to_f32(),0.0)
+        linear_velocity: bbox3d.Vec3.new(vx,vy,0.0)
+        angular_velocity: bbox3d.Vec3.new(0.0,32.0,0.0)
+    })?
+    let .Some(disc) = bbox3d.Hull.from_cylinder(0.02,0.055,-0.01,12) else { fail .InvalidInput }
+    let shape = world.create_hull(body,bbox3d.ShapeDef { density: 2600.0 },disc)?
+    let mass = world.body_mass(body)?
+    let river = bbox3d.Water { linear_drag: 35.0, angular_drag: 10.0 }
+    let samples = Vec.new<Sample>()
+    let skips = 0u64
+    let sinking = false
+    let submerged = 0u64
+    for tick in 0..360 {
+        let contact = false
+        // Sample the waterline four times per displayed frame.
+        if tick > 0 {
+            for _ in 0..4 {
+                if sinking { world.apply_buoyancy(shape,river,true)? }
+                world.step(1.0/240.0,1)?
+                if sinking || world.body_position(body)?.y > 0.01 { continue }
+                let v = world.body_linear_velocity(body)?
+                if v.y >= 0.0 { continue }
+                contact = true
+                // Approximate planing lift. A shallow, fast impact redirects
+                // momentum upward and dissipates some forward speed.
+                if v.x < 5.8 || -v.y > 0.62*v.x || -v.y < 1.35 {
+                    sinking = true
+                } else {
+                    // Steeper entries lose more energy to the splash.
+                    let efficiency = 1.0-2.2*std.num.max(0.0,-v.y/v.x-0.36)
+                    let lift = std.num.min(-0.76*v.y,0.32*v.x)*efficiency
+                    let impulse = bbox3d.Vec3.new(-0.16*v.x*mass,(lift-v.y)*mass,0.0)
+                    world.apply_linear_impulse_to_center(body,impulse,true)?
+                    skips += 1
+                }
+            }
+        }
+        let p = world.body_position(body)?
+        let axis = world.world_vector(body,bbox3d.Vec3.AXIS_X)?
+        samples.push(Sample {
+            x: p.x.to_f64(), height: if contact { 0.0 } else { p.y.to_f64()-0.01 }
+            spin: axis.x.to_f64(), skips, contact, sinking
+        })
+        if sinking { submerged += 1 }
+        if submerged == 31 { break }
+    }
+    samples
+}
+
+test "a shallow faster throw carries further and can skip more than once" {
+    let previous: f64 = 0.0
+    for i in 12..29 {
+        let h = trajectory(i.to_f64()/2.0,9.0,0.64)?
+        let last = h[h.len()-1]
+        assert h.len() < 240 && last.sinking && last.height < 0.0
+        assert last.x > previous
+        previous = last.x
+        if i == 12 { assert last.skips <= 1 }
+        if i == 24 { assert last.skips >= 3 }
+        let hits = 0u64
+        for j in 1..h.len() {
+            assert h[j].x > h[j-1].x
+            if h[j].contact { hits += 1; assert h[j].height == 0.0 }
+        }
+        assert hits == last.skips+1
+        assert horizontal(h,h.len()-1)+148.0 < 625.0
+    }
+}
+
+test "angle changes impact and skips at constant release speed" {
+    let low = trajectory(12.0,0.0,0.64)?
+    let medium = trajectory(12.0,24.0,0.64)?
+    let high = trajectory(12.0,40.0,0.64)?
+    let down = trajectory(12.0,-40.0,0.64)?
+    assert low[low.len()-1].skips >= 3
+    assert medium[medium.len()-1].skips > 0 && medium[medium.len()-1].skips < low[low.len()-1].skips
+    assert high[high.len()-1].skips == 0 && down[down.len()-1].skips == 0
+    assert high[1].height > low[1].height && down[1].height < low[1].height
+    assert high.len() > down.len()
+}
+
+/// Progress of a single construction operation. Both directions use the
+/// same curve, so scrubbing back always returns exactly the same pose.
+pub fn settle(time: f64, start: f64, duration: f64) -> f64 {
+    if time <= start { return 0.0 }
+    if time >= start + duration { return 1.0 }
+    let x = (time - start) / duration
+    x * x * (3.0 - 2.0 * x)
+}
+
+test "a stone prints along a reversible smooth curve" {
+    assert settle(1.0, 2.0, 1.0) == 0.0
+    assert settle(2.5, 2.0, 1.0) == 0.5
+    assert settle(4.0, 2.0, 1.0) == 1.0
+}

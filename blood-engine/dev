@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Build and run the Blood engine, its games, developer tools and tests.
+set -euo pipefail
+cd "$(dirname "$0")"
+# Use the compiler on the user's PATH. Never load a toolchain from this checkout.
+export BLOOD_OFFLINE=1
+mkdir -p build
+if [[ ${1:-} == classic ]]; then
+    export TIMSHEL_STYLE=classic
+    shift
+fi
+media=media
+if [[ ${TIMSHEL_STYLE:-woodcut} == classic ]]; then media=media/classic; fi
+case "${1:-run}" in
+  run) blood build demo.main -o build/demo; if (( $# )); then shift; fi; exec build/demo "$@" ;;
+  portable) blood build demo.main -o build/demo; exec build/demo --portable ;;
+  hello) blood build demo.hello.main -o build/hello; exec build/hello ;;
+  first) blood build demo.first.main -o build/first; exec build/first "${2:-ask}" ;;
+  shader) blood build demo.shader.main -o build/shader; exec build/shader "${2:-squares}" ;;
+  live) blood build demo.live.main -o build/live; exec build/live ;;
+  loops) blood build demo.loops.main -o build/loops; shift; exec build/loops "${@:-emulate}" ;;
+  triangle) blood build demo.triangle.main -o build/triangle; exec build/triangle emulate build/triangle.png ;;
+  reference) blood build reference.main -o build/reference; shift; RADV_PERFTEST=gewave32,pswave32,cswave32 RADV_DEBUG=dumpibs,nocache,vs,ps,asm,nobinning,nohiz exec build/reference "$@" ;;
+  bench) blood build demo.main -o build/demo; exec build/demo --bench 600 build/bench.png ;;
+  bench-scenes)
+    count=${2:-200}
+    if (( $# > 2 )) || ! [[ $count =~ ^[1-9][0-9]*$ ]]; then echo "usage: ./dev bench-scenes [positive frame count]" >&2; exit 2; fi
+    for game in demo guard pond; do blood build "$game.main" -o "build/$game"; done
+    for game in demo guard pond; do "build/$game" --timings "$count"; done
+    ;;
+  emulate) blood build demo.main -o build/demo; exec build/demo --emulate "${2:-240}" build/emulated.png ;;
+  bare) blood build demo.main -o build/demo; exec build/demo --bare "${2:-1}" build/bare.png ;;
+  guard) blood build guard.main -o build/guard; shift; exec build/guard "$@" ;;
+  pond)
+    shift
+    args=()
+    while (( $# )); do
+      if [[ $1 == --garden ]]; then
+        if [[ -z ${2:-} || ! -f $2 || -L $2 ]]; then echo "Use --garden with a regular JSON file." >&2; exit 2; fi
+        export TIMSHEL_POND="$2"
+        shift 2
+      else
+        args+=("$1")
+        shift
+      fi
+    done
+    blood build pond.main -o build/pond
+    exec build/pond "${args[@]}" ;;
+  koi) blood build pond.generate.main -o build/breed; exec build/breed ;;
+  props) blood build guard.exporter.main -o build/props; exec build/props ;;
+  garden) blood build pond.exporter.main -o build/garden; exec build/garden ;;
+  film-pond) blood build pond.main -o build/pond; exec tools/film-pond build/pond "$media" ;;
+  test-pictures) ./dev test; exec tools/check-pictures ;;
+  test-pond) blood build pond.main -o build/pond; exec tools/check-pond build/pond "${2:-3}" ;;
+  web-clips) exec tools/web-clips ;;
+  web-pack) exec tools/web-pack ;;
+  film)
+    blood build demo.main -o build/demo
+    blood build guard.main -o build/guard
+    mkdir -p "$media"
+    tools/film build/guard "${2:-1680}" "$media/guard.mp4" --check-counter
+    exec tools/film build/demo "${2:-900}" "$media/avalanche.mp4" --check-counter ;;
+  tune) blood build demo.tune.main -o build/tune; exec build/tune "${2:-300}" "${3:-4}" ;;
+  test) blood test engine demo guard pond sound wayland amdgpu shade; blood build demo.shader.main -o build/shader; blood build demo.live.main -o build/live; blood build demo.triangle.main -o build/triangle; blood build demo.main -o build/demo; blood build guard.main -o build/guard; blood build pond.main -o build/pond; tools/check-shaders; exec tools/check-drawing ;;
+  *) echo "usage: ./dev [classic] {run [--portable | --native] | portable | guard [--portable | --native] | pond [--portable | --native] [--garden FILE] | koi | props | garden | film [FRAMES] | film-pond | web-clips | web-pack | hello | first [ask | nothing | write | fill] | shader [empty | numbers | squares] | live | loops [emulate | gpu | endless ROUNDS [gpu]] | triangle | reference | bench | bench-scenes [FRAMES] | emulate [FRAMES] | bare [FRAMES] | tune [BOXES SUB_STEPS] | test | test-pictures | test-pond [LOOPS]}" >&2; exit 2 ;;
+esac

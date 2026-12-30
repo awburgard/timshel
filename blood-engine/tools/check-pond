@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Exercise the native rendering path, including the transitions between opaque and blended draws.
+# Compare the full RGBA stream before encoding. Each 12-second lap must match the first.
+set -euo pipefail
+program=${1:-build/pond}
+laps=${2:-3}
+if ! [[ $laps =~ ^[1-9][0-9]*$ ]] || (( laps < 2 )); then
+    echo "Choose two or more loops." >&2
+    exit 2
+fi
+frames=$((720 * laps))
+"$program" --film "$frames" 3>/dev/null | ffmpeg -v error -f rawvideo -pix_fmt rgba \
+    -s 1920x1080 -framerate 60 -i - -c:v copy -f framecrc - |
+awk -F, -v expected="$frames" '
+    !/^#/ {
+        if (NF != 6 || $5 != 8294400) { print "Unexpected frame format" > "/dev/stderr"; exit 1 }
+        if (n < 720) { first[n + 0] = $6; seen[$6] = 1 }
+        else if (first[n % 720] != $6) {
+            if (bad < 10) print "Frame", n, "differs from", n % 720 > "/dev/stderr"
+            bad++
+        }
+        n++
+    }
+    END {
+        print n + 0, "frames,", length(seen), "distinct in first loop,", bad + 0, "mismatches"
+        if (n != expected || length(seen) != 720 || bad > 0) exit 1
+    }
+'

@@ -1,0 +1,109 @@
+/// What a game draws with. It is only data, which a renderer uploads once.
+namespace engine
+
+@derive(Copy) pub struct MeshId { at: u64 }
+@derive(Copy) pub struct TextureId { at: u64 }
+/// 48 bytes for each corner (position, normal, uv, and which way u goes), and the order in which they make triangles.
+struct Mesh { corners: Vec<u8>, order: Vec<u32> }
+
+/// What something is made of. `color` is in sRGB. `surface` has where the surface points (red and green, 128 for straight on), how rough it is
+/// (blue), and how much it is metal (alpha).
+pub struct Material {
+    pub color: Picture, pub surface: Picture
+    /// Use up to eight samples along the longer axis. For fine parallel
+    /// strokes on broad, nearly flat surfaces, isotropic filtering is steadier.
+    pub anisotropic: bool = true
+}
+/// The same all over: both from 0 to 1.
+pub fn Material.plain(move color: Picture, rough: f32, metal: f32 = 0.0) -> Material { Material { color: move color, surface: Picture { width: 1, height: 1, pixels: [128, 128, (rough * 255.0).to_u8(), (metal * 255.0).to_u8()] } } }
+
+pub struct Assets {
+    meshes: Vec<Mesh> = [], textures: Vec<Material> = [], sounds: Vec<Vec<f32>> = [], sheet: Picture = Picture.solid(255, 255, 255)
+    /// Set before upload to include two local lights and colored fog in the material shader.
+    pub local_lights: bool = false
+    /// Print in ink on paper. The surface map then describes cuts, shade, shadow and rim.
+    pub woodcut: bool = false
+}
+
+/// All words are written with this font.
+pub fn Assets.set_font(mut a: Assets, f: Font) { a.sheet = f.sheet.clone() }
+
+@derive(Copy) pub struct SoundId { at: u64 }
+/// 48000 numbers for each second, from -1 to 1.
+pub fn Assets.add_sound(mut a: Assets, moments: [f32]) -> SoundId { a.sounds.push(moments.to_vec()); SoundId { at: a.sounds.len() - 1 } }
+
+pub fn Assets.add_model(mut a: Assets, m: Model) -> MeshId requires m.order.len() % 3 == 0 {
+    a.meshes.push(Mesh { corners: m.corners(), order: m.order.clone() })
+    MeshId { at: a.meshes.len() - 1 }
+}
+
+/// Smaller copies of its pictures are made from them.
+pub fn Assets.add_material(mut a: Assets, move m: Material) -> TextureId { a.textures.push(move m); TextureId { at: a.textures.len() - 1 } }
+
+/// Bytes of a corner, and of an instance (four columns and a tint).
+const CORNER_SIZE: u64 = 48
+pub const INSTANCE_SIZE: u64 = 80
+const FRAME_SIZE: u64 = 288
+const SHADOW_SIZE: u32 = 2048
+
+/// `count` instances of a mesh, from number `first` in the frame's instance data.
+@derive(Copy) pub struct Draw {
+    pub mesh: MeshId, pub texture: TextureId, pub first: u64, pub count: u64
+    /// Byte offset of deformed vertices in Shown.posed. The index buffer stays on the GPU.
+    pub posed: Option<u64> = .None
+    pub camera: bool = true, pub shadow: bool = true
+    pub blend: bool = false, pub depth: f32 = 0.0
+}
+/// What the whole picture shares. `ahead` is the way to the middle of the picture, and from there `right` and `up` go to its edges.
+@derive(Copy) pub struct Frame {
+    pub view_proj: math.Mat4, pub light_proj: math.Mat4, pub sun: math.Vec3, pub eye: math.Vec3
+    /// Fraction of direct light blocked by an occluder. Reduce it in scattering media.
+    pub shadow_strength: f32 = 1.0
+    pub ahead: math.Vec3, pub right: math.Vec3, pub up: math.Vec3
+    pub lamps: [Lamp; 2] = [Lamp {}, Lamp {}]
+    pub fog_color: math.Vec3 = math.Vec3.ZERO, pub fog_density: f32 = 0.0
+}
+
+/// Linear light intensity, with a smooth falloff to zero at the radius.
+@derive(Copy) pub struct Lamp {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub color: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 1.0
+}
+/// The frame as shaders read it, for a picture of this size.
+fn Frame.bytes(f: Frame, width: u32, height: u32) -> Vec<u8> requires width > 0 && height > 0 {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_SIZE)
+    push_mat4(mut out, f.view_proj)
+    push_mat4(mut out, f.light_proj)
+    push_vec4(mut out, f.sun, std.num.clamp(f.shadow_strength, 0.0, 1.0))
+    push_vec4(mut out, f.eye, 1.0)
+    // The way to the upper left corner, and how it changes from pixel to pixel.
+    push_vec4(mut out, f.ahead.sub(f.right).add(f.up), 0.0)
+    push_vec4(mut out, f.right.scale(2.0 / width.to_f32()), 0.0)
+    push_vec4(mut out, f.up.scale(-2.0 / height.to_f32()), 0.0)
+    for light in f.lamps {
+        let radius = std.f32.max(light.radius, 0.001)
+        push_vec4(mut out, light.position, 1.0 / (radius * radius))
+        push_vec4(mut out, light.color, 0.0)
+    }
+    push_vec4(mut out, f.fog_color, std.f32.max(0.0, f.fog_density))
+    out
+}
+
+pub fn push_f32(mut out: Vec<u8>, x: f32) { out.push_u32_le(x.to_bits()) }
+pub fn push_vec4(mut out: Vec<u8>, v: math.Vec3, w: f32) { push_f32(mut out, v.x); push_f32(mut out, v.y); push_f32(mut out, v.z); push_f32(mut out, w) }
+pub fn push_mat4(mut out: Vec<u8>, m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { push_f32(mut out, c.x); push_f32(mut out, c.y); push_f32(mut out, c.z); push_f32(mut out, c.w) }
+}
+
+test "frame fields keep their WGSL offsets with lamps and fog" {
+    let f = Camera { eye: math.Vec3.Z }.frame(1.0)
+    f.lamps[0] = Lamp { radius: 2.0 }
+    f.fog_density = 0.125
+    f.shadow_strength = 0.75
+    let bytes = f.bytes(333, 181)
+    assert bytes.len() == FRAME_SIZE && FRAME_SIZE == 288
+    assert std.f32.from_bits(std.bytes.load_u32_le(bytes, 140)) == 0.75
+    assert std.f32.from_bits(std.bytes.load_u32_le(bytes, 220)) == 0.25
+    assert std.f32.from_bits(std.bytes.load_u32_le(bytes, 284)) == 0.125
+}

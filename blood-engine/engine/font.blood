@@ -1,0 +1,222 @@
+/// Reads TrueType fonts, and makes a sheet that has how far each place is from the edge of its letter. From that, letters
+/// are sharp at any size. It has the letters of ASCII. How pairs stand closer together (kerning) is not read yet.
+namespace engine
+
+pub struct BadFont { pub why: str }
+
+/// The size of letters on the sheet, how far from their edges it reaches, and the room for each, in pixels.
+priv const EM: f32 = 64.0
+priv const REACH: f32 = 8.0
+priv const ROOM: u64 = 88
+priv const ACROSS: u64 = 12
+priv const FIRST: u32 = 32
+priv const COUNT: u64 = 95
+
+/// Lengths are in sizes of the font. `at` goes from the pen to the upper left of what is drawn, with y down.
+@derive(Copy) struct Letter { advance: f32, at: [f32; 2] = [0.0, 0.0], size: [f32; 2] = [0.0, 0.0], from_: [f32; 2] = [0.0, 0.0], part: [f32; 2] = [0.0, 0.0] }
+/// `sheet` goes into the assets with [[Assets.set_font]].
+pub struct Font { letters: Vec<Letter>, sheet: Picture, display: Vec<Letter> = [] }
+
+@derive(Copy) priv struct Point { x: f32, y: f32, on: bool }
+@derive(Copy) priv struct Line { ax: f32, ay: f32, bx: f32, by: f32 }
+
+priv fn u8_at(b: [u8], at: u64) -> u64 fails { BadFont } { if at >= b.len() { fail BadFont { why: "it ends too early" } }; b[at].to_u64() }
+priv fn u16_at(b: [u8], at: u64) -> u64 fails { BadFont } { u8_at(b, at)? << 8 | u8_at(b, at + 1)? }
+priv fn u32_at(b: [u8], at: u64) -> u64 fails { BadFont } { u16_at(b, at)? << 16 | u16_at(b, at + 2)? }
+priv fn i16_at(b: [u8], at: u64) -> f32 fails { BadFont } { let x = u16_at(b, at)?.to_i64(); (if x >= 32768 { x - 65536 } else { x }).to_f32() }
+
+/// Where one of its tables starts.
+priv fn table(b: [u8], name: str) -> u64 fails { BadFont } {
+    let tag: u64 = 0
+    for c in name.chars() { tag = tag << 8 | c.to_u64() }
+    for i in 0..u16_at(b, 4)? { if u32_at(b, 12 + i * 16)? == tag { return u32_at(b, 20 + i * 16)? } }
+    fail BadFont { why: "it has no table $name" }
+}
+
+/// Which glyph a character has, by a map of format 4. 0 is the box for what is missing.
+priv fn glyph_of(b: [u8], map: u64, c: u64) -> u64 fails { BadFont } {
+    let twice = u16_at(b, map + 6)?
+    for i in 0..twice / 2 {
+        let end = map + 14 + i * 2
+        if u16_at(b, end)? < c { continue }
+        let first = u16_at(b, end + twice + 2)?
+        if first > c { return 0 }
+        let (delta, range_at) = (u16_at(b, end + twice * 2 + 2)?, end + twice * 3 + 2)
+        let range = u16_at(b, range_at)?
+        if range == 0 { return c + delta & 0xFFFF }
+        let g = u16_at(b, range_at + range + (c - first) * 2)?
+        return if g == 0 { 0 } else { g + delta & 0xFFFF }
+    }
+    0
+}
+priv fn map_of(b: [u8]) -> u64 fails { BadFont } {
+    let all = table(b, "cmap")?
+    for i in 0..u16_at(b, all + 2)? { let at = all + u32_at(b, all + 8 + i * 8)?; if u16_at(b, at)? == 4 { return at } }
+    fail BadFont { why: "its characters are in an order that is not read yet" }
+}
+
+/// The outlines of a glyph in the units of the font.
+priv fn outlines(b: [u8], glyph: u64, depth: u32) -> Vec<Vec<Point>> fails { BadFont } {
+    if depth > 4 { fail BadFont { why: "its letters are made of each other" } }
+    let (loca, is_long) = (table(b, "loca")?, u16_at(b, table(b, "head")? + 50)? == 1)
+    let (from_, to_) = if is_long { (u32_at(b, loca + glyph * 4)?, u32_at(b, loca + glyph * 4 + 4)?) } else { (u16_at(b, loca + glyph * 2)? * 2, u16_at(b, loca + glyph * 2 + 2)? * 2) }
+    let out: Vec<Vec<Point>> = []
+    if to_ <= from_ { return out }
+    let at = table(b, "glyf")? + from_
+    let count = u16_at(b, at)?
+    if count >= 32768 { return parts(b, at + 10, depth)? }
+    let ends = [u16_at(b, at + 10 + i * 2)? for i in 0..count]
+    if count == 0 { return out }
+    let total = ends[count - 1] + 1
+    let p = at + 10 + count * 2 + 2 + u16_at(b, at + 10 + count * 2)?
+    let flags: Vec<u64> = []
+    while flags.len() < total {
+        let f = u8_at(b, p)?
+        p += 1
+        flags.push(f)
+        // The same for so many more.
+        if f & 8 != 0 { for _ in 0..u8_at(b, p)? { flags.push(f) }; p += 1 }
+    }
+    let places: [Vec<f32>; 2] = [[], []]
+    for (k, short, same) in [(0u64, 2u64, 16u64), (1, 4, 32)] {
+        let now: f32 = 0.0
+        for i in 0..total {
+            let f = flags[i]
+            if f & short != 0 { let far = u8_at(b, p)?.to_f32(); now += if f & same != 0 { far } else { -far }; p += 1 } else if f & same == 0 { now += i16_at(b, p)?; p += 2 }
+            places[k].push(now)
+        }
+    }
+    let first: u64 = 0
+    for end in ends {
+        if end < first || end >= total { fail BadFont { why: "an outline ends before it begins" } }
+        out.push([Point { x: places[0][i], y: places[1][i], on: flags[i] & 1 != 0 } for i in first..end + 1])
+        first = end + 1
+    }
+    out
+}
+
+/// A glyph that is made of others, each moved to its place.
+priv fn parts(b: [u8], start: u64, depth: u32) -> Vec<Vec<Point>> fails { BadFont } {
+    let out: Vec<Vec<Point>> = []
+    let p = start
+    loop {
+        let (flags, glyph) = (u16_at(b, p)?, u16_at(b, p + 2)?)
+        if flags & 2 == 0 || flags & 0xC8 != 0 { fail BadFont { why: "its letters are made of others in a way that is not read yet" } }
+        let (x, y) = if flags & 1 != 0 { (i16_at(b, p + 4)?, i16_at(b, p + 6)?) } else { (small(u8_at(b, p + 4)?), small(u8_at(b, p + 5)?)) }
+        for o in outlines(b, glyph, depth + 1)? { out.push([Point { x: q.x + x, y: q.y + y, on: q.on } for q in o]) }
+        p += if flags & 1 != 0 { 8 } else { 6 }
+        if flags & 32 == 0 { return out }
+    }
+}
+priv fn small(x: u64) -> f32 { let i = x.to_i64(); (if i >= 128 { i - 256 } else { i }).to_f32() }
+
+/// An outline as straight lines. Between two points off the line there is one on it, in the middle.
+priv fn push_lines(mut out: Vec<Line>, o: Vec<Point>, scale: f32) {
+    let all: Vec<Point> = []
+    for i in 0..o.len() {
+        let (p, q) = (o[i], o[(i + 1) % o.len()])
+        all.push(p)
+        if !p.on && !q.on { all.push(Point { x: (p.x + q.x) * 0.5, y: (p.y + q.y) * 0.5, on: true }) }
+    }
+    let n = all.len()
+    for i in 0..n {
+        let (a, b, c) = (all[i], all[(i + 1) % n], all[(i + 2) % n])
+        if !a.on { continue }
+        if b.on { out.push(Line { ax: a.x * scale, ay: a.y * scale, bx: b.x * scale, by: b.y * scale }); continue }
+        let (x, y) = (a.x, a.y)
+        for s in 1..9u32 {
+            let t = s.to_f32() / 8.0
+            let (u, v, w) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t)
+            let (to_x, to_y) = (a.x * u + b.x * v + c.x * w, a.y * u + b.y * v + c.y * w)
+            out.push(Line { ax: x * scale, ay: y * scale, bx: to_x * scale, by: to_y * scale })
+            x = to_x
+            y = to_y
+        }
+    }
+}
+
+/// How far a place is from the nearest line. Inside, where lines go around it, it is more than 0.
+priv fn distance(lines: Vec<Line>, x: f32, y: f32) -> f32 {
+    let (near, around) = (1.0e12f32, 0i32)
+    for l in lines {
+        let (dx, dy, px, py) = (l.bx - l.ax, l.by - l.ay, x - l.ax, y - l.ay)
+        let long = dx * dx + dy * dy
+        let t = if long > 0.0 { std.num.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+        let (ex, ey) = (px - dx * t, py - dy * t)
+        near = std.f32.min(near, ex * ex + ey * ey)
+        if (l.ay <= y) != (l.by <= y) && (dx * py - dy * px) * (if dy > 0.0 { 1.0f32 } else { -1.0f32 }) > 0.0 { around += if dy > 0.0 { 1 } else { -1 } }
+    }
+    if around != 0 { near.sqrt() } else { -near.sqrt() }
+}
+
+pub fn Font.read(b: [u8]) -> Font fails { BadFont } {
+    let units = u16_at(b, table(b, "head")? + 18)?.to_f32()
+    if units < 16.0 { fail BadFont { why: "its size is wrong" } }
+    let (map, widths, known) = (map_of(b)?, table(b, "hmtx")?, u16_at(b, table(b, "hhea")? + 34)?)
+    if known == 0 { fail BadFont { why: "its letters have no width" } }
+    let (width, height) = (ACROSS * ROOM, (COUNT + ACROSS - 1) / ACROSS * ROOM)
+    let sheet = Picture { width, height, pixels: Vec.filled(width * height * 4, 0u8) }
+    let letters: Vec<Letter> = []
+    for n in 0..COUNT {
+        let glyph = glyph_of(b, map, FIRST.to_u64() + n)?
+        let letter = Letter { advance: u16_at(b, widths + std.num.min(glyph, known - 1) * 4)?.to_f32() / units }
+        let lines: Vec<Line> = []
+        for o in outlines(b, glyph, 0)? { push_lines(mut lines, o, EM / units) }
+        if lines.len() > 0 {
+            let (left, low, right, high) = (lines[0].ax, lines[0].ay, lines[0].ax, lines[0].ay)
+            for l in lines { left = std.f32.min(left, l.ax); right = std.f32.max(right, l.ax); low = std.f32.min(low, l.ay); high = std.f32.max(high, l.ay) }
+            left = (left - REACH).floor()
+            high = (high + REACH).ceil()
+            let (w, h) = ((right + REACH - left).ceil().to_u64(), (high - low + REACH).ceil().to_u64())
+            if w > ROOM || h > ROOM { fail BadFont { why: "a letter is too large" } }
+            let (x0, y0) = (n % ACROSS * ROOM, n / ACROSS * ROOM)
+            for y in 0..h { for x in 0..w {
+                let far = distance(lines, left + x.to_f32() + 0.5, high - y.to_f32() - 0.5)
+                let value = (std.num.clamp(0.5 + far / (REACH * 2.0), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                for k in 0..4u64 { sheet.pixels[((y0 + y) * width + x0 + x) * 4 + k] = value }
+            } }
+            letter.at = [left / EM, -high / EM]
+            letter.size = [w.to_f32() / EM, h.to_f32() / EM]
+            letter.from_ = [x0.to_f32() / width.to_f32(), y0.to_f32() / height.to_f32()]
+            letter.part = [w.to_f32() / width.to_f32(), h.to_f32() / height.to_f32()]
+        }
+        letters.push(letter)
+    }
+    Font { letters: move letters, sheet: move sheet }
+}
+
+/// The woodcut edition carries a separate display face.
+pub fn Font.printed(f: Font) -> bool { f.display.len() != 0 }
+/// Use a question mark if the sheet doesn't have the requested character.
+fn Font.letter(f: Font, c: u32, display: bool = false) -> Letter {
+    let i = (if c >= FIRST && c.to_u64() < FIRST.to_u64() + COUNT { c - FIRST } else { 63 - FIRST }).to_u64()
+    if display && f.printed() { f.display[i] } else { f.letters[i] }
+}
+
+/// How wide words are at this size.
+pub fn Font.width(f: Font, words: str, size: f32, display: bool = false) -> f32 { let sum: f32 = 0.0; for c in words.chars() { sum += f.letter(c,display).advance }; sum * size }
+
+priv fn corner(x: f32, y: f32) -> Point { Point { x, y, on: true } }
+priv fn off(x: f32, y: f32) -> Point { Point { x, y, on: false } }
+
+test "places know how far they are from an outline" {
+    // A square with a square hole, which goes around the other way.
+    let lines: Vec<Line> = []
+    push_lines(mut lines, [corner(0.0, 0.0), corner(0.0, 10.0), corner(10.0, 10.0), corner(10.0, 0.0)], 1.0)
+    push_lines(mut lines, [corner(4.0, 4.0), corner(6.0, 4.0), corner(6.0, 6.0), corner(4.0, 6.0)], 1.0)
+    assert distance(lines, 1.0, 5.0) == 1.0 && distance(lines, -3.0, 5.0) == -3.0
+    assert distance(lines, 5.0, 5.0) == -1.0
+}
+
+test "curves go through the middle between points off the line" {
+    // Four points off the line are nearly a circle.
+    let lines: Vec<Line> = []
+    push_lines(mut lines, [off(-1.0, -1.0), off(-1.0, 1.0), off(1.0, 1.0), off(1.0, -1.0)], 1.0)
+    assert lines.len() == 32
+    for l in lines { let far = (l.ax * l.ax + l.ay * l.ay).sqrt(); assert far > 0.99 && far < 1.07 }
+}
+
+test "what is no font is refused" {
+    assert (try Font.read([])).is_err()
+    assert (try Font.read(Vec.filled(300, 1u8))).is_err()
+}

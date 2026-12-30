@@ -1,0 +1,329 @@
+/// Steps that are nearly instructions, but with as many vector registers as they like. This file cleans them up, gives them real
+/// registers, and writes them down as code.
+namespace shade
+
+/// Why there is no program.
+pub struct Error { pub message: str }
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// 32 bits that are known, in a made-up vector register, or in a real scalar one.
+@derive(Copy, Eq, Show) enum Val { C(u32), R(u32), S(u32) }
+
+@derive(Copy) enum Step {
+    One { o: amdgpu.MoveOp, to: u32, a: Val }
+    Two { o: amdgpu.VectorOp, to: u32, a: Val, b: u32 }
+    Three { o: amdgpu.TripleOp, to: u32, a: Val, b: Val, c: Val }
+    Compare { k: amdgpu.Kind, r: amdgpu.Relation, a: Val, b: u32 }
+    Pick { to: u32, no: Val, yes: u32 }
+    Load { to: u32, base: u32, at: u32, more: u32 }
+    Store { base: u32, at: u32, value: u32, more: u32 }
+    /// Reads a texture into four registers that follow each other, from `to` on.
+    Sample { to: u32, x: u32, y: u32, texture: u32, sampler: u32, largest: bool }
+    /// Compares with a texture of depth.
+    CompareDepth { to: u32, depth: u32, x: u32, y: u32, texture: u32, sampler: u32 }
+    /// Reads one sample of a pixel, into four registers too.
+    LoadSample { to: u32, x: u32, y: u32, sample: u32, texture: u32 }
+    /// Reads four numbers that all threads share, into real scalar registers from `to` on.
+    LoadFour { to: u32, base: u32, more: u32 }
+    Scalar { o: amdgpu.ScalarOp, to: u32, a: Val, b: Val }
+    ScalarMove { to: u32, a: Val }
+    OnlyIf { saved: u32 }
+    IsZero { s: u32 }
+    /// Where the loop of this number begins, and the way back there.
+    Begin { number: u32 }
+    Again { number: u32 }
+    /// Leaves the loop if the last [[Step.IsZero]] was so. It ends at `Out`.
+    Leave { number: u32 }
+    Out { number: u32 }
+    /// Nothing, but this register is still needed here.
+    Keep { a: u32 }
+}
+
+/// The first register that it writes, and how many.
+fn Step.written(s: Step) -> (u32, u32) {
+    match s { .One { to, .. } | .Two { to, .. } | .Three { to, .. } | .Pick { to, .. } | .Load { to, .. } | .CompareDepth { to, .. } => (to, 1), .Sample { to, .. } | .LoadSample { to, .. } => (to, 4), _ => (0, 0) }
+}
+fn Step.read(s: Step) -> [Option<u32>; 3] {
+    match s {
+        .One { a: .R(x), .. } => [.Some(x), .None, .None]
+        .Two { a, b, .. } | .Compare { a, b, .. } => [if a is .R(x) { .Some(x) } else { .None }, .Some(b), .None]
+        .Three { a, b, c, .. } => [if a is .R(x) { .Some(x) } else { .None }, if b is .R(x) { .Some(x) } else { .None }, if c is .R(x) { .Some(x) } else { .None }]
+        .Pick { no, yes, .. } => [if no is .R(x) { .Some(x) } else { .None }, .Some(yes), .None]
+        .Load { at, .. } => [.Some(at), .None, .None]
+        .Keep { a } => [.Some(a), .None, .None]
+        .Sample { x, y, .. } => [.Some(x), .Some(y), .None]
+        .CompareDepth { depth, x, y, .. } => [.Some(depth), .Some(x), .Some(y)]
+        .LoadSample { x, y, sample, .. } => [.Some(x), .Some(y), .Some(sample)]
+        .Store { at, value, .. } => [.Some(at), .Some(value), .None]
+        _ => [.None, .None, .None]
+    }
+}
+
+/// The scalar registers that it reads and that could still be on their way.
+priv fn Step.read_scalars(s: Step) -> Vec<u32> {
+    let v: [Val; 3] = match s {
+        .One { a, .. } | .Two { a, .. } | .Compare { a, .. } | .ScalarMove { a, .. } => [a, .C(0), .C(0)]
+        .Three { a, b, c, .. } => [a, b, c]
+        .Pick { no, .. } => [no, .C(0), .C(0)]
+        .Scalar { a, b, .. } => [a, b, .C(0)]
+        _ => [.C(0), .C(0), .C(0)]
+    }
+    let out: Vec<u32> = []
+    for x in v { if x is .S(n) { out.push(n) } }
+    out
+}
+
+/// What is on its way into registers. Others go on in the meantime, so waits come only where something is needed.
+priv struct Coming { vectors: Vec<u32> = [], scalars: Vec<u32> = [] }
+priv fn Coming.wait_for(mut w: Coming, mut c: amdgpu.Code, s: Step, real: Vec<u32>) {
+    let (vectors, scalars) = (false, false)
+    for r in s.read() { if r is .Some(x) && w.vectors.contains(real[x.to_u64()]) { vectors = true } }
+    let (first, count) = s.written()
+    for k in first..first + count { if w.vectors.contains(real[k.to_u64()]) { vectors = true } }
+    for x in s.read_scalars() { if w.scalars.contains(x) { scalars = true } }
+    // What a jump leads to doesn't know what is on its way.
+    if s is .Begin { .. } | .Again { .. } | .Leave { .. } | .Out { .. } { w.wait_for_all(mut c); return }
+    if vectors { c.wait(); w.vectors.clear() }
+    if scalars { c.wait_for_scalars(); w.scalars.clear() }
+}
+priv fn Coming.is_needed(w: Coming, s: Step, real: Vec<u32>) -> bool {
+    for r in s.read() { if r is .Some(x) && w.vectors.contains(real[x.to_u64()]) { return true } }
+    let (first, count) = s.written()
+    for k in first..first + count { if w.vectors.contains(real[k.to_u64()]) { return true } }
+    for x in s.read_scalars() { if w.scalars.contains(x) { return true } }
+    false
+}
+priv fn Coming.wait_for_all(mut w: Coming, mut c: amdgpu.Code) {
+    if w.vectors.len() > 0 { c.wait(); w.vectors.clear() }
+    if w.scalars.len() > 0 { c.wait_for_scalars(); w.scalars.clear() }
+}
+
+priv fn swapped(x: u32, from_: u32, to_: u32) -> u32 { if x == from_ { to_ } else { x } }
+priv fn Val.swapped(x: Val, from_: u32, to_: u32) -> Val { if x == .R(from_) { .R(to_) } else { x } }
+
+/// The step with another register wherever it reads `from_`.
+priv fn Step.reading(s: Step, from_: u32, to_: u32) -> Step {
+    match s {
+        .One { o, to, a } => .One { o, to, a: a.swapped(from_, to_) }
+        .Two { o, to, a, b } => .Two { o, to, a: a.swapped(from_, to_), b: swapped(b, from_, to_) }
+        .Three { o, to, a, b, c } => .Three { o, to, a: a.swapped(from_, to_), b: b.swapped(from_, to_), c: c.swapped(from_, to_) }
+        .Compare { k, r, a, b } => .Compare { k, r, a: a.swapped(from_, to_), b: swapped(b, from_, to_) }
+        .Pick { to, no, yes } => .Pick { to, no: no.swapped(from_, to_), yes: swapped(yes, from_, to_) }
+        .Load { to, base, at, more } => .Load { to, base, at: swapped(at, from_, to_), more }
+        .Sample { to, x, y, texture, sampler, largest } => .Sample { to, x: swapped(x, from_, to_), y: swapped(y, from_, to_), texture, sampler, largest }
+        .CompareDepth { to, depth, x, y, texture, sampler } => .CompareDepth { to, depth: swapped(depth, from_, to_), x: swapped(x, from_, to_), y: swapped(y, from_, to_), texture, sampler }
+        .LoadSample { to, x, y, sample, texture } => .LoadSample { to, x: swapped(x, from_, to_), y: swapped(y, from_, to_), sample: swapped(sample, from_, to_), texture }
+        .Keep { a } => .Keep { a: swapped(a, from_, to_) }
+        .Store { base, at, value, more } => .Store { base, at: swapped(at, from_, to_), value: swapped(value, from_, to_), more }
+        _ => s
+    }
+}
+
+/// Reads the original instead of a copy, as long as neither changes and no loop begins or ends.
+fn without_copies(mut steps: Vec<Step>, registers: u32) {
+    let (writes, last): (Vec<u32>, Vec<u64>) = (Vec.filled(registers.to_u64(), 0), Vec.filled(registers.to_u64(), 0))
+    for i in 0..steps.len() {
+        let (x, n) = steps[i].written()
+        for k in x..x + n { writes[k.to_u64()] += 1 }
+        for r in steps[i].read() { if r is .Some(x) { last[x.to_u64()] = i } }
+    }
+    for i in 0..steps.len() {
+        let .One { o: .Move, to: copy, a: .R(original) } = steps[i] else { continue }
+        if writes[copy.to_u64()] != 1 { continue }
+        let end = last[copy.to_u64()]
+        let is_safe = end > i
+        for j in i + 1..std.num.max(end + 1, i + 1) {
+            if steps[j] is .Begin { .. } | .Again { .. } | .Leave { .. } | .Out { .. } { is_safe = false }
+            // The last reader may write to the original, for it reads first.
+            let (x, n) = steps[j].written()
+            if original >= x && original < x + n && j != end { is_safe = false }
+            if !is_safe { break }
+        }
+        if !is_safe { continue }
+        for j in i + 1..end + 1 { steps[j] = steps[j].reading(copy, original) }
+        last[original.to_u64()] = std.num.max(last[original.to_u64()], end)
+    }
+}
+
+/// Drops what nobody reads.
+fn without_waste(move steps: Vec<Step>, registers: u32) -> Vec<Step> {
+    loop {
+        let reads: Vec<u32> = Vec.filled(registers.to_u64(), 0)
+        for s in steps { for r in s.read() { if r is .Some(x) { reads[x.to_u64()] += 1 } } }
+        // Backwards, for a comparison only counts if something asks for it before the next.
+        let (kept, asks): (Vec<Step>, bool) = ([], false)
+        for i in 0..steps.len() {
+            let s = steps[steps.len() - 1 - i]
+            let (x, n) = s.written()
+            let wanted = n == 0
+            for k in x..x + n { if reads[k.to_u64()] > 0 { wanted = true } }
+            if !wanted { continue }
+            match s {
+                .Compare { .. } => { if !asks { continue }; asks = false }
+                .Pick { .. } | .OnlyIf { .. } => asks = true
+                .Scalar { a, b, .. } => if a == .S(amdgpu.VCC) || b == .S(amdgpu.VCC) { asks = true }
+                _ => {}
+            }
+            kept.push(s)
+        }
+        kept.reverse()
+        let is_done = kept.len() == steps.len()
+        steps = move kept
+        if is_done { return move steps }
+    }
+}
+
+priv const NOBODY: u32 = std.u32.MAX
+/// So many registers are used in turn before any others.
+priv const TURNS: u32 = 48
+
+priv fn touch(mut first: Vec<u64>, mut last: Vec<u64>, x: u32, i: u64) { if first[x.to_u64()] == std.u64.MAX { first[x.to_u64()] = i }; last[x.to_u64()] = i }
+
+/// A real register for each made-up one, and how many there are. Two share one if the first isn't needed when the second begins.
+/// The first ones are `given` by the hardware, in these real registers.
+priv fn assign(steps: Vec<Step>, registers: u32, given: [u32]) -> (Vec<u32>, u32) fails { Error } {
+    let none = std.u64.MAX
+    let (first, last): (Vec<u64>, Vec<u64>) = (Vec.filled(registers.to_u64(), none), Vec.filled(registers.to_u64(), 0))
+    for i in 0..given.len() { first[i] = 0 }
+    let loops: Vec<(u64, u64)> = []
+    for i in 0..steps.len() {
+        for r in steps[i].read() { if r is .Some(x) { touch(mut first, mut last, x, i) } }
+        let (x, n) = steps[i].written()
+        for k in x..x + n { touch(mut first, mut last, k, i) }
+        if steps[i] is .Again { number } { for j in 0..i { if steps[j] is .Begin { number: n } && n == number { loops.push((j, i)) } } }
+    }
+    // What comes together stays together: a part that nobody reads would be written over too early, or be waited for.
+    for x in steps {
+        let (start, count) = x.written()
+        if count < 2 { continue }
+        let end: u64 = 0
+        for k in start..start + count { end = std.num.max(end, last[k.to_u64()]) }
+        for k in start..start + count { last[k.to_u64()] = end }
+    }
+    // What was there before a loop is needed in every round of it. Inner loops come first, so their ends move on to outer ones.
+    for (begin, end) in loops { for x in 0..first.len() { if first[x] < begin && last[x] >= begin && last[x] < end { last[x] = end } } }
+    let real: Vec<u32> = Vec.filled(registers.to_u64(), NOBODY)
+    let holder: Vec<u32> = Vec.filled(256, NOBODY)
+    let (most, next): (u32, u32) = (1, 0)
+    for i in 0..given.len() { holder[given[i].to_u64()] = i.to_u32(); real[i] = given[i]; most = std.num.max(most, given[i] + 1) }
+    for i in 0..steps.len() {
+        // Those whose last reader this is are free for what it writes, but one that is written and never read has to stay for this step.
+        let (x, count) = steps[i].written()
+        if count == 0 || real[x.to_u64()] != NOBODY { continue }
+        let found = NOBODY
+        // Copies and sums stay where they are if they can. The others take turns, so that fewer steps have to wait for a register.
+        let stays: Option<u32> = match steps[i] { .One { o: .Move, a: .R(q), .. } => .Some(q), .Three { o: .MulAdd, c: .R(q), .. } => .Some(q), _ => .None }
+        if stays is .Some(q) && last[q.to_u64()] <= i && real[q.to_u64()] != NOBODY && holder[real[q.to_u64()].to_u64()] == q { found = real[q.to_u64()] }
+        for t in 0..257 - count + TURNS {
+            if found != NOBODY { break }
+            let n = if t < TURNS { (next + t) % TURNS } else { t - TURNS }
+            if n + count > 256 { continue }
+            let is_free = true
+            for k in n..n + count { let h = holder[k.to_u64()]; if h != NOBODY && !(last[h.to_u64()] <= i && (h < x || h >= x + count)) { is_free = false; break } }
+            if is_free { found = n; break }
+        }
+        if found == NOBODY { fail error("the shader needs more registers than there are") }
+        next = (found + count) % TURNS
+        for k in 0..count { holder[(found + k).to_u64()] = x + k; real[(x + k).to_u64()] = found + k }
+        most = std.num.max(most, found + count)
+    }
+    (real, most)
+}
+
+fn Val.real(x: Val, real: Vec<u32>) -> amdgpu.Source { match x { .C(bits) => source_of(bits), .R(r) => .V(real[r.to_u64()]), .S(s) => .S(s) } }
+
+/// Writes the steps down as code. Answers how many vector registers it needs, and the real register of each.
+fn write_down(mut c: amdgpu.Code, steps: Vec<Step>, registers: u32, given: [u32]) -> (u32, Vec<u32>) fails { Error } {
+    let (real, most) = assign(steps, registers, given)?
+    // Where loops begin, and the jumps out of them that don't know yet how far.
+    let (begins, leaves): (Vec<(u32, u64)>, Vec<(u32, u64, u64)>) = ([], [])
+    let coming = Coming {}
+    let done: Vec<bool> = Vec.filled(steps.len(), false)
+    for i in 0..steps.len() {
+        if done[i] { continue }
+        let s = steps[i]
+        coming.wait_for(mut c, s, real)
+        if partner(steps, i, done, real, |x| coming.is_needed(x, real)) is .Some((j, x, y)) {
+            c.both(x, y)
+            done[j] = true
+            continue
+        }
+        match s {
+            .One { o, to, a } => { if !(o is .Move) || a.real(real) != .V(real[to.to_u64()]) { c.move_(o, real[to.to_u64()], a.real(real)) } }
+            .Two { o, to, a, b } => c.vector(o, real[to.to_u64()], a.real(real), real[b.to_u64()])
+            .Three { o, to, a, b, c: d } => c.triple(o, real[to.to_u64()], a.real(real), b.real(real), d.real(real))
+            .Compare { k, r, a, b } => c.compare(k, r, a.real(real), real[b.to_u64()])
+            .Pick { to, no, yes } => c.pick(real[to.to_u64()], no.real(real), real[yes.to_u64()])
+            .Load { to, base, at, more } => {
+                // Only combine adjacent reads after allocation. Never fetch padding or move
+                // a read over another operation, even if the virtual registers were adjacent.
+                let first = real[to.to_u64()]
+                let count = 1u32
+                while count < 4 && i + count.to_u64() < steps.len() {
+                    let j = i + count.to_u64()
+                    let .Load { to: next, base: b, at: a, more: extra } = steps[j] else { break }
+                    if b != base || a != at || extra != more + 4 * count || real[next.to_u64()] != first + count { break }
+                    if real[at.to_u64()] == first + count - 1 || coming.is_needed(steps[j], real) { break }
+                    done[j] = true
+                    count += 1
+                }
+                c.load(first, base, real[at.to_u64()], more, count)
+                for k in 0..count { coming.vectors.push(first + k) }
+            }
+            .Store { base, at, value, more } => c.store(base, real[at.to_u64()], real[value.to_u64()], more)
+            .Sample { to, x, y, texture, sampler, largest } => c.sample(real[to.to_u64()], real[x.to_u64()], real[y.to_u64()], texture, sampler, largest)
+            .CompareDepth { to, depth, x, y, texture, sampler } => c.compare_depth(real[to.to_u64()], real[depth.to_u64()], real[x.to_u64()], real[y.to_u64()], texture, sampler)
+            .LoadSample { to, x, y, sample, texture } => c.load_sample(real[to.to_u64()], real[x.to_u64()], real[y.to_u64()], real[sample.to_u64()], texture)
+            .LoadFour { to, base, more } => c.load_four(to, base, more)
+            .Scalar { o, to, a, b } => c.scalar(o, to, a.real(real), b.real(real))
+            .ScalarMove { to, a } => c.scalar_move(to, a.real(real))
+            .OnlyIf { saved } => c.only_if(saved)
+            .IsZero { s } => c.is_zero(s)
+            .Keep { .. } => {}
+            .Begin { number } => begins.push((number, c.words.len()))
+            .Again { number } => {
+                for (which, at) in begins {
+                    if which != number { continue }
+                    let by = at.to_i64() - c.words.len().to_i64() - 1
+                    if by < -32768 { fail error("a loop is too long") }
+                    c.jump(.AnyThread, by.to_i32())
+                }
+            }
+            .Leave { number } => { leaves.push((number, c.words.len(), c.text.len())); c.jump(.WasZero, 0) }
+            .Out { number } => for (which, word, line) in leaves {
+                if which != number { continue }
+                let by = c.words.len() - word - 1
+                if by > 32767 { fail error("a loop is too long") }
+                c.words[word] = c.words[word] | by.to_u32()
+                c.text[line] = "s_cbranch_scc1 $by"
+            }
+        }
+        if s is .Sample { .. } | .CompareDepth { .. } | .LoadSample { .. } { let (first, count) = s.written(); for k in first..first + count { coming.vectors.push(real[k.to_u64()]) } }
+        if s is .LoadFour { to, .. } { for k in to..to + 4 { coming.scalars.push(k) } }
+    }
+    coming.wait_for_all(mut c)
+    (most, real)
+}
+
+/// A known number, as short as it can be said.
+fn source_of(bits: u32) -> amdgpu.Source {
+    let i = bits.to_i32()
+    if i >= -16 && i <= 64 { return .Int(i) }
+    for f in [0.15915494f32, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0] { if f.to_bits() == bits { return .Float(f) } }
+    .Int(i)
+}
+
+test "registers are shared one after the other, but not around a loop" {
+    let steps: Vec<Step> = [
+        .One { o: .Move, to: 1, a: .C(5) }, .One { o: .Move, to: 2, a: .C(6) }, .Begin { number: 0 }
+        .Two { o: .AddInt, to: 3, a: .R(1), b: 2 }, .One { o: .Move, to: 4, a: .R(3) }, .Store { base: 0, at: 4, value: 4, more: 0 }, .Again { number: 0 }
+    ]
+    let (real, _most) = assign(steps, 5, [0])?
+    assert real[1] != real[2] && real[3] != real[1] && real[3] != real[2]
+    assert real[4] == real[3]
+}
+
+test "what nobody reads is dropped, with the comparison for it" {
+    let steps: Vec<Step> = [.One { o: .Move, to: 1, a: .C(5) }, .Compare { k: .Uint, r: .Less, a: .C(1), b: 1 }, .Pick { to: 2, no: .C(0), yes: 1 }, .Store { base: 0, at: 1, value: 1, more: 0 }]
+    assert without_waste(steps, 3).len() == 2
+}

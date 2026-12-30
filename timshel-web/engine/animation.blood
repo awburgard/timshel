@@ -1,0 +1,146 @@
+/// Animation clips are immutable. A game can sample the same clip for several actors, in any order.
+namespace engine
+
+@derive(Copy) struct Local {
+    position: math.Vec3 = math.Vec3.ZERO
+    rotation: math.Quat = math.Quat.IDENTITY
+    scale: math.Vec3 = math.Vec3.ONE
+    matrix: Option<math.Transform> = .None
+}
+fn Local.transform(l: Local) -> math.Transform {
+    if l.matrix is .Some(m) { m } else { math.Transform.from_scale_rotation_translation(l.scale, l.rotation, l.position) }
+}
+
+@derive(Copy, Eq) enum Path { Translation, Rotation, Scale }
+@derive(Copy, Eq) enum Curve { Step, Linear, Cubic }
+
+/// Cubic tracks have three values per key, in the order incoming tangent, value, outgoing tangent.
+struct Track { node: u64, path: Path, curve: Curve, times: Vec<f32>, values: Vec<math.Vec4> }
+struct Clip { name: str, duration: f32 = 0.0, tracks: Vec<Track> = [] }
+
+fn quaternion(v: math.Vec4) -> math.Quat { math.Quat.from_xyzw(v.x, v.y, v.z, v.w) }
+
+priv fn Track.key(t: Track, i: u64) -> math.Vec4 {
+    t.values[if t.curve is .Cubic { i * 3 + 1 } else { i }]
+}
+
+priv fn Track.sample(t: Track, seconds: f32) -> math.Vec4 {
+    let (a, b) = (0u64, t.times.len() - 1)
+    if seconds <= t.times[a] { return t.key(a) }
+    if seconds >= t.times[b] { return t.key(b) }
+    while b - a > 1 {
+        let mid = a + (b - a) / 2
+        if t.times[mid] <= seconds { a = mid } else { b = mid }
+    }
+    let first = t.key(a)
+    if t.curve is .Step { return first }
+    let last = t.key(b)
+    let span = t.times[b] - t.times[a]
+    let u = (seconds - t.times[a]) / span
+    if t.curve is .Cubic {
+        // glTF gives tangents per second. The Hermite basis uses a unit interval.
+        let v = 1.0 - u
+        return first.scale(v * v * (1.0 + 2.0 * u)).add(last.scale(u * u * (1.0 + 2.0 * v)))
+            .add(t.values[a * 3 + 2].scale(span * v * v * u)).sub(t.values[b * 3].scale(span * u * u * v))
+    }
+    if t.path is .Rotation {
+        let q = quaternion(first).slerp(quaternion(last), u)
+        return math.Vec4.new(q.x, q.y, q.z, q.w)
+    }
+    first.lerp(last, u)
+}
+
+/// Seconds since the start of the clip. A missing clip leaves the model at rest.
+@derive(Copy) pub struct Playback {
+    pub clip: Option<u64> = .None, pub seconds: f32 = 0.0, pub repeat: bool = true
+    pub fade: Option<Crossfade> = .None
+}
+
+/// The destination can run on its own clock. A weight of 1 plays just the destination.
+@derive(Copy) pub struct Crossfade {
+    pub clip: Option<u64>, pub seconds: f32, pub repeat: bool = true, pub weight: f32
+}
+
+priv fn Playback.at(p: Playback, duration: f32) -> f32 {
+    if duration <= 0.0 || !std.f32.is_finite(p.seconds) { return 0.0 }
+    if !p.repeat { return std.num.clamp(p.seconds, 0.0, duration) }
+    p.seconds - std.f32.floor(p.seconds / duration) * duration
+}
+
+struct Rig {
+    rest: Vec<Local>
+    parents: Vec<Option<u64>>
+    /// Parents always precede their children, even for files which store them in reverse order.
+    order: Vec<u64>
+    clips: Vec<Clip> = []
+}
+
+/// Samples only the channels present in the chosen clip. Every other property keeps its rest value.
+priv fn Rig.sample(r: Rig, p: Playback) -> Vec<Local> fails { BadModel } {
+    let local = r.rest.clone()
+    if p.clip is .Some(i) {
+        if i >= r.clips.len() { fail bad("the animation is missing") }
+        let time = p.at(r.clips[i].duration)
+        for t in r.clips[i].tracks {
+            let v = t.sample(time)
+            match t.path {
+                .Translation => local[t.node].position = v.truncate()
+                .Scale => local[t.node].scale = v.truncate()
+                .Rotation => local[t.node].rotation = quaternion(v).normalize_or_identity()
+            }
+        }
+    }
+    local
+}
+
+/// Interpolate before multiplying down the hierarchy, preserving bone lengths through a turn.
+fn Rig.pose(r: Rig, p: Playback) -> Vec<math.Transform> fails { BadModel } {
+    let local = r.sample(p)?
+    if p.fade is .Some(f) {
+        if !std.f32.is_finite(f.weight) { fail bad("the animation blend needs a finite weight") }
+        let next = r.sample(Playback { clip: f.clip, seconds: f.seconds, repeat: f.repeat })?
+        let t = std.num.clamp(f.weight, 0.0, 1.0)
+        for i in r.order {
+            if local[i].matrix is .Some(_) { continue }
+            let (a, b) = (local[i], next[i])
+            local[i] = Local { position: a.position.lerp(b.position, t), scale: a.scale.lerp(b.scale, t), rotation: a.rotation.slerp(b.rotation, t).normalize_or_identity() }
+        }
+    }
+    let world = Vec.filled(local.len(), math.Transform.IDENTITY)
+    for i in r.order {
+        let m = local[i].transform()
+        world[i] = if r.parents[i] is .Some(parent) { world[parent].mul(m) } else { m }
+    }
+    world
+}
+
+test "step and linear animation use the correct side of a key and clamp the ends" {
+    let t = Track { node: 0, path: .Translation, curve: .Step, times: [0.25, 0.5, 1.5], values: [math.Vec4.X, math.Vec4.Y, math.Vec4.Z] }
+    assert t.sample(0.0) == math.Vec4.X && t.sample(0.49) == math.Vec4.X
+    assert t.sample(0.5) == math.Vec4.Y && t.sample(3.0) == math.Vec4.Z
+    t.curve = .Linear
+    assert t.sample(1.25) == math.Vec4.new(0.0, 0.25, 0.75, 0.0)
+}
+
+test "cubic tangents are derivatives per second" {
+    let t = Track { node: 0, path: .Translation, curve: .Cubic, times: [0.0, 2.0], values: [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO] }
+    assert t.sample(1.0).x == 0.25
+    assert t.sample(2.0).x == 0.0
+}
+
+test "a joint inherits its parent's animation, with a shortest arc and independent looping" {
+    let t = Track { node: 1, path: .Rotation, curve: .Linear, times: [0.0, 2.0], values: [math.Vec4.W, math.Vec4.new(0.0, 0.0, -0.7071068, -0.7071068)] }
+    let r = Rig { rest: [Local { position: math.Vec3.X }, Local { position: math.Vec3.Y }], parents: [.Some(1), .None], order: [1, 0], clips: [Clip { name: "bend", duration: 2.0, tracks: [t] }] }
+    for time in [-1.0f32, 1.0, 3.0] {
+        let m = r.pose(Playback { clip: .Some(0), seconds: time })?
+        assert m[0].translation.sub(math.Vec3.new(0.7071068, 1.7071068, 0.0)).length() < 0.0001
+    }
+    let held = r.pose(Playback { clip: .Some(0), seconds: 2.0, repeat: false })?
+    assert held[0].translation.sub(math.Vec3.Y.scale(2.0)).length() < 0.0001
+    assert r.pose(Playback {})?[0].translation == math.Vec3.X.add(math.Vec3.Y)
+    assert (try r.pose(Playback { clip: .Some(1) })).is_err()
+    let fade = Crossfade { clip: .Some(0), seconds: 2.0, repeat: false, weight: 0.5 }
+    let midway = r.pose(Playback { fade: .Some(fade) })?
+    assert midway[0].translation.sub(math.Vec3.new(0.7071068, 1.7071068, 0.0)).length() < 0.0001
+    assert (midway[0].translation.sub(midway[1].translation).length() - 1.0).abs() < 0.0001
+}

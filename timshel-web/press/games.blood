@@ -1,0 +1,337 @@
+/// Only request a game after an explicit Play or Edit. A worker owns the
+/// world. Never start a frame until the last one has returned.
+namespace press
+
+@derive(Copy) struct Command { action: i32, x: f64, y: f64 }
+struct Arcade {
+    open: bool = false, ready: bool = false, busy: bool = false, paused: bool = false
+    idle: bool = false, mode: i32 = 0, phase: i32 = 0, queue: Vec<Command> = []
+    watch: bool = false, sound: bool = false
+    editing: bool = false, brush: i32 = 8, grabbing: bool = false
+    keyboard: bool = false, x: f64 = 480.0, y: f64 = 240.0, last: f64 = 0.0
+}
+
+fn games() needs { Web } {
+    if get(0,"canPlay")==0.0 { return }
+    set(el("#play-note"),"?hidden","0")
+    for (name,code) in [("guard",90i32),("avalanche",91),("pond",103),("garden",104)] {
+        bind(el("#$name"),"click",code)
+        set(el("#$name"),"?hidden","0")
+        // In static copies these links lead to the film list. When the
+        // worker is available they open the named scene right in the text.
+        let selector = "a[data-play='$name']"
+        let index = 0i32
+        while at(0,selector,index)!=0 {
+            let link = at(0,selector,index)
+            set(link,"aria-haspopup","dialog")
+            bind(link,"link",code)
+            index += 1
+        }
+    }
+    for (selector,code) in [("#turn-left",96i32),("#turn-right",97),("#freeze",98),("#restart",99),
+        ("#plant",105),("#done",105),("#undo",106),("#lily",107),("#pad",108),("#rock",109),
+        ("#erase",110),("#move",111),("#save",112),("#redo",113),("#open",114)] {
+        bind(el(selector),"click",code)
+    }
+    bind(el("#arcade"),"dialog-close",92)
+    bind(el("#watch-instead"),"click",120)
+    bind(el("#sound"),"click",121)
+    bind(el("#arcade"),"game-keys",101)
+    bind(el("#game"),"canvas-click",100)
+}
+
+priv fn keys(enabled: bool) needs { Web } {
+    let i = 0i32
+    while at(0,".game-bar button",i)!=0 {
+        let b = at(0,".game-bar button",i)
+        set(b,"?disabled",if enabled { "0" } else { "1" })
+        i += 1
+    }
+}
+
+priv fn queue(mut s: Arcade, action: i32) {
+    let item = Command { action,x: s.x,y: s.y }
+    let n = s.queue.len()
+    // Keep the final cursor position when the pointer moves faster than
+    // the worker. Button presses and the start and end of a drag stay ordered.
+    if n>0 && s.queue[n-1].action==12 && (action==12 || action==13) { s.queue[n-1] = item }
+    else if n<32 { s.queue.push(item) }
+}
+
+priv fn tool(s: Arcade) needs { Web } {
+    for (name,brush) in [("#lily",7i32),("#pad",8),("#rock",9),("#erase",10),("#move",11)] {
+        set(el(name),"aria-pressed",if s.brush==brush { "true" } else { "false" })
+    }
+    set(el("#game"),"data-move",if s.editing && s.brush==11 { "1" } else { "" })
+    if !s.editing { return }
+    let invite = match s.brush {
+        7 => "Tap the water to plant a lily."
+        8 => "Tap the water to place a lily pad."
+        9 => "Tap to put a stone on the pond floor."
+        10 => "Tap an object to remove it."
+        _ => if s.grabbing { "Choose where to put it." } else { "Drag an object, or tap it and then tap its destination." }
+    }
+    set(el("#howto"),".textContent","$invite Save a copy before closing. Open reads a garden from your device.")
+}
+
+priv fn film_index(s: Arcade) -> i32 {
+    if s.mode>=2 { if s.editing { 1i32 } else { 0 } } else { s.mode+2 }
+}
+
+priv fn controls(s: Arcade) needs { Web } {
+    let pond = s.mode>=2
+    let (scene,title) = if s.editing { ("garden","Garden editor") } else if pond { ("pond","Koi Pond") }
+        else if s.mode==1 { ("avalanche","Avalanche") } else { ("guard","Guard the Avocado") }
+    set(el("#game-title"),".textContent",title)
+    set(el("#sound"),"?hidden",if pond || get(0,"canListen")==0.0 { "1" } else { "0" })
+    set(el("#sound"),"?disabled",if s.ready { "0" } else { "1" })
+    sound_label(s)
+    set(el("#arcade"),"class.editing",if s.editing { "1" } else { "0" })
+    set(el("#player-tools"),"?hidden",if s.editing { "1" } else { "0" })
+    set(el("#garden-tools"),"?hidden",if s.editing { "0" } else { "1" })
+    set(el("#plant"),"?hidden",if pond { "0" } else { "1" })
+    set(el("#restart"),"?hidden",if pond { "1" } else { "0" })
+    set(el("#keys"),".textContent",if s.editing { "Arrow keys aim. Space applies the tool. Z undoes. Y redoes. E returns to the pond." }
+        else if pond { "Space changes pace. A and D turn. P pauses. E opens the editor." }
+        else { "Arrow keys aim. Space throws. A and D turn. P pauses. R restarts." })
+    if !s.editing {
+        set(el("#howto"),".textContent",if pond { "Click or tap to switch between Swim and Dart. Edit the garden to plant a lily." }
+            else if s.mode==1 { "Click or tap to throw a box. Turn for another view of the pile." }
+            else { "Click or tap to knock the red crates off the pedestal. Keep your throws clear of the avocado." })
+    }
+    tool(s)
+    select_example(film_index(s))
+    set(el("#arcade"),"modal","#play-$scene")
+}
+
+priv fn sound_label(s: Arcade) needs { Web } {
+    set(el("#sound"),"aria-pressed",if s.sound { "true" } else { "false" })
+    set(el("#sound"),"title",if s.sound { "Mute game sound" } else { "Turn on game sound" })
+}
+
+priv fn message(s: Arcade) needs { Web } {
+    let note = if s.paused { "Paused" } else if s.phase==1 { "Cleared" } else if s.phase==2 { "Guacamole" }
+        else if s.phase==3 { "Out of throws" } else if s.phase==4 { "Restart to throw again" } else { "" }
+    set(el("#result"),".textContent",note)
+    set(el("#result"),"?hidden",if note=="" { "1" } else { "0" })
+    set(el("#freeze"),".textContent",if s.paused { "Resume" } else { "Pause" })
+    for id in ["#turn-left","#turn-right"] { set(el(id),"?disabled",if s.paused { "1" } else { "0" }) }
+    set(el("#sight"),"?hidden",if !s.keyboard || s.paused || s.phase!=0 || s.mode>=2 && !s.editing { "1" } else { "0" })
+}
+
+priv fn scoreboard(mut s: Arcade, canvas: i32) needs { Web } {
+    let level = get(canvas,"info.0").to_i32()
+    let throws = get(canvas,"info.1").to_i32()
+    let left = get(canvas,"info.2").to_i32()
+    let state = get(canvas,"info.3").to_i32()
+    let phase = if s.mode>=2 { 0i32 } else if s.mode==1 && throws==0 { 4i32 } else { state }
+    s.idle = get(canvas,"info.6")==2.0
+    if !s.ready || s.phase!=phase {
+        s.phase = phase
+        message(s)
+    }
+    let output = el("#score")
+    if s.mode>=2 {
+        if !s.ready || s.grabbing!=(state==1) {
+            s.grabbing = state==1
+            set(canvas,"class.grabbing",if s.grabbing { "1" } else { "0" })
+            tool(s)
+        }
+        if !s.ready || get(output,"data-left")!=left.to_f64() || get(output,"data-speed")!=level.to_f64() || get(output,"data-edit")!=if s.editing { 1.0 } else { 0.0 } {
+            set(output,"data-edit",if s.editing { "1" } else { "0" })
+            set(output,"data-left","$left")
+            set(output,"data-speed","$level")
+            let total = if left==1 { "1 object" } else if left==128 { "Garden full" } else { "$left objects" }
+            set(output,".value",if s.editing { total } else if level==1 { "3 koi · Dart" } else { "3 koi · Swim" })
+        }
+        if !s.ready || get(output,"data-history")!=throws.to_f64() {
+            set(output,"data-history","$throws")
+            set(el("#undo"),"?disabled",if throws==0 { "1" } else { "0" })
+        }
+        let redo = get(canvas,"info.4").to_i32()
+        if !s.ready || get(output,"data-redo")!=redo.to_f64() {
+            set(output,"data-redo","$redo")
+            set(el("#redo"),"?disabled",if redo==0 { "1" } else { "0" })
+        }
+        let opened = get(canvas,"info.5")
+        if opened!=0.0 && s.editing {
+            set(el("#howto"),".textContent",if opened>0.0 { "Garden opened. Undo restores your previous garden." }
+                else { "Couldn’t open that garden. Choose a pond.json file with up to 128 objects. Your edits are safe." })
+        } else if s.editing && get(output,"data-opened")!=0.0 { tool(s) }
+        set(output,"data-opened",if opened==0.0 { "0" } else { "1" })
+        return
+    }
+    if !s.ready || get(output,"data-level")!=level.to_f64() || get(output,"data-left")!=left.to_f64() || get(output,"data-throws")!=throws.to_f64() {
+        let crates = if left==1 { "1 crate" } else { "$left crates" }
+        let remaining = if throws==1 { "1 throw" } else { "$throws throws" }
+        set(output,"data-level","$level")
+        set(output,"data-left","$left")
+        set(output,"data-throws","$throws")
+        set(output,".value",if s.mode==1 { "$left boxes · $remaining" } else { "Level $level · $crates · $remaining" })
+    }
+}
+
+priv fn open_game(mut s: Arcade, code: i32, now: f64) needs { Web } {
+    let mode = match code { 90 => 0i32, 91 => 1, 103 => 2, _ => 3 }
+    s = Arcade { open: true, mode, editing: mode==3, last: now }
+    let canvas = el("#game")
+    set(el("#screen"),"pause","")
+    for field in ["data-level","data-throws","data-left","data-speed","data-history","data-edit","data-redo","data-opened"] { set(el("#score"),field,"") }
+    set(el("#score"),".value","")
+    set(el("#arcade"),"class.failed","0")
+    set(el("#watch-instead"),"?hidden","1")
+    set(el("#result"),".textContent","Loading…")
+    set(el("#result"),"?hidden","0")
+    set(el("#sight"),"?hidden","1")
+    set(canvas,"style.visibility","hidden")
+    set(canvas,"class.grabbing","0")
+    controls(s)
+    keys(false)
+    Web.worker(canvas,93,94,95,mode)
+}
+
+priv fn aim_key(mut s: Arcade, key: i32, fine: bool) needs { Web } {
+    let pace = if fine { 4.0f64 } else { 16.0f64 }
+    if key==0 { s.x -= pace }
+    if key==1 { s.x += pace }
+    if key==2 { s.y -= pace }
+    if key==3 { s.y += pace }
+    s.x = std.num.clamp(s.x,8.0,952.0)
+    s.y = std.num.clamp(s.y,8.0,532.0)
+    s.keyboard = true
+    set(el("#sight"),"style.left","${s.x/9.6}%")
+    set(el("#sight"),"style.top","${s.y/5.4}%")
+    set(el("#game"),"focus","")
+    message(s)
+}
+
+fn arcade(mut s: Arcade, code: i32, x: f64, y: f64, now: f64) needs { Web } {
+    let canvas = el("#game")
+    if code==90 || code==91 || code==103 || code==104 {
+        if !s.open { open_game(mut s,code,now) }
+        return
+    }
+    if code==92 {
+        Web.end(canvas)
+        if s.watch {
+            show_film(film_index(s))
+            set(el("#screen"),"focus","")
+        }
+        s = Arcade {}
+        return
+    }
+    if !s.open { return }
+    if code==120 { s.watch = true; return }
+    if code==122 {
+        s.sound = false
+        sound_label(s)
+        set(el("#sound"),"?disabled","1")
+        set(el("#howto"),".textContent","Sound is unavailable. You can still play with the sound off.")
+        return
+    }
+    if code==95 {
+        s.ready = false
+        keys(false)
+        set(el("#arcade"),"class.failed","1")
+        set(el("#sound"),"?hidden","1")
+        set(el("#sight"),"?hidden","1")
+        set(el("#result"),"?hidden","0")
+        set(el("#result"),".textContent","Couldn’t load the game.")
+        set(el("#howto"),".textContent","You can still watch the film recorded on Linux.")
+        set(el("#watch-instead"),"?hidden","0")
+        set(el("#watch-instead"),"focus","")
+        return
+    }
+    if code==93 {
+        s.busy = true
+        s.last = now
+        Web.tick(canvas,0.0,0,s.x,s.y)
+        return
+    }
+    if code==94 {
+        s.busy = false
+        if !s.ready { keys(true) }
+        scoreboard(mut s,canvas)
+        if !s.ready {
+            s.ready = true
+            set(el("#sound"),"?disabled","0")
+            set(canvas,"style.visibility","")
+            set(canvas,"focus","")
+        }
+    }
+    if !s.ready { return }
+    if code==121 && s.mode<2 {
+        s.sound = !s.sound
+        sound_label(s)
+        Web.speaker(canvas,if s.sound { 1 } else { 0 },122)
+        set(canvas,"focus","")
+        return
+    }
+    let event = code
+    if event==101 {
+        let key = x.to_i32()
+        if key<4 { aim_key(mut s,key,y>0.0); return }
+        event = match key {
+            4|5 => 100, 6 => 96, 7 => 97, 8 => 99, 9 => 98, 10 => 105, 11 => 106
+            12 => 107, 13 => 108, 14 => 109, 15 => 110, 16 => 111, 17 => 113, _ => return
+        }
+    }
+    if event==105 && s.mode>=2 {
+        s.editing = !s.editing
+        s.paused = false
+        s.grabbing = false
+        s.keyboard = false
+        controls(s); message(s)
+        set(canvas,"focus","")
+        queue(mut s,5)
+    }
+    if !s.editing && (event==98 || event==5 && get(0,"hidden")>0.0) {
+        s.paused = event==5 || !s.paused
+        if s.paused && s.sound { Web.speaker(canvas,2,122) }
+        s.last = now
+        message(s)
+    }
+    if event==99 && !s.editing {
+        if s.sound { Web.speaker(canvas,2,122) }
+        s.queue = []
+        s.paused = false
+        s.keyboard = false
+        s.x = 480.0; s.y = 240.0
+        queue(mut s,4)
+        message(s)
+    }
+    if s.paused || get(0,"hidden")>0.0 { return }
+    if event==96 || event==97 { queue(mut s,event-94) }
+    if event==100 && s.phase==0 || event>=115 && event<=117 && s.editing && s.brush==11 {
+        if code!=101 {
+            s.x = clamp(x/960.0)*960.0; s.y = clamp(y/540.0)*540.0
+            s.keyboard = false
+            set(el("#sight"),"?hidden","1")
+        }
+        let act = if event>=115 { event-104 } else if s.editing { s.brush } else { 1i32 }
+        queue(mut s,act)
+    }
+    if s.editing {
+        if event>=107 && event<=111 {
+            if s.brush==11 { queue(mut s,16) }
+            s.brush = event-100
+            tool(s)
+        }
+        if event==106 { queue(mut s,6) }
+        if event==112 { queue(mut s,15) }
+        if event==113 { queue(mut s,14) }
+        if event==114 { Web.choose(canvas,119,65536) }
+        if event==118 { queue(mut s,16) }
+        if event==119 { queue(mut s,17) }
+    }
+    if s.busy || s.idle && s.queue.is_empty() { return }
+    if event!=102 { Web.frame(102); return }
+    let delay = if s.mode>=2 { 31.0f64 } else { 15.0f64 }
+    if now-s.last<delay && s.queue.is_empty() { Web.frame(102); return }
+    let cmd = Command { action: 0,x: s.x,y: s.y }
+    if !s.queue.is_empty() { cmd = s.queue[0]; s.queue = s.queue[1..].to_vec() }
+    let elapsed = if s.idle || cmd.action==4 { 0.0f64 } else { (now-s.last)*0.001 }
+    s.busy = true
+    s.last = now
+    Web.tick(canvas,elapsed,cmd.action,cmd.x,cmd.y)
+}

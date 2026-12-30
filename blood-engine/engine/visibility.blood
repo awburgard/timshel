@@ -1,0 +1,57 @@
+/// A local box can be tested against each orthographic or perspective view independently.
+/// A shadow caster outside the camera may still matter to the picture.
+namespace engine
+
+@derive(Copy) pub struct Bounds { pub low: math.Vec3, pub high: math.Vec3 }
+pub fn Bounds.point(p: math.Vec3) -> Bounds { Bounds { low: p, high: p } }
+pub fn Bounds.include(b: Bounds, p: math.Vec3) -> Bounds { Bounds { low: b.low.min(p), high: b.high.max(p) } }
+pub fn Bounds.center(b: Bounds) -> math.Vec3 { b.low.add(b.high).scale(0.5) }
+priv fn Bounds.half(b: Bounds) -> math.Vec3 { b.high.sub(b.low).scale(0.5) }
+
+pub fn Model.bounds(m: Model) -> Bounds requires m.positions.len() > 0 {
+    let b = Bounds.point(m.positions[0])
+    for p in m.positions { b = b.include(p) }
+    b
+}
+
+/// The absolute value of each basis vector gives its contribution to the new half-size.
+pub fn Bounds.placed(b: Bounds, m: math.Transform) -> Bounds {
+    let h = b.half()
+    let center = m.transform_point3(b.center())
+    let radius = m.x_axis.abs().scale(h.x).add(m.y_axis.abs().scale(h.y)).add(m.z_axis.abs().scale(h.z))
+    Bounds { low: center.sub(radius), high: center.add(radius) }
+}
+
+/// Each row of clipFromLocal defines a linear form on local points. Only reject a box
+/// when even its most favorable corner lies outside one of the six planes. Depth is 0..w.
+pub fn Bounds.visible(b: Bounds, clip_from_local: math.Mat4) -> bool {
+    let m = clip_from_local.transpose()
+    let (x, y, z, w) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let (center, half) = (b.center().extend(1.0), b.half())
+    for plane in [w.add(x), w.sub(x), w.add(y), w.sub(y), z, w.sub(z)] {
+        if plane.dot(center) + plane.truncate().abs().dot(half) < -0.00001 { return false }
+    }
+    true
+}
+
+test "only a box fully outside a clip plane disappears, including zero to one depth" {
+    let b = Bounds { low: math.Vec3.splat(-0.5), high: math.Vec3.splat(0.5) }
+    assert b.visible(math.Mat4.IDENTITY)
+    for m in [math.Vec3.X, math.Vec3.X.neg(), math.Vec3.Y, math.Vec3.Y.neg(), math.Vec3.Z, math.Vec3.Z.neg()] {
+        assert b.visible(math.Mat4.from_translation(m.scale(0.5)))
+        assert !b.visible(math.Mat4.from_translation(m.scale(2.0)))
+    }
+    let p = math.Mat4.perspective_rh_zo(1.0, 1.5, 0.05, 50.0)
+    assert b.visible(p.mul(math.Mat4.from_translation(math.Vec3.Z.scale(-3.0))))
+    assert !b.visible(p.mul(math.Mat4.from_translation(math.Vec3.Z.scale(3.0))))
+}
+
+test "a rotated box keeps every corner inside its world bounds" {
+    let b = Bounds { low: math.Vec3.new(-1.0, -3.0, 1.0), high: math.Vec3.new(2.0, 4.0, 2.0) }
+    let m = math.Transform.from_rotation_translation(math.Quat.from_rotation_y(0.9), math.Vec3.X)
+    let a = b.placed(m)
+    for x in [b.low.x, b.high.x] { for y in [b.low.y, b.high.y] { for z in [b.low.z, b.high.z] {
+        let q = m.transform_point3(math.Vec3.new(x, y, z))
+        assert a.low.min(q).sub(a.low).length() < 0.00001 && a.high.max(q).sub(a.high).length() < 0.00001
+    } } }
+}

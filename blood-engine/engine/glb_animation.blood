@@ -1,0 +1,124 @@
+/// Convert file indices and arrays to a validated, parent-first skeleton and animation curves.
+namespace engine
+
+fn triple(v: [f32], i: u64) -> math.Vec3 { math.Vec3.new(v[i], v[i + 1], v[i + 2]) }
+
+/// Column major, without the last row, which must be affine.
+fn affine(v: [f32]) -> math.Transform fails { BadModel } {
+    if v.len() != 16 || v[3] != 0.0 || v[7] != 0.0 || v[11] != 0.0 || v[15] != 1.0 { fail bad("a matrix is not affine") }
+    let m = math.Transform.from_cols(triple(v, 0), triple(v, 4), triple(v, 8), triple(v, 12))
+    if !m.is_finite() { fail bad("invalid matrix") }
+    m
+}
+
+fn Node.local(n: Node) -> Local fails { BadModel } {
+    if n.matrix is .Some(v) { return Local { matrix: .Some(affine(v)?) } }
+    if n.scale.len() != 3 || n.translation.len() != 3 || n.rotation.len() != 4 { fail bad("a node has no proper place") }
+    let r = n.rotation
+    let .Some(rotation) = math.Quat.from_xyzw(r[0], r[1], r[2], r[3]).try_normalize() else { fail bad("a node has an invalid rotation") }
+    let l = Local { position: triple(n.translation, 0), scale: triple(n.scale, 0), rotation }
+    if !l.position.is_finite() || !l.scale.is_finite() { fail bad("invalid transform") }
+    l
+}
+
+fn Doc.rig(doc: Doc) -> Rig fails { BadModel } {
+    let count = doc.nodes.len()
+    let parents: Vec<Option<u64>> = Vec.filled(count, .None)
+    let rest: Vec<Local> = Vec.with_capacity(count)
+    for i in 0..count {
+        rest.push(doc.nodes[i].local()?)
+        for child in doc.nodes[i].children {
+            if child >= count || parents[child] is .Some(_) { fail bad("a child is missing or has two parents") }
+            parents[child] = .Some(i)
+        }
+    }
+    // Use a queue, not recursion. A malformed cycle cannot exhaust the stack.
+    let order = [i for i in 0..count if parents[i] is .None]
+    let next: u64 = 0
+    while next < order.len() {
+        let i = order[next]
+        for child in doc.nodes[i].children { order.push(child) }
+        next += 1
+    }
+    if order.len() != count { fail bad("the node tree has a cycle") }
+    Rig { rest: move rest, parents: move parents, order: move order }
+}
+
+fn Doc.active(doc: Doc, r: Rig, which: Option<u64>) -> Vec<bool> fails { BadModel } {
+    let active = Vec.filled(doc.nodes.len(), false)
+    if doc.scenes.len() == 0 && which is .None && doc.scene is .None { return Vec.filled(doc.nodes.len(), true) }
+    let chosen = which ?? (doc.scene ?? 0)
+    if chosen >= doc.scenes.len() { fail bad("the scene is missing") }
+    for root in doc.scenes[chosen].nodes {
+        if root >= active.len() || r.parents[root] is .Some(_) || active[root] { fail bad("invalid scene root") }
+        active[root] = true
+    }
+    for i in r.order { if r.parents[i] is .Some(parent) { active[i] = active[parent] } }
+    active
+}
+
+priv fn read_track(doc: Doc, bin: [u8], a: Animation, channel: Channel) -> Track fails { BadModel } {
+    let node = channel.target.node
+    if node >= doc.nodes.len() || doc.nodes[node].matrix is .Some(_) { fail bad("animation needs a node with translation, rotation and scale") }
+    if channel.sampler >= a.samplers.len() { fail bad("an animation sampler is missing") }
+    let s = a.samplers[channel.sampler]
+    let path: Path = match channel.target.path {
+        "rotation" => .Rotation, "translation" => .Translation, "scale" => .Scale
+        _ => fail bad("only translation, rotation and scale can be animated")
+    }
+    let curve: Curve = match s.interpolation {
+        "LINEAR" => .Linear, "STEP" => .Step, "CUBICSPLINE" => .Cubic
+        _ => fail bad("unknown animation interpolation")
+    }
+    let times = floats(doc, bin, s.input, 1)?
+    for i in 0..times.len() {
+        if times[i] < 0.0 || i > 0 && times[i] <= times[i - 1] { fail bad("animation times must increase") }
+    }
+    let width: u64 = if path is .Rotation { 4 } else { 3 }
+    let v = floats(doc, bin, s.output, width, if path is .Rotation { .Fraction } else { .Float })?
+    let keys = times.len() * (if curve is .Cubic { 3u64 } else { 1u64 })
+    if v.len() != width * keys { fail bad("the number of keys does not match their times") }
+    let values: Vec<math.Vec4> = Vec.with_capacity(keys)
+    for i in 0..keys {
+        let value = triple(v, i * width).extend(if width == 4 { v[i * width + 3] } else { 0.0 })
+        if width == 4 && (!(curve is .Cubic) || i % 3 == 1) && value.length_sq() < 1.0e-10 { fail bad("invalid animation quaternion") }
+        values.push(value)
+    }
+    Track { node, path, curve, times: move times, values: move values }
+}
+
+fn Doc.clips(doc: Doc, bin: [u8]) -> Vec<Clip> fails { BadModel } {
+    let clips: Vec<Clip> = []
+    for a in doc.animations {
+        let c = Clip { name: a.name.clone() }
+        let used = Vec.filled(doc.nodes.len(), 0u32)
+        for channel in a.channels {
+            let t = read_track(doc, bin, a, channel)?
+            let bit: u32 = match t.path { .Translation => 1, .Rotation => 2, .Scale => 4 }
+            if used[t.node] & bit != 0 { fail bad("two channels animate the same property") }
+            used[t.node] = used[t.node] | bit
+            c.duration = std.f32.max(c.duration, t.times[t.times.len() - 1])
+            c.tracks.push(move t)
+        }
+        if c.tracks.len() == 0 { fail bad("the animation has no channels") }
+        clips.push(move c)
+    }
+    clips
+}
+
+test "the selected scene follows children, not array order or other scene roots" {
+    let d = Doc { nodes: [Node { translation: [2.0, 0.0, 0.0] }, Node {}, Node { children: [0], matrix: .Some([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0]) }], scenes: [DocScene { nodes: [1] }, DocScene { nodes: [2] }], scene: .Some(1) }
+    let r = d.rig()?
+    assert d.active(r, .None)? == [true, false, true]
+    assert d.active(r, .Some(0))? == [false, true, false]
+    assert r.pose(Playback {})?[0].translation == math.Vec3.X.scale(6.0)
+    assert (try d.active(r, .Some(2))).is_err()
+}
+
+test "bad child indices, cycles and two parents are refused" {
+    let cases: Vec<Vec<Node>> = [[Node { children: [1] }], [Node { children: [1] }, Node { children: [0] }], [Node { children: [2] }, Node { children: [2] }, Node {}]]
+    for nodes in cases {
+        let d = Doc { nodes: nodes.clone() }
+        assert (try d.rig()).is_err()
+    }
+}

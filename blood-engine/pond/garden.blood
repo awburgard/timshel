@@ -1,0 +1,194 @@
+/// The plant meshes share triangle grids. Build the normals after curving the leaves and petals.
+namespace pond
+
+const PALETTE: [str; 3] = ["lily", "pad", "stone"]
+
+priv fn empty() -> engine.Model { engine.Model { positions: [], normals: [], uvs: [], order: [], metallic: 0.0 } }
+priv fn add(mut m: engine.Model, p: math.Vec3, u: f32, t: f32) {
+    m.positions.push(p)
+    m.normals.push(math.Vec3.ZERO)
+    m.uvs.push([u, t])
+}
+
+priv fn grid(mut m: engine.Model, rows: u64, cols: u64, underside: bool = false) {
+    let start = m.positions.len() - (rows + 1) * (cols + 1)
+    for i in 0..rows { for j in 0..cols {
+        let a = start + i * (cols + 1) + j
+        let b_ = a + cols + 1
+        for k in [a, a + 1, b_ + 1, a, b_ + 1, b_] { m.order.push(k.to_u32()) }
+    } }
+    // The last row may be the pole of a round shape.
+    let triangles = rows * cols * 2
+    let base = m.order.len() - 3 * triangles
+    for i in 0..triangles {
+        let j = base + 3 * i
+        let (a, b, c) = (m.order[j].to_u64(), m.order[j + 1].to_u64(), m.order[j + 2].to_u64())
+        let n = m.positions[b].sub(m.positions[a]).cross(m.positions[c].sub(m.positions[a]))
+        for k in [a, b, c] { m.normals[k] = m.normals[k].add(n) }
+        if underside { for k in [a, c, b] { m.order.push(k.to_u32()) } }
+    }
+    for i in start..m.positions.len() { m.normals[i] = m.normals[i].try_normalize() ?? math.Vec3.Y }
+}
+
+priv fn pad(print: bool = false) -> engine.Model {
+    let m = empty()
+    for i in 0..11u64 { for j in 0..97u64 {
+        let (u, t) = (i.to_f32() / 10.0, j.to_f32() / 96.0)
+        let theta = (0.026 + t * 0.948) * TAU
+        let r = u * (0.92 + 0.13 * cos(theta) + 0.022 * sin(theta * 7.0) + 0.006 * cos(theta * 19.0))
+        let y = 0.033 * u * (0.6 * sin(theta * 3.0) + 0.4 * cos(theta * 4.0) + 1.1)
+            + 0.024 * smooth((u - 0.85) * 7.0) * (1.0 + 0.33 * cos(theta * 8.0))
+        let p = v(r * cos(theta), y, r * sin(theta) * 1.03)
+        // A flat print keeps the ribs the same weight all the way to the
+        // centre. A polar map squeezes a whole row of ink into a single point.
+        if print { add(mut m, p, 0.5+0.48*u*cos(theta), 0.5+0.48*u*sin(theta)) }
+        else { add(mut m, p, 0.02 + 0.96 * u, t) }
+    } }
+    grid(mut m, 10, 96)
+    m
+}
+
+priv fn globe(mut m: engine.Model, origin: math.Vec3, radius: math.Vec3, inside: bool) {
+    for i in 0..13u64 { for j in 0..25u64 {
+        let (u, t) = (i.to_f32() / 12.0, j.to_f32() / 24.0)
+        let phi = u * std.f32.PI
+        let a = t * TAU
+        let r = if inside { 1.0f32 } else { 0.92 + 0.065 * sin(3.0 * a + phi) * sin(phi) + 0.045 * cos(5.0 * a - phi) * sin(phi) }
+        let p = v(cos(a) * sin(phi), cos(phi), sin(a) * sin(phi)).scale(r)
+        add(mut m, origin.add(p.mul(radius)), if inside { 0.95 } else { t }, if inside { 0.5 } else { u })
+    } }
+    grid(mut m, 12, 24)
+}
+
+priv fn bloom() -> engine.Model {
+    let m = empty()
+    for ring in 0..3u64 {
+        let count = 12 - ring * 2
+        for petal in 0..count {
+            let a = TAU * petal.to_f32() / count.to_f32() + ring.to_f32() * 0.29
+            let reach = (0.90 - ring.to_f32() * 0.15) * (0.93 + 0.10 * grain(ring, petal))
+            let rise = (0.20 + ring.to_f32() * 0.17) * (0.9 + 0.23 * grain(petal, ring))
+            for i in 0..13u64 { for j in 0..9u64 {
+                let (u, t) = (i.to_f32() / 12.0, j.to_f32() / 8.0)
+                let width = t * 2.0 - 1.0
+                let curved = std.f32.max(0.0, sin(u * std.f32.PI))
+                let along = 0.053 + reach * u
+                let across = width * curved * 0.215 * (1.0 - u * 0.12)
+                let y = 0.056 + 0.02 * ring.to_f32() + rise * u * u + 0.073 * curved * square(width) + 0.1 * u
+                add(mut m, v(cos(a) * along - sin(a) * across, y, sin(a) * along + cos(a) * across), 0.018 + u * 0.841, t)
+            } }
+            grid(mut m, 12, 8, true)
+        }
+    }
+    globe(mut m, v(0.0, 0.19, 0.0), v(0.178, 0.116, 0.178), true)
+    for i in 0..17u64 {
+        let angle = TAU * i.to_f32() / 17.0
+        globe(mut m, v(0.19 * cos(angle), 0.23, 0.19 * sin(angle)), v(0.022, 0.075, 0.022), true)
+    }
+    m
+}
+
+priv fn paint(kind: u64) -> engine.Material {
+    let size: u64 = 384
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for j in 0..size { for i in 0..size {
+        let (u, t) = (i.to_f32() / size.to_f32(), j.to_f32() / size.to_f32())
+        let c = if kind == 0 {
+            let tip = smooth(0.23 + 0.91 * u)
+            let veins = 0.965 + 0.035 * cos(t * 118.0 + u * 3.0) + 0.021 * sin(t * 314.0)
+            if u > 0.9 { v(1.0, 0.62, 0.06) } else {
+                v(1.0, 0.76, 0.37).lerp(v(1.0, 0.923, 0.89), smooth(u * 4.5)).lerp(v(1.0, 0.26, 0.50), tip * tip).scale(veins)
+            }
+        } else if kind == 1 {
+            let main = fract(t * 18.0)
+            let ribs = square(unit(1.0 - std.f32.min(main, 1.0 - main) * (7.0 + 43.0 * u)))
+            let forks = fract(u * 11.0 - 2.2 * (main - 0.5).abs() + 0.06 * sin(main * 16.0))
+            let marks = unit(1.0 - forks * 9.0) * 0.11
+            let hue = 0.29 + 0.18 * sin(t * 5.0) + 0.19 * sin(u * 5.0 + t * 17.0) + 0.18 * u + 0.14 * grain(i, j)
+            let green = v(0.105, 0.32, 0.20).lerp(v(0.43, 0.63, 0.22), hue)
+            green.lerp(v(0.69, 0.79, 0.32), unit(0.36 * ribs + marks + 0.67 * smooth((u - 0.951) * 44.0)))
+        } else {
+            let a = sin(u * TAU * 3.0 + cos(t * 13.0))
+            let grained = (0.68 + 0.11 * a + 0.17 * grain(i, j) + 0.043 * sin(61.0 * t + a * 4.0)) * (1.0 - 0.74 * t)
+            v(0.46, 0.59, 0.56).scale(grained)
+        }
+        pixel(mut pixels, c)
+    } }
+    engine.Material.plain(engine.Picture { width: size, height: size, pixels }, if kind == 1 { 0.52 } else { 0.78 })
+}
+
+fn garden_models(printed: bool) -> Vec<engine.Model> {
+    let stone = empty()
+    globe(mut stone, math.Vec3.ZERO, v(1.0, 0.61, 0.77), false)
+    [bloom(), pad(printed), move stone]
+}
+
+@derive(Copy) struct Brush { mesh: engine.MeshId, material: engine.TextureId, bounds: engine.Bounds }
+fn garden(mut a: engine.Assets) -> Vec<Brush> {
+    let out: Vec<Brush> = []
+    for m in garden_models(a.woodcut) {
+        out.push(Brush { mesh: a.add_model(m), material: a.add_material(if a.woodcut { print_garden(out.len()) } else { paint(out.len()) }), bounds: m.bounds() })
+    }
+    out
+}
+
+fn decor(palette: [Brush], level: engine.Level, mut shown: engine.Shown, angle: f32, selected: Option<u64>, print: bool = false) {
+    for k in 0..palette.len() {
+        let brush = palette[k]
+        let first = shown.instances.len() / engine.INSTANCE_SIZE
+        // Pack camera-only, shared, then shadow-only instances. The two views
+        // share the middle range without uploading those transforms twice.
+        let (shared, shadow_only): (Vec<u8>, Vec<u8>) = ([], [])
+        for i in 0..level.objects.len() {
+            let o = level.objects[i]
+            if o.asset != PALETTE[k] { continue }
+            let place = o.transform()
+            if k < 2 {
+                let phase = angle * 2.0 + o.x * 1.7 + o.z * 0.9
+                place.translation.y += 0.013 * sin(phase)
+                place = place.mul(math.Transform.from_rotation_z(0.023 * cos(phase)))
+            }
+            let m = place.to_mat4()
+            let camera = brush.bounds.visible(shown.frame.view_proj.mul(m))
+            let shadow = brush.bounds.visible(shown.frame.light_proj.mul(m))
+            if !camera && !shadow { continue }
+            let tint = if print { math.Vec3.ONE }
+                else if selected == .Some(i) { v(2.4, 1.75, 0.34) }
+                else if k == 0 { math.Vec3.ONE } else if k == 1 { v(0.58 + 0.58 * grain(i, 2), 0.72 + 0.33 * grain(i, 7), 0.69 + 0.38 * grain(i, 9)) }
+                else { v(0.41, 0.59, 0.64).scale(0.51 + 0.71 * grain(i, 9)) }
+            if camera && shadow { engine.push_instance(mut shared, m, tint) }
+            else if camera { engine.push_instance(mut shown.instances, m, tint) }
+            else { engine.push_instance(mut shadow_only, m, tint) }
+        }
+        let sun = shown.instances.len() / engine.INSTANCE_SIZE
+        shown.instances.push_bytes(shared)
+        let count = shown.instances.len() / engine.INSTANCE_SIZE - first
+        shown.instances.push_bytes(shadow_only)
+        let casters = shown.instances.len() / engine.INSTANCE_SIZE - sun
+        let same = first == sun && count == casters
+        if count > 0 { shown.draws.push(engine.Draw { mesh: brush.mesh, texture: brush.material, first, count, shadow: same }) }
+        if !same && casters > 0 { shown.draws.push(engine.Draw { mesh: brush.mesh, texture: brush.material, first: sun, count: casters, camera: false }) }
+    }
+}
+
+test "culling keeps offscreen garden shadows and shares instances common to both views" {
+    let assets = engine.Assets {}
+    let brush = Brush {
+        mesh: assets.add_model(engine.Model.plane())
+        material: assets.add_material(engine.Material.plain(engine.Picture.solid(255, 255, 255), 0.5))
+        bounds: engine.Bounds.point(math.Vec3.ZERO)
+    }
+    let level = engine.Level { objects: [engine.Object { asset: "stone", x, z: 0.5 } for x in [1.5f32, -0.5, 0.5, 5.0]] }
+    let frame = engine.Camera { eye: math.Vec3.Z }.frame(1.0)
+    frame.view_proj = math.Mat4.IDENTITY
+    frame.light_proj = math.Mat4.from_translation(math.Vec3.X.neg())
+    let shown = engine.Shown { frame }
+    decor([brush, brush, brush], level, mut shown, 0.0, .None)
+    assert shown.instances.len() == 3 * engine.INSTANCE_SIZE && shown.draws.len() == 2
+    let (a, b) = (shown.draws[0], shown.draws[1])
+    assert a.camera && !a.shadow && a.first == 0 && a.count == 2
+    assert !b.camera && b.shadow && b.first == 1 && b.count == 2
+    for (i, x) in [(0u64, -0.5f32), (1, 0.5), (2, 1.5)] {
+        assert std.f32.from_bits(std.bytes.load_u32_le(shown.instances, i * engine.INSTANCE_SIZE + 48)) == x
+    }
+}

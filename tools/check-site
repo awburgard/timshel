@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Check the complete static tree before making it public. Standard library only."""
+
+import base64
+import hashlib
+from html.parser import HTMLParser
+from pathlib import Path
+import re
+import sys
+
+EXPECTED = {
+    "index.html", "press.wasm", "notices.txt",
+    *("assets/" + name for name in (
+        "TimshelAlder.woff2", "TimshelBlackthorn.woff2", "Editor.svg", "Wordmark.svg",
+        "ledge.svg", "valley.svg", "crossing.svg", "site.css", "browser.js", "worker.js",
+        "koi.png", "koi.glb", "garden.glb", "props.glb", "swimmer.wasm", "live.wasm",
+    )),
+    *(f"assets/films/{name}-web.{ext}" for ext in ("mp4", "webp")
+      for name in ("pond", "pond-editor", "avalanche", "guard")),
+}
+EXTERNAL = {
+    "https://blood-lang.org/",
+    "https://github.com/awburgard/timshel",
+    "https://github.com/awburgard/timshel#build-locally",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def check_tree(root):
+    require(root.is_dir() and not root.is_symlink(), "Expected a static site directory")
+    files = set()
+    for item in root.rglob("*"):
+        name = item.relative_to(root).as_posix()
+        require(not item.is_symlink(), "Symlink in site")
+        if item.is_dir():
+            require(name in {"assets", "assets/films"}, "Unexpected directory in site")
+            continue
+        require(item.is_file(), "Unexpected file type in site")
+        if name == ".nojekyll":
+            require(not item.stat().st_size, "Expected an empty .nojekyll")
+            continue
+        require(name in EXPECTED, "Unexpected file in site")
+        require(0 < item.stat().st_size <= 16 * 1024 * 1024, "Wrong asset size")
+        files.add(name)
+        if name.endswith(".wasm"):
+            require(item.read_bytes()[:8] == b"\0asm\1\0\0\0", "Invalid WASM header")
+    require(files == EXPECTED, f"Missing files: {sorted(EXPECTED - files)}")
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+        self.links = set()
+        self.policies = []
+        self.scripts = []
+        self.private = False
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        require(not any(k.startswith("on") for k in data), "Inline event handler")
+        if "id" in data:
+            require(data["id"] not in self.ids, "Duplicate page ID")
+            self.ids.add(data["id"])
+        require(tag not in {"base", "object", "embed", "iframe"}, "Unexpected HTML element")
+        if tag == "meta":
+            if data.get("http-equiv", "").lower() == "content-security-policy":
+                self.policies.append(data["content"])
+            if data.get("name") == "referrer" and data.get("content") == "no-referrer":
+                self.private = True
+        if tag == "script":
+            self.scripts.append(data.get("src"))
+        for key in ("src", "href", "data-model", "data-module", "data-garden", "data-worker", "data-poster"):
+            if key not in data:
+                continue
+            require(len(self.policies) == 1 and self.private, "Policy must precede resource tags")
+            link = data[key]
+            if tag == "a" and link in EXTERNAL:
+                continue
+            if link.startswith("#"):
+                self.links.add(link[1:])
+                continue
+            require(link.split("?")[0] in EXPECTED, "Unexpected URL in static site")
+
+
+def verify_html(root):
+    html = (root / "index.html").read_text(encoding="utf-8")
+    page = Page()
+    page.feed(html)
+    page.close()
+    require(len(page.policies) == 1, "Expected exactly one security policy")
+    require(not page.links - page.ids, "Broken internal link")
+    require({"play-pond", "play-garden", "play-avalanche", "play-guard"} <= page.ids, "Missing demos")
+    require(len(page.scripts) == 2 and page.scripts[0] is None and
+            (page.scripts[1] or "").split("?")[0] == "assets/browser.js", "Unexpected scripts")
+    boot = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    digest = base64.b64encode(hashlib.sha256(boot.encode()).digest()).decode()
+    directives = [s.strip() for s in page.policies[0].split(";")]
+    expected = {
+        "default-src 'none'", "base-uri 'none'", "object-src 'none'", "form-action 'none'",
+        f"script-src 'sha256-{digest}' 'self' 'wasm-unsafe-eval'", "style-src 'self'",
+        "img-src 'self'", "font-src 'self'", "connect-src 'self'", "media-src 'self' blob:",
+        "worker-src 'self'",
+    }
+    require(set(directives) == expected and len(directives) == len(expected), "Check CSP or boot script hash")
+    notices = (root / "notices.txt").read_text(encoding="utf-8")
+    for name in ("Timshel contributors", "Anomaly", "Box3D", "Unicode", "CC0"):
+        require(name in notices, f"Missing notice for {name}")
+
+
+if __name__ == "__main__":
+    require(len(sys.argv) == 2, "Usage: tools/check-site SITE_DIRECTORY")
+    tree = Path(sys.argv[1])
+    check_tree(tree)
+    verify_html(tree)
+    print(f"Verified {len(EXPECTED)} static files, demo links, boot script, security policy and notices.")

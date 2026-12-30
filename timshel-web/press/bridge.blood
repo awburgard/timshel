@@ -1,0 +1,140 @@
+namespace press
+
+struct Piece {
+    node: i32, edge: i32, clip: str
+    x: f64, y: f64, width: f64, height: f64
+    start: f64, duration: f64, off: f64
+    horizontal: bool, reverse: bool, amount: f64 = -1.0
+    paths: Vec<(i32,bool)>
+}
+
+struct Crossing {
+    track: i32, land: i32, mirror: i32, pieces: Vec<Piece>
+    time: f64 = -1.0, last: f64 = 0.0
+}
+
+fn crossing() -> Crossing needs { Web } {
+    let track = el(".journey")
+    set(track,"class.live","1")
+    let river = el("#river")
+    let defs = Web.node(river,"defs")
+    let pieces = Vec.new<Piece>()
+    for i in 0..get(river,"childElementCount").to_i32() {
+        let node = at(river,"",i)
+        let duration = get(node,"data-duration")
+        if duration <= 0.0 { continue }
+        set(node,"display","")
+        let clip = Web.node(defs,"clipPath")
+        set(clip,"id","cut-$i")
+        let paths = Vec.new<(i32,bool)>()
+        if !Web.matches(node,"[data-part=reflection]") {
+            for j in 0..get(node,"childElementCount").to_i32() {
+                let path = at(node,"",j)
+                paths.push((Web.path(path,""),Web.matches(path,"[fill='#201f1b']")))
+            }
+        }
+        pieces.push(Piece {
+            node, edge: Web.node(clip,"polygon"), clip: "url(#cut-$i)"
+            x: get(node,"bbox.x"), y: get(node,"bbox.y")
+            width: get(node,"bbox.width"), height: get(node,"bbox.height")
+            start: get(node,"data-at"), duration, off: get(node,"data-off")
+            horizontal: Web.matches(node,"[data-way=right],[data-way=left]")
+            reverse: Web.matches(node,"[data-way=left],[data-way=up]")
+            paths: move paths
+        })
+    }
+    Crossing { track, land: el(".land"), mirror: Web.surface(0,760.0,320.0), pieces: move pieces }
+}
+
+// Register a single ragged cut on the SVG and on its reflected impression.
+fn impress(mut p: Piece, index: f64, time: f64, ctx: i32) needs { Web } {
+    let fade = if p.off > 0.0 { flight.settle(time,p.off,0.46) } else { 0.0 }
+    let amount = flight.settle(time,p.start,p.duration)*(1.0-fade)
+    if amount != p.amount {
+        p.amount = amount
+        set(p.node,"style.visibility",if amount > 0.0 { "visible" } else { "hidden" })
+        set(p.node,"clip-path",if amount > 0.0 && amount < 1.0 { p.clip.clone() } else { "" })
+    }
+    if amount == 0.0 { return }
+    let partial = amount < 1.0
+    if partial {
+        let span = if p.horizontal { p.width } else { p.height }
+        let across = if p.horizontal { p.height } else { p.width }
+        let points = ""
+        for k in 0..27 {
+            let i = k.to_f64()-1.0
+            let f = clamp(i/24.0)
+            let fibre = 1.4*(i*42.2+index).sin()+0.91*(i*17.3).cos()
+            let d = if k == 0 || k == 26 { -1.0 } else { (span+10.0)*amount-5.0+fibre+3.5*(f-0.5) }
+            let u = if p.reverse { span-d } else { d }
+            let v = (across+2.0)*f-1.0
+            let x = p.x + if p.horizontal { u } else { v }
+            let y = p.y + if p.horizontal { v } else { u }
+            points.push("$x,$y ")
+        }
+        set(p.edge,"points",points)
+        let mask = Web.path(p.edge,"")
+        op(ctx,"save")
+        apply(ctx,"clip",mask)
+        Web.release(mask)
+    }
+    for (path,dark) in p.paths {
+        set(ctx,".fillStyle",if dark { INK } else { "#c6bfae" })
+        apply(ctx,"fill",path)
+    }
+    if partial { op(ctx,"restore") }
+}
+
+fn bridge(mut c: Crossing, now: f64) -> bool needs { Web } {
+    let travel = get(c.track,"rect.height")-get(c.land,"offsetHeight")
+    let distance = get(c.land,"css.top")-get(c.track,"rect.top")
+    let still = reduced() || travel < 1.0
+    let radius = std.num.max(0.1,travel*0.1)
+    let a = std.num.max(0.0,radius-distance.abs())
+    let b = std.num.max(0.0,radius-(distance-travel).abs())
+    let glide = if still { 0.0 } else { (a*a-b*b)/(4.0*radius) }
+    set(c.land,"style.--glide","${glide}px")
+    set(el(".hero"),"style.--intro-opacity","${clamp(-distance/130.0)}")
+    let target = if still { 15.0 } else { std.num.min(15.0,16.55*clamp((distance+travel*0.205)/(travel*1.205))) }
+    let dt = now-c.last
+    c.last = now
+    let delta = target-c.time
+    let t = target
+    if !still && c.time >= 0.0 && delta.abs() < 3.0 && delta.abs() > 0.009 && dt < 100.0 {
+        t = target-delta*(-dt/68.0).exp()
+        Web.frame(2)
+    }
+    if t == c.time { return false }
+    c.time = t
+    draw(c.mirror,"clearRect",[0.0,0.0,760.0,320.0])
+    draw(c.mirror,"translate",[-420.0,-120.0])
+    for i in 0..c.pieces.len() { impress(mut c.pieces[i],i.to_f64(),t,c.mirror) }
+    op(c.mirror,"resetTransform")
+    true
+}
+
+fn reflect(ctx: i32, mirror: i32, width: f64, channel: f64, sx: f64, sy: f64, time: f64) needs { Web } {
+    op(ctx,"save")
+    draw(ctx,"translate",[width/2.0,channel-112.0*sy])
+    draw(ctx,"scale",[sx,-sy])
+    set(ctx,".fillStyle",PAPER)
+    for k in 0..120 {
+        let i = k.to_f64()
+        let u = i/120.0
+        let wave = i*0.36-time*3.2+1.4*(i*0.083-time).sin()
+        let chop = (i*1.91-time*4.3+(i*0.145+time).sin()).sin()
+        let drift = (1.5+u*4.0)*(wave.sin()+0.52*chop)+2.0*(i*0.12+time).sin()
+        let y = 308.0-i/0.41+(1.6+2.0*u)*chop
+        let across = 1.0-0.06*u+0.012*wave.cos()
+        let west = 255.0+26.0*(i*2.32).sin()+13.0*chop
+        let east = 244.0+31.0*(i*1.43).cos()+18.0*wave.sin()
+        let light = (wave*1.7+chop).sin()
+        set(ctx,".globalAlpha","${0.78+0.2*light}")
+        Web.call(ctx,"drawImage",mirror,[380.0-west,y-1.0/0.41,west+east,1.0/0.41,-west*across+drift,-i-1.0,(west+east)*across,1.1])
+        if light > 0.32 {
+            set(ctx,".globalAlpha","${0.35+light*0.36}")
+            draw(ctx,"fillRect",[164.0*(i*1.64+time*0.54).sin()-48.0,-i-1.0,96.0,1.15])
+        }
+    }
+    op(ctx,"restore")
+}

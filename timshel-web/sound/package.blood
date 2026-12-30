@@ -1,0 +1,5 @@
+/// The engine's mixer and synthesis only. The browser owns the sound device.
+Package {
+    name: "sound"
+    caps: []
+}

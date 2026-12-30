@@ -1,0 +1,35 @@
+namespace delivery
+
+// Use the exact bytes that the browser sees, including leading spaces and
+// newlines. The standalone page embeds a second script and its stylesheet.
+priv fn hash(text: str) -> str fails { std.Malformed } {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let encoded: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(32,.Standard),0)
+    assert std.enc.base64_encode_into(digest,.Standard,mut encoded) == encoded.len()
+    "'sha256-${std.text.from_utf8(encoded)?}'"
+}
+
+pub fn policy(page: str, module: str = "", css: str = "") -> str fails { std.Malformed } {
+    let parts = page.split("<script>")
+    assert parts.len()==2 && parts[1].contains("</script>")
+    let boot = hash(parts[1].split("</script>")[0])?
+    let inline = !module.is_empty()
+    assert inline == !css.is_empty()
+    let script = if inline { hash(module)? } else { "'self'" }
+    let style = if inline { hash(css)? } else { "'self'" }
+    let assets = if inline { "data:" } else { "'self'" }
+    let rules = "default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; script-src $boot $script 'wasm-unsafe-eval'; style-src $style; img-src $assets; font-src $assets; connect-src $assets; media-src $assets blob:; worker-src $assets"
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"$rules\">"
+}
+
+test "policies pin inline code, permit WASM and limit offline assets to the file" {
+    let page = "<script>abc</script>"
+    let hosted = policy(page)?
+    assert hosted.contains("'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='")
+    assert hosted.contains("connect-src 'self'") && !hosted.contains("data:")
+    let local = policy(page,"start()","body{}")?
+    assert local.contains("connect-src data:") && !local.contains("'self'")
+    for rule in [hosted,local] {
+        assert rule.contains("'wasm-unsafe-eval'") && !rule.contains("'unsafe-eval'") && !rule.contains("'unsafe-inline'")
+    }
+}

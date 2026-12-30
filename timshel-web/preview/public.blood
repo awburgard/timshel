@@ -1,0 +1,58 @@
+namespace preview
+
+// The preview has no directory index. Adding a file to dist never makes
+// it public by itself. Keep this list in step with the static release.
+priv const PUBLIC: [str;27] = [
+    "index.html","notices.txt","press.wasm",
+    "assets/Editor.svg","assets/Wordmark.svg","assets/crossing.svg","assets/ledge.svg","assets/valley.svg",
+    "assets/TimshelAlder.woff2","assets/TimshelBlackthorn.woff2","assets/site.css",
+    "assets/browser.js","assets/worker.js","assets/live.wasm","assets/swimmer.wasm",
+    "assets/garden.glb","assets/koi.glb","assets/props.glb","assets/koi.png",
+    "assets/films/pond-web.webp","assets/films/pond-web.mp4",
+    "assets/films/pond-editor-web.webp","assets/films/pond-editor-web.mp4",
+    "assets/films/guard-web.webp","assets/films/guard-web.mp4",
+    "assets/films/avalanche-web.webp","assets/films/avalanche-web.mp4"
+]
+
+fn file(url: str) -> str {
+    let path = url.split("?")[0]
+    if path == "/" { return "index.html" }
+    for name in PUBLIC { if path == "/$name" { return name.clone() } }
+    ""
+}
+
+fn local_host(header: str, port: u64) -> bool {
+    let found = false
+    for line in header.split("\r\n") {
+        if line.is_empty() { break }
+        let lower = std.text.lower(line)
+        if !lower.starts_with("host:") { continue }
+        if found { return false }
+        let host = lower[5..].trim()
+        if host != "127.0.0.1:$port" && host != "localhost:$port" &&
+            !(port==80 && (host=="127.0.0.1" || host=="localhost")) { return false }
+        found = true
+    }
+    found
+}
+
+fn read_public(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat("dist")?.kind != .Dir { return [] }
+    if name.starts_with("assets/") && std.sys.Fs.lstat("dist/assets")?.kind != .Dir { return [] }
+    if name.starts_with("assets/films/") && std.sys.Fs.lstat("dist/assets/films")?.kind != .Dir { return [] }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("dist/$name",16*1024*1024)?
+    bytes.into_vec()
+}
+
+test "only exact public filenames and local Host values are served" {
+    for name in PUBLIC { assert file("/$name") == name }
+    for path in ["/.env","/assets/.env","/assets/log.js","/assets/films/private.mp4","/assets/../dev","//index.html"] {
+        assert file(path) == ""
+    }
+    assert local_host("GET / HTTP/1.1\r\nHost: localhost:4200\r\n\r\n",4200)
+    assert local_host("HOST: 127.0.0.1:4173",4173)
+    assert !local_host("Host: localhost:4174",4173)
+    assert !local_host("Host: localhost.example:4173",4173)
+    assert !local_host("Host: localhost:4173\r\nHost: localhost:4173",4173)
+    assert !local_host("GET / HTTP/1.1\r\n\r\nHost: localhost:4173",4173)
+}

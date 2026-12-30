@@ -1,0 +1,582 @@
+/// Statements, and the whole of a shader. Threads that don't take part in something are turned off, so only loops need jumps.
+namespace shade
+
+/// A compute shader, ready to be loaded.
+pub struct Program {
+    pub code: amdgpu.Code
+    /// How many vector registers a thread needs.
+    pub vectors: u32
+    /// Threads in a group, across and down.
+    pub threads: (u32, u32)
+    /// The buffers it uses, in the order that [[Program.data]] takes them.
+    pub slots: Vec<Slot>
+    /// How many loops it has. It can't hang without any.
+    pub loops: u32
+}
+
+/// How often all loops of a thread's wave together may go around, so that no shader runs forever.
+pub const MOST_ROUNDS: u32 = 1 << 20
+
+/// What a shader finds in its first registers, from the address of each buffer and its size in bytes.
+pub fn Program.data(p: Program, buffers: [(u64, u32)]) -> Vec<u32> requires buffers.len() == p.slots.len() {
+    let out: Vec<u32> = []
+    for (address, _size) in buffers { out.push(address.to_u32()); out.push((address >> 32).to_u32()) }
+    for (_address, size) in buffers { out.push(size) }
+    out
+}
+
+priv const NOBODY_ON: Val = .C(0)
+
+/// The threads that are still to go on here, if some aren't.
+priv fn Frame.on(f: Frame) -> Option<u32> { if f.scopes.len() > 0 { .Some(f.scopes[f.scopes.len() - 1].on) } else { f.running } }
+
+/// Turns the threads in `saved` on again, except for those that left in the meantime.
+priv fn Maker.rejoin(mut k: Maker, f: Frame, saved: u32) {
+    if f.on() is .Some(on) { k.scalar(.And, amdgpu.EXEC, .S(saved), .S(on)) } else { k.set_scalar(amdgpu.EXEC, .S(saved)) }
+    k.asked = .None
+}
+
+/// A block for only some threads. What is known in it isn't after it.
+priv fn Maker.inside(mut k: Maker, s: Source, mut f: Frame, run: bnaga.Run) fails { Error } {
+    let known = k.known.len()
+    k.asked = .None
+    k.block(s, mut f, run)?
+    k.known.truncate(known)
+    k.asked = .None
+}
+
+/// Takes the threads that are on out of this register.
+priv fn Maker.take_out(mut k: Maker, from_: u32) { k.scalar(.AndNot, from_, .S(from_), .S(amdgpu.EXEC)) }
+
+priv fn Maker.block(mut k: Maker, s: Source, mut f: Frame, run: bnaga.Run) fails { Error } {
+    for i in run.start..run.start + run.len {
+        let body = s.function(f.which).body.lists[i.to_u64()]
+        if !k.statement(s, mut f, s.function(f.which).body.stmts[body.to_u64()])? { return }
+    }
+}
+
+/// Answers whether any thread goes on after it.
+priv fn Maker.statement(mut k: Maker, s: Source, mut f: Frame, t: bnaga.Stmt) -> bool fails { Error } {
+    match t {
+        .Emit { start, end } => for ix in start..end { let p = k.calculate(s, mut f, bnaga.ExprId { ix })?; f.values[ix.to_u64()] = .Some(move p) }
+        .Block(run) => k.block(s, mut f, run)?
+        .Store { pointer, value } => {
+            let v = k.vals(s, mut f, value)?
+            let .Some(p) = k.pointer(s, mut f, pointer)? else { fail error("a value where a pointer should be") }
+            k.store(s, p, v)?
+        }
+        .If { condition, accept, reject } => {
+            let c = k.val(s, mut f, condition)?
+            if c is .C(x) { k.inside(s, mut f, if x != 0 { accept } else { reject })?; return true }
+            let before = k.next_scalar
+            let saved = k.new_scalar()?
+            k.ask(c)
+            k.steps.push(.OnlyIf { saved })
+            let others = k.new_scalar()?
+            if reject.len > 0 { k.scalar(.AndNot, others, .S(saved), .S(amdgpu.EXEC)) }
+            k.inside(s, mut f, accept)?
+            if reject.len > 0 { k.set_scalar(amdgpu.EXEC, .S(others)); k.inside(s, mut f, reject)? }
+            k.rejoin(f, saved)
+            k.next_scalar = before
+        }
+        .Loop { body, continuing, break_if } => k.loop_(s, mut f, body, continuing, break_if)?
+        .Switch { selector, cases } => k.switch_(s, mut f, selector, cases)?
+        .Break => {
+            let scope = f.scopes[f.scopes.len() - 1]
+            k.take_out(scope.on)
+            if scope.is_loop { k.take_out(scope.live) }
+            k.set_scalar(amdgpu.EXEC, NOBODY_ON)
+            return false
+        }
+        .Continue => {
+            for i in 0..f.scopes.len() { let scope = f.scopes[f.scopes.len() - 1 - i]; k.take_out(scope.on); if scope.is_loop { break } }
+            k.set_scalar(amdgpu.EXEC, NOBODY_ON)
+            return false
+        }
+        .Return { value } => {
+            if f.ends_once { if value is .Some(id) { f.answer = k.vals(s, mut f, id)? }; return false }
+            if value is .Some(id) { let v = k.vals(s, mut f, id)?; for i in 0..v.len() { k.steps.push(.One { o: .Move, to: f.result[i], a: v[i] }) } }
+            if f.running is .Some(r) {
+                k.take_out(r)
+                for scope in f.scopes { k.take_out(scope.on); if scope.is_loop { k.take_out(scope.live) } }
+                k.set_scalar(amdgpu.EXEC, NOBODY_ON)
+            }
+            return false
+        }
+        .Call { function, arguments, result } => {
+            let given: Vec<Piece> = []
+            for i in arguments.start..arguments.start + arguments.len {
+                let id = bnaga.ExprId { ix: s.function(f.which).body.lists[i.to_u64()] }
+                if k.pointer(s, mut f, id)? is .Some(p) { given.push(.At(p)) } else { given.push(.Vals(k.vals(s, mut f, id)?)) }
+            }
+            let back = k.call(s, .Some(function.ix), move given)?
+            if result is .Some(id) { f.values[id.ix.to_u64()] = .Some(.Vals(move back)) }
+        }
+        .ControlBarrier(_) | .MemoryBarrier(_) => fail error("barriers are not supported yet")
+        .Atomic { .. } => fail error("atomics are not supported yet")
+        .Kill => fail error("only fragment shaders can discard")
+        _ => fail error("a statement that is not supported yet")
+    }
+    true
+}
+
+priv fn Maker.loop_(mut k: Maker, s: Source, mut f: Frame, body: bnaga.Run, continuing: bnaga.Run, break_if: Option<bnaga.ExprId>) fails { Error } {
+    let before = k.next_scalar
+    let (saved, live, on) = (k.new_scalar()?, k.new_scalar()?, k.new_scalar()?)
+    let .Some(rounds) = k.rounds else { fail error("a loop that was not counted") }
+    let number = k.loops
+    k.loops += 1
+    k.set_scalar(saved, .S(amdgpu.EXEC))
+    k.set_scalar(live, .S(amdgpu.EXEC))
+    k.steps.push(.Begin { number })
+    let known = k.known.len()
+    k.set_scalar(on, .S(amdgpu.EXEC))
+    f.scopes.push(Scope { is_loop: true, on, live })
+    k.inside(s, mut f, body)?
+    // Everyone who hasn't left the loop goes on with what comes between two rounds.
+    k.set_scalar(amdgpu.EXEC, .S(live))
+    k.set_scalar(on, .S(live))
+    k.asked = .None
+    k.block(s, mut f, continuing)?
+    if break_if is .Some(id) {
+        let c = k.val(s, mut f, id)?
+        k.ask(c)
+        k.scalar(.AndNot, live, .S(live), .S(amdgpu.VCC))
+        k.set_scalar(amdgpu.EXEC, .S(live))
+    }
+    k.known.truncate(known)
+    k.asked = .None
+    f.scopes.truncate(f.scopes.len() - 1)
+    k.steps.push(.IsZero { s: rounds })
+    k.steps.push(.Leave { number })
+    k.scalar(.Sub, rounds, .S(rounds), .C(1))
+    k.steps.push(.Again { number })
+    k.steps.push(.Out { number })
+    k.rejoin(f, saved)
+    k.next_scalar = before
+}
+
+priv fn Maker.switch_(mut k: Maker, s: Source, mut f: Frame, selector: bnaga.ExprId, cases: bnaga.Run) fails { Error } {
+    let by = k.val(s, mut f, selector)?
+    let before = k.next_scalar
+    let (saved, on, rest, here) = (k.new_scalar()?, k.new_scalar()?, k.new_scalar()?, k.new_scalar()?)
+    for x in [saved, on, rest] { k.set_scalar(x, .S(amdgpu.EXEC)) }
+    f.scopes.push(Scope { is_loop: false, on, live: on })
+    // Cases that share a block are empty but for the last. The default goes last, for it is for whoever is left.
+    let default_body: Option<bnaga.Run> = .None
+    let (is_ours, has_default): (Val, bool) = (.C(0), false)
+    for i in cases.start..cases.start + cases.len {
+        let c = s.function(f.which).body.cases[i.to_u64()]
+        let number: Option<u32> = match c.value { .I32(x) => .Some(x.to_u32()), .U32(x) => .Some(x), .Default => .None }
+        if c.fall_through && c.body.len > 0 { fail error("cases that fall through are not supported") }
+        if number is .Some(n) { let same = k.compare(.Uint, .Equal, by, .C(n)); is_ours = k.two(.Or, is_ours, same) } else { has_default = true }
+        if c.fall_through { continue }
+        if has_default { default_body = .Some(c.body) } else {
+            k.ask(is_ours)
+            k.steps.push(.OnlyIf { saved: here })
+            k.scalar(.AndNot, rest, .S(rest), .S(amdgpu.EXEC))
+            k.inside(s, mut f, c.body)?
+        }
+        k.set_scalar(amdgpu.EXEC, .S(rest))
+        k.asked = .None
+        // Those of the default stay in `rest`, whatever their number, and so none of them is asked for again.
+        is_ours = .C(0)
+        has_default = false
+    }
+    if default_body is .Some(run) { k.inside(s, mut f, run)? }
+    f.scopes.truncate(f.scopes.len() - 1)
+    k.rejoin(f, saved)
+    k.next_scalar = before
+}
+
+/// Whether a thread may return before the end of the function.
+priv fn returns_early(b: bnaga.Body) -> bool {
+    let returns: u64 = 0
+    for t in b.stmts { if t is .Return { .. } { returns += 1 } }
+    if returns == 0 { return false }
+    let ends = b.root.len > 0 && b.stmts[b.lists[(b.root.start + b.root.len - 1).to_u64()].to_u64()] is .Return { .. }
+    returns > 1 || !ends
+}
+
+/// Writes a function down where it is called. Answers its result.
+priv fn Maker.call(mut k: Maker, s: Source, which: Option<u32>, move arguments: Vec<Piece>) -> Vec<Val> fails { Error } {
+    let f = Frame { which, values: [Option<Piece>.None for _ in 0..s.function(which).exprs.items.len()], arguments: move arguments }
+    for i in 0..s.function(which).locals.len() {
+        let ty = s.inner(s.function(which).locals[i].ty)
+        let n = s.count(ty)?
+        let start = if s.function(which).locals[i].init is .Some(id) { k.vals(s, mut f, id)? } else { Vec.filled(n.to_u64(), Val.C(0)) }
+        // One register after the other, for places count from the first.
+        let base = k.registers
+        k.registers += n
+        f.locals.push(base)
+        for j in 0..n { k.steps.push(.One { o: .Move, to: base + j, a: start[j.to_u64()] }) }
+    }
+    if !returns_early(s.function(which).body) {
+        f.ends_once = true
+        let before = k.next_scalar
+        k.block(s, mut f, s.function(which).body.root)?
+        k.next_scalar = before
+        return f.answer.clone()
+    }
+    if s.function(which).result is .Some(r) { for _ in 0..s.count(s.inner(r.ty))? { f.result.push(k.variable(.C(0))) } }
+    let before = k.next_scalar
+    let (saved, running) = (k.new_scalar()?, k.new_scalar()?)
+    k.set_scalar(saved, .S(amdgpu.EXEC))
+    k.set_scalar(running, .S(amdgpu.EXEC))
+    f.running = .Some(running)
+    k.inside(s, mut f, s.function(which).body.root)?
+    k.set_scalar(amdgpu.EXEC, .S(saved))
+    k.next_scalar = before
+    [Val.R(r) for r in f.result]
+}
+
+priv fn Maker.global_id(mut k: Maker, i: u64) -> Val { let start = k.three(.MulLow, k.group[i], .C(k.size[i])); k.two(.AddInt, start, k.own[i]) }
+
+priv fn Maker.built_in(mut k: Maker, b: Option<bnaga.Binding>) -> Vec<Val> fails { Error } {
+    let .Some(.BuiltIn(what)) = b else { fail error("an argument of the shader without a meaning") }
+    match what {
+        .GlobalInvocationId => [k.global_id(0), k.global_id(1), .C(0)]
+        .LocalInvocationId => [k.own[0], k.own[1], .C(0)]
+        .LocalInvocationIndex => { let row = k.three(.MulLow, k.own[1], .C(k.size[0])); [k.two(.AddInt, row, k.own[0])] }
+        .WorkGroupId => [k.group[0], k.group[1], .C(0)]
+        .VertexIndex => [k.vertex[0]]
+        .InstanceIndex => { k.asks_instance = true; [k.vertex[1]] }
+        .Position { .. } => k.pixel[0..4].to_vec()
+        .WorkGroupSize => [.C(k.size[0]), .C(k.size[1]), .C(1)]
+        _ => fail error("this built-in value is not supported yet")
+    }
+}
+
+/// Reads and checks WGSL.
+priv fn read(source: str) -> Source fails { Error } {
+    let m = try { bnaga.parse_str(source)? } catch { e => fail Error { message: e.emit_to_string(source) } }
+    let i = try { bnaga.validate(m, bnaga.ValidationOptions {})? } catch { e => fail Error { message: e.emit_to_string(source) } }
+    Source { m: move m, i: move i }
+}
+
+/// Finds the buffers that an entry point uses, which it is given from scalar register `at` on.
+priv fn Maker.start(s: Source, at: u32) -> Maker fails { Error } {
+    let k = Maker { at }
+    // Only what is used gets registers.
+    for g in 0..s.m.globals.len() {
+        k.privates.push(.None)
+        if s.i.entry_points[s.entry].global_uses[g] == 0 { continue }
+        if s.m.globals[g].space is .Uniform | .Storage { .. } && s.m.globals[g].binding is .Some(b) { k.slots.push(Slot { group: b.group, binding: b.binding, is_written: false, is_uniform: s.m.globals[g].space is .Uniform }) }
+    }
+    k.slots.sort_by { a, b => (a.group, a.binding).cmp((b.group, b.binding)) }
+    // 16 registers can be given to a shader, and each buffer takes 3.
+    if k.slots.len() > 4 && at > 0 || k.slots.len() > 5 { fail error("a shader can use 5 buffers, or 4 for drawing") }
+    k.next_scalar = at + k.slots.len().to_u32() * 3
+    k
+}
+
+/// The limit for loops and the private variables, once everything that is given has its registers.
+priv fn Maker.prepare(mut k: Maker, s: Source, most_rounds: u32) fails { Error } {
+    let has_loops = false
+    for function in s.m.functions { for t in function.body.stmts { if t is .Loop { .. } { has_loops = true } } }
+    for t in s.m.entry_points[s.entry].function.body.stmts { if t is .Loop { .. } { has_loops = true } }
+    if has_loops { let r = k.new_scalar()?; k.rounds = .Some(r); k.set_scalar(r, .C(std.num.min(most_rounds, MOST_ROUNDS))) }
+    for g in 0..s.m.globals.len() {
+        if !(s.m.globals[g].space is .Private) || s.i.entry_points[s.entry].global_uses[g] == 0 { continue }
+        let n = s.count(s.inner(s.m.globals[g].ty))?
+        let start = if s.m.globals[g].init is .Some(id) { s.constant(s.m.global_exprs, id)? } else { Vec.filled(n.to_u64(), Val.C(0)) }
+        k.privates[g] = .Some(k.registers)
+        let base = k.registers
+        k.registers += n
+        for j in 0..n { k.steps.push(.One { o: .Move, to: base + j, a: start[j.to_u64()] }) }
+    }
+}
+
+/// Cleans the steps up and writes them down. Answers how many vector registers they need, and the real one of each [[Step.Keep]].
+priv fn Maker.finish(mut k: Maker, mut c: amdgpu.Code, given: [u32]) -> (u32, Vec<u32>) fails { Error } {
+    // What all threads share is asked for first, for it takes a while.
+    let (shared, others): (Vec<Step>, Vec<Step>) = ([], [])
+    for x in k.steps { if x is .LoadFour { .. } { shared.push(x) } else { others.push(x) } }
+    for x in others { shared.push(x) }
+    k.steps = move shared
+    without_copies(mut k.steps, k.registers)
+    with_products_added(mut k.steps, k.registers)
+    let steps = without_waste(std.mem.replace(mut k.steps, []), k.registers)
+    for x in steps { for r in x.read() { if r is .Some(n) && n < 4 { k.asks_place[n.to_u64()] = true } } }
+    let (vectors, real) = write_down(mut c, steps, k.registers, given)?
+    let kept: Vec<u32> = []
+    for x in steps { if x is .Keep { a } { kept.push(real[a.to_u64()]) } }
+    (vectors, kept)
+}
+
+/// Compiles the only entry point of a shader. `most_rounds` is how often all its loops together may go around.
+pub fn compile(source: str, most_rounds: u32 = MOST_ROUNDS) -> Program fails { Error } {
+    let s = read(source)?
+    if s.m.entry_points.len() != 1 || !(s.m.entry_points[0].stage is .Compute) { fail error("the shader needs exactly one entry point, for the compute stage") }
+    let size = s.m.entry_points[0].workgroup_size
+    if size.z != 1 || size.x > 32 || size.y > 32 { fail error("a workgroup can be 32 threads across and down, and 1 deep") }
+    let k = Maker.start(s, 0)?
+    k.size = [size.x, size.y]
+    k.group = [.S(k.next_scalar), .S(k.next_scalar + 1)]
+    k.next_scalar += 2
+    let own_x = k.two(.And, .C(1023), .R(0))
+    let own_y = k.two(.ShiftRight, .C(10), .R(0))
+    let own_y = k.two(.And, .C(1023), own_y)
+    k.own = [own_x, own_y]
+    k.prepare(s, most_rounds)?
+    let arguments: Vec<Piece> = []
+    for a in s.m.entry_points[0].function.arguments {
+        if s.inner(a.ty) is .Struct { members, .. } {
+            let all: Vec<Val> = []
+            for j in 0..members.len { for v in k.built_in(s.m.types.member(members, j).binding)? { all.push(v) } }
+            arguments.push(.Vals(all))
+        } else { arguments.push(.Vals(k.built_in(a.binding)?)) }
+    }
+    let _ = k.call(s, .None, move arguments)?
+    let code = amdgpu.Code { hints: true }
+    let (vectors, _real) = k.finish(mut code, [0])?
+    code.end()
+    Program { code: move code, vectors, threads: (size.x, size.y), slots: k.slots.clone(), loops: k.loops }
+}
+
+/// One of the two shaders for drawing.
+pub struct Stage {
+    pub code: amdgpu.Code, pub vectors: u32, pub slots: Vec<Slot>, pub loops: u32
+    /// What has to be described in the stage's table: all textures with 32 bytes for each, and then all samplers with 16.
+    pub textures: Vec<Slot> = [], pub samplers: Vec<Slot> = []
+}
+
+/// A vertex and a fragment shader that belong together.
+pub struct Pair { pub vertex: Stage, pub pixel: Stage, pub links: u32, pub wants: amdgpu.Wants, pub uses_instance: bool }
+
+/// What a stage is given: the address and size of each buffer, and where its table is. That is the description of the ring for corners
+/// with links, and those of textures and samplers for pixels.
+pub fn Stage.data(t: Stage, buffers: [(u64, u32)], table: Option<u64> = .None) -> Vec<u32> requires buffers.len() == t.slots.len() {
+    let out: Vec<u32> = []
+    for (address, _size) in buffers { out.push(address.to_u32()); out.push((address >> 32).to_u32()) }
+    for (_address, size) in buffers { out.push(size) }
+    if table is .Some(at) { if out.len() % 2 != 0 { out.push(0) }; out.push(at.to_u32()); out.push((at >> 32).to_u32()) }
+    out
+}
+
+/// Something that a stage takes or gives: a built-in value, or a link and how many numbers it has.
+@derive(Copy) priv struct Way { built_in: Option<bnaga.BuiltIn>, link: u32, count: u32 }
+priv fn Source.way(s: Source, binding: Option<bnaga.Binding>, ty: bnaga.TypeId) -> Way fails { Error } {
+    let count = s.count(s.inner(ty))?
+    match binding {
+        .Some(.BuiltIn(b)) => Way { built_in: .Some(b), link: 0, count }
+        .Some(.Location { location, interpolation, .. }) => {
+            if location >= 16 { fail error("there can be 16 links") }
+            if interpolation is .Some(.Flat | .Linear) { fail error("links that are flat or not in perspective are not supported yet") }
+            Way { built_in: .None, link: location, count }
+        }
+        .None => fail error("a value of a stage without a meaning")
+    }
+}
+priv fn Source.ways(s: Source, binding: Option<bnaga.Binding>, ty: bnaga.TypeId) -> Vec<Way> fails { Error } {
+    if s.inner(ty) is .Struct { members, .. } { return [s.way(s.m.types.member(members, i).binding, s.m.types.member(members, i).ty)? for i in 0..members.len] }
+    [s.way(binding, ty)?]
+}
+
+// What the hardware gives a vertex shader: how many corners and triangles its wave has, where its links go, and in the first
+// vector register a triangle. Registers 6 and 7 are free.
+priv const WAVE_INFO: u32 = 3
+priv const LINKS_START: u32 = 5
+priv const FREE: u32 = 6
+priv const VERTEX_DATA: u32 = 8
+
+/// Turns on the first threads, as many as the 7 bits of the wave's information say that end `up` bits below bit 23.
+priv fn only_first(mut c: amdgpu.Code, up: i32) { c.scalar(.ShiftLeft, FREE, .S(WAVE_INFO), .Int(up)); c.scalar(.BitField, amdgpu.EXEC, .Int(-1), .S(FREE)) }
+
+priv fn vertex_stage(s: Source, most_rounds: u32) -> (Stage, u32, bool) fails { Error } {
+    let k = Maker.start(s, VERTEX_DATA)?
+    k.registers = 2
+    k.vertex = [.R(0), .R(1)]
+    let result = s.m.entry_points[s.entry].function.result
+    let .Some(r) = result else { fail error("a vertex shader has to give a position") }
+    let ways = s.ways(r.binding, r.ty)?
+    let links: u32 = 0
+    for w in ways { if w.built_in is .None { links = std.num.max(links, w.link + 1) } }
+    // The address of the ring's description begins at an even register, too.
+    k.next_scalar += k.next_scalar % 2
+    let description = k.next_scalar
+    if links > 0 { k.next_scalar += 2 }
+    let last_given = k.next_scalar
+    k.prepare(s, most_rounds)?
+    let arguments: Vec<Piece> = []
+    for a in s.m.entry_points[s.entry].function.arguments {
+        let all: Vec<Val> = []
+        for w in s.ways(a.binding, a.ty)? {
+            if w.built_in is .None { fail error("vertex buffers are not supported yet: read from a storage buffer by vertex_index") }
+            for v in k.built_in(.Some(.BuiltIn(w.built_in ?? .VertexIndex)))? { all.push(v) }
+        }
+        arguments.push(.Vals(all))
+    }
+    let given = [k.held(x) for x in k.call(s, .None, move arguments)?]
+    for x in given { k.steps.push(.Keep { a: x }) }
+
+    let c = amdgpu.Code { hints: true }
+    // The triangles first, in the threads that have one.
+    only_first(mut c, 8)
+    c.jump(.NoThread, 2)
+    c.send(.Triangle, [.Some(0), .None, .None, .None])
+    // Sending goes on in the background, and what follows uses that register for something else.
+    c.wait_for_sent()
+    only_first(mut c, 16)
+    let (vectors, kept) = k.finish(mut c, [5, 8])?
+    // What is given afterwards is in real registers.
+    let place: [Option<u32>; 4] = [.None; 4]
+    let (n, linked): (u64, Vec<(u32, u32, u32)>) = (0, [])
+    for w in ways {
+        for i in 0..w.count {
+            let from_ = kept[n]
+            n += 1
+            if w.built_in is .None { linked.push((w.link, i, from_)) } else if w.built_in is .Some(.Position { .. }) { place[i.to_u64()] = .Some(from_) } else { fail error("this built-in value can't be given by a vertex shader yet") }
+        }
+    }
+    if place[0].is_none() { fail error("a vertex shader has to give a position") }
+    let free_vector = vectors
+    if links > 0 {
+        let ring = (std.num.max(last_given, VERTEX_DATA) + 3) / 4 * 4
+        let (index, start, wide) = (ring + 4, ring + 5, ring + 6)
+        c.load_four(ring, description)
+        // Whole groups of 8 threads write to the ring, as Mesa has it.
+        c.scalar(.Add, wide, .S(WAVE_INFO), .Int(7))
+        c.scalar(.And, wide, .S(wide), .Int(0x78))
+        c.scalar(.ShiftLeft, wide, .S(wide), .Int(16))
+        c.scalar(.BitField, amdgpu.EXEC, .Int(-1), .S(wide))
+        // Which wave of its group this is, times 32.
+        c.scalar(.BitField, index, .S(WAVE_INFO), .Int(0x4_0018))
+        c.scalar(.ShiftLeft, index, .S(index), .Int(5))
+        c.count_threads(free_vector, index)
+        c.scalar(.And, start, .S(LINKS_START), .Int(0x7FFF))
+        c.scalar(.ShiftLeft, start, .S(start), .Int(9))
+        c.wait_for_scalars()
+        for (link, i, from_) in linked { c.store_link(from_, free_vector, ring, start, link * 16 + i * 4) }
+        only_first(mut c, 16)
+        c.wait_for_stores()
+    }
+    c.wait_for_sent()
+    c.jump(.NoThread, 2)
+    c.send(.Position, place)
+    c.end()
+    (Stage { code: move c, vectors: if links > 0 { free_vector + 1 } else { vectors }, slots: k.slots.clone(), loops: k.loops }, links, k.asks_instance)
+}
+
+priv fn pixel_stage(s: Source, links: u32, most_rounds: u32) -> (Stage, amdgpu.Wants) fails { Error } {
+    let k = Maker.start(s, 0)?
+    let (textures, samplers): (Vec<Slot>, Vec<Slot>) = ([], [])
+    for g in 0..s.m.globals.len() {
+        if s.i.entry_points[s.entry].global_uses[g] == 0 || !(s.m.globals[g].space is .Handle) { continue }
+        let .Some(b) = s.m.globals[g].binding else { fail error("a texture without a binding") }
+        let slot = Slot { group: b.group, binding: b.binding, is_written: false }
+        match s.inner(s.m.globals[g].ty) {
+            .Image { dim: .D2, arrayed: false, class: .Sampled { kind: .Float, .. } | .Depth { multi: false } } => textures.push(slot)
+            .Sampler { .. } => samplers.push(slot)
+            _ => fail error("this kind of texture is not supported yet")
+        }
+    }
+    textures.sort_by { a, b => (a.group, a.binding).cmp((b.group, b.binding)) }
+    samplers.sort_by { a, b => (a.group, a.binding).cmp((b.group, b.binding)) }
+    let table = k.next_scalar + k.next_scalar % 2
+    if textures.len() > 0 { k.next_scalar = table + 2 }
+    // Which triangle comes after what is given.
+    let triangle = k.next_scalar
+    k.next_scalar = (k.next_scalar + 4) / 4 * 4
+    for x in textures { k.textures.push((x, k.next_scalar)); k.next_scalar += 8 }
+    for x in samplers { k.samplers.push((x, k.next_scalar)); k.next_scalar += 4 }
+    if k.next_scalar > 80 { fail error("the shader uses too many textures") }
+    let asks_links = false
+    for a in s.m.entry_points[s.entry].function.arguments {
+        for w in s.ways(a.binding, a.ty)? { if w.built_in is .None { asks_links = true; if w.link >= links { fail error("a pixel shader asks for a link that the vertex shader doesn't give") } } }
+    }
+    let c = amdgpu.Code { hints: true }
+    // `i` and `j` are in the first two registers, and the place in four later on. The links go after two registers in between.
+    let given: Vec<u32> = [amdgpu.PLACE_AT + i for i in 0..4u32]
+    let between = amdgpu.PLACE_AT + 4
+    // Textures need the whole square too, to see how far the next pixel is.
+    if asks_links || textures.len() > 0 { c.whole_squares() }
+    if asks_links { c.set_m0(triangle) }
+    let more: u32 = 0
+    for (_x, at) in k.textures { c.load_eight(at, table, more); more += 32 }
+    for (_x, at) in k.samplers { c.load_four(at, table, more); more += 16 }
+    if more > 0 { c.wait_for_scalars() }
+    let next = between + 2
+    k.registers = 4
+    // All that is given comes first, for its made-up registers count from 0 as in `given`.
+    let linked: Vec<Val> = []
+    for a in s.m.entry_points[s.entry].function.arguments {
+        for w in s.ways(a.binding, a.ty)? {
+            if w.built_in is .Some(b) { if !(b is .Position { .. }) { fail error("this built-in value is not supported in pixel shaders yet") }; continue }
+            if !(s.scalar_of(a.ty, a.binding, w)? is .Float) { fail error("links have to be numbers with a point") }
+            for i in 0..w.count {
+                if next >= 200 { fail error("the shader needs more registers than there are") }
+                c.parameter(between, w.link, i)
+                c.across(between + 1, between, 0)
+                c.down(next, between, 1, between + 1)
+                given.push(next)
+                linked.push(.R(k.registers))
+                k.registers += 1
+                next += 1
+            }
+        }
+    }
+    let (arguments, taken): (Vec<Piece>, u64) = ([], 0)
+    for a in s.m.entry_points[s.entry].function.arguments {
+        let all: Vec<Val> = []
+        for w in s.ways(a.binding, a.ty)? {
+            if w.built_in is .Some(_) { for i in 0..3u32 { all.push(.R(i)) }; all.push(k.one(.Reciprocal, .R(3))); continue }
+            for _ in 0..w.count { all.push(linked[taken]); taken += 1 }
+        }
+        arguments.push(.Vals(all))
+    }
+    k.prepare(s, most_rounds)?
+    let .Some(r) = s.m.entry_points[s.entry].function.result else { fail error("a pixel shader has to give a color") }
+    let ways = s.ways(r.binding, r.ty)?
+    if ways.len() != 1 || ways[0].built_in is .Some(_) || ways[0].link != 0 || ways[0].count != 4 { fail error("a pixel shader has to give one color, a vec4f at location 0") }
+    let color = [k.held(x) for x in k.call(s, .None, move arguments)?]
+    for x in color { k.steps.push(.Keep { a: x }) }
+    let (vectors, v) = k.finish(mut c, given)?
+    for x in k.slots { if x.is_written { fail error("pixel shaders can't write to buffers yet") } }
+    let wants = amdgpu.Wants { parameters: asks_links, x: k.asks_place[0], y: k.asks_place[1], z: k.asks_place[2], w: k.asks_place[3] }
+    c.halves(vectors, v[0], v[1])
+    c.halves(vectors + 1, v[2], v[3])
+    c.send(.Color, [.Some(vectors), .Some(vectors + 1), .None, .None])
+    c.end()
+    (Stage { code: move c, vectors: std.num.max(vectors + 2, between + 2), slots: k.slots.clone(), loops: k.loops, textures: move textures, samplers: move samplers }, wants)
+}
+
+priv fn Source.scalar_of(s: Source, ty: bnaga.TypeId, binding: Option<bnaga.Binding>, w: Way) -> amdgpu.Kind fails { Error } {
+    let inner = s.inner(ty)
+    if inner is .Struct { members, .. } {
+        for i in 0..members.len { if s.m.types.member(members, i).binding is .Some(.Location { location, .. }) && location == w.link { inner = s.inner(s.m.types.member(members, i).ty) } }
+    }
+    let .Some(x) = inner.scalar() else { fail error("a number was expected") }
+    kind_of(x)?
+}
+
+/// The entry point of a stage with this name, or the only one if the name is empty.
+priv fn Source.entry_of(s: Source, stage: bnaga.ShaderStage, name: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..s.m.entry_points.len() {
+        if s.m.entry_points[i].stage != stage || name != "" && s.m.entry_points[i].name != name { continue }
+        if found is .Some(_) { fail error("there are several entry points for a stage, so it has to be said which") }
+        found = .Some(i)
+    }
+    found ?? fail error("the shader has no such entry point")
+}
+
+/// Compiles a vertex and a fragment shader from the same source. Their names are only needed if there are several.
+pub fn compile_pair(source: str, vertex: str = "", pixel: str = "", most_rounds: u32 = 4096) -> Pair fails { Error } {
+    let s = read(source)?
+    let (first, second) = (s.entry_of(.Vertex, vertex)?, s.entry_of(.Fragment, pixel)?)
+    s.entry = first
+    let (corners, links, uses_instance) = vertex_stage(s, most_rounds)?
+    s.entry = second
+    let (pixels, wants) = pixel_stage(s, links, most_rounds)?
+    Pair { vertex: move corners, pixel: move pixels, links, wants, uses_instance }
+}
+
+/// Compiles a vertex shader for drawing only depth.
+pub fn compile_vertex(source: str, vertex: str = "", most_rounds: u32 = 4096) -> Pair fails { Error } {
+    let s = read(source)?
+    s.entry = s.entry_of(.Vertex, vertex)?
+    let (corners, links, uses_instance) = vertex_stage(s, most_rounds)?
+    if links > 0 { fail error("a vertex shader for depth alone gives nothing but a position") }
+    Pair { vertex: move corners, pixel: Stage { code: amdgpu.no_pixels(), vectors: 1, slots: [], loops: 0 }, links: 0, wants: amdgpu.Wants {}, uses_instance }
+}

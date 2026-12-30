@@ -1,0 +1,104 @@
+/// The commands themselves, as words. The compute engine and the copy engine have languages of their own.
+/// Encodings are those of the Linux driver: `nvd.h`, `gfx_v11_0.c` and `sdma_v6_0_0_pkt_open.h`.
+namespace amdgpu
+
+/// A part of the GPU that takes commands. The numbers are the kernel's.
+@derive(Copy, Eq, Show) pub enum Engine { Graphics, Compute, Copy }
+fn Engine.number(e: Engine) -> u32 { match e { .Graphics => 0, .Compute => 1, .Copy => 2 } }
+
+/// Both engines read whole groups of eight words.
+priv const GROUP: u64 = 8
+/// `PACKET3(PACKET3_NOP, 0x3FFF)`, which is one word long, and `SDMA_OP_NOP`.
+priv const COMPUTE_NOTHING: u32 = 0xFFFF_1000
+priv const COPY_NOTHING: u32 = 0
+
+/// The head of a packet for the compute engine. `count` is one less than the words after it.
+fn packet3(op: u32, count: u32) -> u32 { 3 << 30 | (count & 0x3FFF) << 16 | (op & 0xFF) << 8 }
+
+pub fn nothing(e: Engine) -> u32 { match e { .Graphics | .Compute => COMPUTE_NOTHING, .Copy => COPY_NOTHING } }
+
+/// Fills the last group up with commands that do nothing.
+pub fn pad(e: Engine, mut words: Vec<u32>) { while words.len() == 0 || words.len() % GROUP != 0 { words.push(nothing(e)) } }
+
+/// Has the compute engine write one word to memory, and wait until it is there. `WRITE_DATA`, as in the test that Linux does at start.
+pub fn write_word(mut words: Vec<u32>, address: u64, value: u32) requires address % 4 == 0 {
+    words.push(packet3(0x37, 3))
+    // To memory (5), and wait.
+    words.push(5 << 8 | 1 << 20)
+    words.push(address.to_u32())
+    words.push((address >> 32).to_u32())
+    words.push(value)
+}
+
+/// Has the graphics or compute engine write what its clock says, in two words. It counts 100 times in a microsecond. `COPY_DATA`.
+pub fn write_time(mut words: Vec<u32>, address: u64) requires address % 8 == 0 {
+    words.push(packet3(0x40, 4))
+    // From the clock (9) to memory (5), both words, and wait.
+    words.push(9 | 5 << 8 | 1 << 16 | 1 << 20)
+    words.push(0); words.push(0)
+    words.push(address.to_u32()); words.push((address >> 32).to_u32())
+}
+
+/// Has the graphics engine write what its clock says once everything before is drawn and in memory, as Linux does it to tell that it is done:
+/// see [[Queue.watch]]. `RELEASE_MEM`.
+pub fn write_time_when_done(mut words: Vec<u32>, address: u64) requires address % 8 == 0 {
+    words.push(packet3(0x49, 6))
+    // The end of everything (0x14, 5), past all caches (3), which are emptied into memory one after the other.
+    words.push(0x14 | 5 << 8 | 0xF << 12 | 1 << 16 | 1 << 20 | 1 << 21 | 1 << 22 | 3 << 25)
+    // The clock (3), without an interrupt.
+    words.push(3 << 29)
+    words.push(address.to_u32()); words.push((address >> 32).to_u32())
+    words.push(0); words.push(0); words.push(0)
+}
+
+/// The most that one [[fill]] can do.
+pub const MOST_FILLED: u64 = 1 << 30
+
+/// Has the copy engine write the same word all over `size` bytes. `SDMA_OP_CONST_FILL`.
+pub fn fill(mut words: Vec<u32>, address: u64, size: u64, value: u32) requires address % 4 == 0 && size % 4 == 0 && size > 0 && size <= MOST_FILLED {
+    // Whole words (2).
+    words.push(2 << 30 | 11)
+    words.push(address.to_u32())
+    words.push((address >> 32).to_u32())
+    words.push(value)
+    words.push(size.to_u32() - 1)
+}
+
+test "writing a word looks as it does in Linux" {
+    let words: Vec<u32> = []
+    write_word(mut words, 0x1_2345_6780, 0xDEAD_BEEF)
+    assert words == [0xC003_3700, 0x0010_0500, 0x2345_6780, 1, 0xDEAD_BEEF]
+    pad(.Compute, mut words)
+    assert words.len() == 8 && words[7] == 0xFFFF_1000
+}
+
+/// The same by the graphics engine, for a little memory between drawings. After the `last` of several, what follows waits for all of them.
+/// `DMA_DATA`.
+pub fn fill_between(mut words: Vec<u32>, address: u64, size: u64, value: u32, last: bool) requires address % 32 == 0 && size % 32 == 0 && size > 0 && size < 1 << 26 {
+    words.push(packet3(0x50, 5))
+    // A number (2) into the cache that everything shares (3).
+    words.push(2 << 29 | 3 << 20 | (if last { 1 << 31 } else { 0 }))
+    words.push(value); words.push(0)
+    words.push(address.to_u32()); words.push((address >> 32).to_u32())
+    words.push(size.to_u32())
+}
+
+/// Has the copy engine copy `size` bytes. `SDMA_OP_COPY`, linear.
+pub fn copy(mut words: Vec<u32>, from_: u64, to_: u64, size: u64) requires from_ % 4 == 0 && to_ % 4 == 0 && size % 4 == 0 && size > 0 && size <= MOST_FILLED {
+    words.push(1)
+    words.push(size.to_u32() - 1)
+    words.push(0)
+    for a in [from_, to_] { words.push(a.to_u32()); words.push((a >> 32).to_u32()) }
+}
+
+test "a fill counts bytes from zero" {
+    let words: Vec<u32> = []
+    fill(mut words, 0x1_0000_0000, 4096, 7)
+    assert words == [0x8000_000B, 0, 1, 7, 4095]
+}
+
+test "even no commands are a whole group" {
+    let words: Vec<u32> = []
+    pad(.Copy, mut words)
+    assert words.len() == 8
+}

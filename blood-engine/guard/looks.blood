@@ -1,0 +1,61 @@
+/// Pictures that are calculated and not loaded: a wooden crate, and tiles for the floor.
+namespace guard
+
+/// A number between 0 and 1 that looks random, always the same for a place.
+@overflow(wrap) priv fn grain(x: u64, y: u64, seed: u64) -> f32 {
+    let h = (x * 374761393 + y * 668265263 + seed * 2147483647) & 0xFFFF_FFFF
+    let h = ((h ^ h >> 13) * 1274126177) & 0xFFFF_FFFF
+    ((h ^ h >> 16) & 0xFFFF).to_f32() / 65535.0
+}
+priv fn push(mut out: Vec<u8>, c: [f32; 3], by: f32) { for x in c { out.push(std.num.clamp(x * by * 255.0, 0.0, 255.0).to_u8()) }; out.push(255) }
+
+/// Five boards in a frame, with nails. It is light, for boxes have colors of their own.
+pub fn crate_picture() -> engine.Picture {
+    let size: u64 = 256
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for y in 0..size { for x in 0..size {
+        let edge = std.num.min(std.num.min(x, size - 1 - x), std.num.min(y, size - 1 - y))
+        let is_frame = edge < 34
+        let is_side = is_frame && std.num.min(x, size - 1 - x) == edge
+        // Fibers run along each board.
+        let board = if is_frame { if is_side { 20 + x / 128 } else { 30 + y / 128 } } else { x / 51 }
+        let (along, across) = if is_frame && !is_side { (x, y) } else { (y, x) }
+        let light = 0.86 + grain(across, along / 23, board) * 0.1 + grain(across / 5, along / 64, board + 7) * 0.08 + grain(board, 3, 5) * 0.08 - 0.09
+        if edge < 3 || edge == 34 || edge == 35 || !is_frame && x % 51 < 2 { light = light * 0.55 }
+        let (cx, cy) = (std.num.min(x, size - 1 - x), std.num.min(y, size - 1 - y))
+        let far = (cx.to_f32() - 17.0) * (cx.to_f32() - 17.0) + (cy.to_f32() - 17.0) * (cy.to_f32() - 17.0)
+        if far < 16.0 { light = 0.42 }
+        push(mut pixels, [1.0, 0.95, 0.87], light)
+    } }
+    engine.Picture { width: size, height: size, pixels }
+}
+
+priv fn high(p: engine.Picture, x: u64, y: u64) -> f32 { p.pixels[(y % p.height * p.width + x % p.width) * 4].to_f32() }
+/// The crate, with bumps where its picture gets darker or lighter: the gaps between boards are deep.
+pub fn crate_material() -> engine.Material {
+    let color = crate_picture()
+    let (size, pixels): (u64, Vec<u8>) = (color.width, [])
+    for y in 0..size { for x in 0..size {
+        let (dx, dy) = (high(color, x + 1, y) - high(color, x + size - 1, y), high(color, x, y + 1) - high(color, x, y + size - 1))
+        pixels.push(std.num.clamp(128.0 - dx * 0.7, 0.0, 255.0).to_u8())
+        pixels.push(std.num.clamp(128.0 + dy * 0.7, 0.0, 255.0).to_u8())
+        pixels.push(std.num.clamp(235.0 - high(color, x, y) * 0.3, 0.0, 255.0).to_u8())
+        pixels.push(0)
+    } }
+    engine.Material { color: move color, surface: engine.Picture { width: size, height: size, pixels } }
+}
+
+/// Four tiles with joints, two a little darker.
+pub fn floor_picture() -> engine.Picture {
+    let size: u64 = 256
+    let pixels: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for y in 0..size { for x in 0..size {
+        let (tx, ty) = (x / 128, y / 128)
+        let light = (if (tx + ty) % 2 == 0 { 0.93f32 } else { 0.84 }) + grain(x / 2, y / 2, 3) * 0.03
+        if x % 128 < 2 || y % 128 < 2 { light = 0.68 }
+        push(mut pixels, [1.0, 1.0, 1.0], light)
+    } }
+    engine.Picture { width: size, height: size, pixels }
+}
+
+test "pictures have all their pixels" { for p in [crate_picture(), floor_picture()] { assert p.pixels.len() == p.width * p.height * 4 } }
